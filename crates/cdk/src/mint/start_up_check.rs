@@ -14,13 +14,31 @@ use cdk_common::{PublicKey, QuoteId, State};
 
 use super::{Error, Mint};
 use crate::mint::melt::lease::MeltLease;
-use crate::mint::swap::swap_saga::compensation::{CompensatingAction, RemoveSwapSetup};
+use crate::mint::swap::swap_saga::compensation::RemoveSwapSetup;
+use crate::mint::swap::swap_saga::SWAP_RECOVERY_LEASE;
 use crate::mint::tasks::OperationPermit;
 use crate::mint::{MeltQuote, MeltQuoteState};
 use crate::types::PaymentProcessorKey;
 
 /// Bound status lookups so an unresponsive backend cannot stall recovery.
 const PAYMENT_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often a mint sharing its database retries melts that no instance is
+/// running. Twice per melt lease, so an abandoned melt is resumed soon after
+/// its lease runs out.
+pub(super) const MELT_RECOVERY_INTERVAL: Duration =
+    Duration::from_secs(crate::mint::melt::lease::MELT_LEASE_SECONDS / 2);
+
+/// Why a melt recovery pass runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecoveryPass {
+    /// Once, while the mint starts and before it serves requests.
+    Startup,
+    /// Repeatedly, while the mint serves requests. It skips quotes this
+    /// process is working on instead of waiting for them, and reports a melt
+    /// it cannot resolve once rather than on every pass.
+    Periodic,
+}
 
 /// Recovery decision for an incomplete swap saga found during startup.
 #[derive(Debug, PartialEq, Eq)]
@@ -276,14 +294,26 @@ impl Mint {
             .await?;
 
         if incomplete_sagas.is_empty() {
-            tracing::info!("No incomplete swap sagas found to recover.");
             return Ok(());
         }
 
-        let total_sagas = incomplete_sagas.len();
-        tracing::info!("Found {} incomplete swap sagas to recover.", total_sagas);
+        let database_time = if self.localstore.uses_swap_recovery_leases() {
+            let mut tx = self.localstore.begin_transaction().await?;
+            let now = tx.melt_lease_time().await?;
+            tx.rollback().await?;
+            Some(now)
+        } else {
+            None
+        };
 
         for saga in incomplete_sagas {
+            if database_time.is_some_and(|now| {
+                now < saga
+                    .updated_at
+                    .saturating_add(SWAP_RECOVERY_LEASE.as_secs())
+            }) {
+                continue;
+            }
             tracing::info!(
                 "Recovering saga {} in state '{}' (created: {}, updated: {})",
                 saga.operation_id,
@@ -319,25 +349,19 @@ impl Mint {
             };
 
             // Execute compensation (includes saga deletion)
-            if let Err(e) = compensation
-                .execute(&self.localstore, &self.pubsub_manager)
+            match compensation
+                .recover(&self.localstore, &self.pubsub_manager)
                 .await
             {
-                tracing::error!(
+                Ok(true) => tracing::info!("Successfully recovered saga {}", saga.operation_id),
+                Ok(false) => {}
+                Err(e) => tracing::error!(
                     "Failed to compensate saga {}: {}. Continuing...",
                     saga.operation_id,
                     e
-                );
-                continue;
+                ),
             }
-
-            tracing::info!("Successfully recovered saga {}", saga.operation_id);
         }
-
-        tracing::info!(
-            "Successfully recovered {} incomplete swap sagas.",
-            total_sagas
-        );
 
         Ok(())
     }
@@ -454,44 +478,100 @@ impl Mint {
     /// stopping or stopped.
     pub async fn recover_from_incomplete_melt_sagas(&self) -> Result<(), Error> {
         let permit = self.recovery_permit()?;
-        permit.until_aborted(self.recover_melt_sagas()).await
+        permit
+            .until_aborted(self.recover_melt_sagas_in(RecoveryPass::Startup))
+            .await
+    }
+
+    /// One periodic pass over melts that no instance is running, for a mint
+    /// that shares its database with other instances.
+    ///
+    /// A melt whose lease another instance holds, or whose quote this
+    /// process is working on, is left alone until a later pass.
+    pub(super) async fn recover_melt_sagas_periodically(&self) -> Result<(), Error> {
+        let permit = self.recovery_permit()?;
+        permit
+            .until_aborted(self.recover_melt_sagas_in(RecoveryPass::Periodic))
+            .await
     }
 
     /// Melt saga recovery without a permit, for `start()`, which holds the
     /// lifecycle lock and runs before admission reopens.
     pub(super) async fn recover_melt_sagas(&self) -> Result<(), Error> {
+        self.recover_melt_sagas_in(RecoveryPass::Startup).await
+    }
+
+    /// Whether a melt that recovery could not resolve should be reported at
+    /// warning level. A periodic pass reports each saga once per process.
+    fn report_unresolved_melt(&self, pass: RecoveryPass, saga_id: uuid::Uuid) -> bool {
+        match pass {
+            RecoveryPass::Startup => true,
+            RecoveryPass::Periodic => self
+                .reported_unresolved_melts
+                .lock()
+                .map(|mut reported| reported.insert(saga_id))
+                .unwrap_or(true),
+        }
+    }
+
+    async fn recover_melt_sagas_in(&self, pass: RecoveryPass) -> Result<(), Error> {
         let incomplete_sagas = self
             .localstore
             .get_incomplete_sagas(OperationKind::Melt)
             .await?;
 
+        if pass == RecoveryPass::Periodic {
+            // Forget sagas that are gone, so the set stays bounded.
+            if let Ok(mut reported) = self.reported_unresolved_melts.lock() {
+                reported.retain(|id| incomplete_sagas.iter().any(|saga| saga.operation_id == *id));
+            }
+        }
+
         if incomplete_sagas.is_empty() {
-            tracing::info!(
-                incomplete_saga_count = 0,
-                "melt saga recovery found no incomplete operations",
-            );
+            if pass == RecoveryPass::Startup {
+                tracing::info!(
+                    incomplete_saga_count = 0,
+                    "melt saga recovery found no incomplete operations",
+                );
+            }
             return Ok(());
         }
 
         let total_sagas = incomplete_sagas.len();
         let recovery_started_at = unix_time();
-        tracing::info!(
-            incomplete_saga_count = total_sagas,
-            "melt saga recovery inventory loaded",
-        );
+        match pass {
+            RecoveryPass::Startup => tracing::info!(
+                incomplete_saga_count = total_sagas,
+                "melt saga recovery inventory loaded",
+            ),
+            RecoveryPass::Periodic => tracing::debug!(
+                incomplete_saga_count = total_sagas,
+                "periodic melt saga recovery inventory loaded",
+            ),
+        }
 
         for saga in incomplete_sagas {
             let observed_at = unix_time();
-            tracing::info!(
-                saga_id = %saga.operation_id,
-                quote_id = ?saga.quote_id,
-                saga_state = %saga.state.state(),
-                created_at = saga.created_at,
-                updated_at = saga.updated_at,
-                age_seconds = observed_at.saturating_sub(saga.created_at),
-                idle_seconds = observed_at.saturating_sub(saga.updated_at),
-                "recovering incomplete melt saga",
-            );
+            match pass {
+                RecoveryPass::Startup => tracing::info!(
+                    saga_id = %saga.operation_id,
+                    quote_id = ?saga.quote_id,
+                    saga_state = %saga.state.state(),
+                    created_at = saga.created_at,
+                    updated_at = saga.updated_at,
+                    age_seconds = observed_at.saturating_sub(saga.created_at),
+                    idle_seconds = observed_at.saturating_sub(saga.updated_at),
+                    "recovering incomplete melt saga",
+                ),
+                RecoveryPass::Periodic => tracing::debug!(
+                    saga_id = %saga.operation_id,
+                    quote_id = ?saga.quote_id,
+                    saga_state = %saga.state.state(),
+                    age_seconds = observed_at.saturating_sub(saga.created_at),
+                    idle_seconds = observed_at.saturating_sub(saga.updated_at),
+                    "periodic recovery examining melt saga",
+                ),
+            }
 
             // Look up input_ys and blinded_secrets from the proof and blind_signature tables
             let input_ys = self
@@ -577,7 +657,16 @@ impl Mint {
             // Serialize local callers, then use the database lease to
             // coordinate with executors in other mint instances.
             let quote_lock = self.melt_quote_lock(&quote_id_parsed).await;
-            let _quote_guard = quote_lock.lock_owned().await;
+            let _quote_guard = match pass {
+                RecoveryPass::Startup => quote_lock.lock_owned().await,
+                // A melt, status check or payment event of this process is
+                // working on the quote; it will settle the melt or leave it
+                // for a later pass.
+                RecoveryPass::Periodic => match quote_lock.try_lock_owned() {
+                    Ok(guard) => guard,
+                    Err(_) => continue,
+                },
+            };
             let Some(saga) = self
                 .localstore
                 .get_melt_saga_by_quote_id(&quote_id_parsed)
@@ -851,14 +940,22 @@ impl Mint {
                                 // Not authoritative: an orchestrator may be
                                 // between payment attempts.
                                 if payment_response.status == MeltQuoteState::Unknown {
-                                    tracing::warn!(
-                                        saga_id = %saga.operation_id,
-                                        quote_id = %quote_id,
-                                        payment_lookup_id = %payment_response.payment_lookup_id,
-                                        payment_status = %payment_response.status,
-                                        proof_count = input_ys.len(),
-                                        "recovery cannot prove payment failure; quote and proofs remain pending",
-                                    );
+                                    if self.report_unresolved_melt(pass, saga.operation_id) {
+                                        tracing::warn!(
+                                            saga_id = %saga.operation_id,
+                                            quote_id = %quote_id,
+                                            payment_lookup_id = %payment_response.payment_lookup_id,
+                                            payment_status = %payment_response.status,
+                                            proof_count = input_ys.len(),
+                                            "recovery cannot prove payment failure; quote and proofs remain pending",
+                                        );
+                                    } else {
+                                        tracing::debug!(
+                                            saga_id = %saga.operation_id,
+                                            quote_id = %quote_id,
+                                            "recovery still cannot prove payment failure",
+                                        );
+                                    }
                                 } else {
                                     tracing::info!(
                                         saga_id = %saga.operation_id,
@@ -874,12 +971,21 @@ impl Mint {
                     }
                     Err(err) => {
                         // payment backend unavailable - skip this saga, will retry on next recovery cycle
-                        tracing::warn!(
-                            "Failed to check payment status for saga {} quote {}: {}. Skipping for now, will retry on next recovery cycle.",
-                            saga.operation_id,
-                            quote_id,
-                            err
-                        );
+                        if self.report_unresolved_melt(pass, saga.operation_id) {
+                            tracing::warn!(
+                                "Failed to check payment status for saga {} quote {}: {}. Skipping for now, will retry on next recovery cycle.",
+                                saga.operation_id,
+                                quote_id,
+                                err
+                            );
+                        } else {
+                            tracing::debug!(
+                                "Payment status for saga {} quote {} still unavailable: {}",
+                                saga.operation_id,
+                                quote_id,
+                                err
+                            );
+                        }
                         return Ok(()); // Skip this saga
                     }
                 }
@@ -947,11 +1053,18 @@ impl Mint {
             }
         }
 
-        tracing::info!(
-            examined_saga_count = total_sagas,
-            recovery_duration_seconds = unix_time().saturating_sub(recovery_started_at),
-            "melt saga recovery pass completed; individual outcomes are logged by quote and saga id",
-        );
+        match pass {
+            RecoveryPass::Startup => tracing::info!(
+                examined_saga_count = total_sagas,
+                recovery_duration_seconds = unix_time().saturating_sub(recovery_started_at),
+                "melt saga recovery pass completed; individual outcomes are logged by quote and saga id",
+            ),
+            RecoveryPass::Periodic => tracing::debug!(
+                examined_saga_count = total_sagas,
+                recovery_duration_seconds = unix_time().saturating_sub(recovery_started_at),
+                "periodic melt saga recovery pass completed",
+            ),
+        }
 
         Ok(())
     }
@@ -1139,6 +1252,18 @@ mod tests {
         create_test_blinded_messages, create_test_mint, expire_melt_leases, mint_test_proofs,
         set_fail_for, should_fail_for,
     };
+
+    /// A periodic pass reports a melt it cannot resolve once, while every
+    /// startup reports it again.
+    #[tokio::test]
+    async fn unresolved_melt_is_reported_once_by_periodic_recovery() {
+        let mint = create_test_mint().await.unwrap();
+        let saga = uuid::Uuid::new_v4();
+        assert!(mint.report_unresolved_melt(RecoveryPass::Periodic, saga));
+        assert!(!mint.report_unresolved_melt(RecoveryPass::Periodic, saga));
+        assert!(mint.report_unresolved_melt(RecoveryPass::Startup, saga));
+        assert!(mint.report_unresolved_melt(RecoveryPass::Periodic, uuid::Uuid::new_v4()));
+    }
 
     #[tokio::test]
     async fn melt_lease_errors_do_not_stop_recovery_of_other_sagas() {

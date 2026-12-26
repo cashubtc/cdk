@@ -3613,3 +3613,60 @@ async fn test_stop_survives_a_swap_that_panics_during_the_drain() {
 
     mint.stop().await.expect("mint stops");
 }
+
+/// A transient renewal failure must not fail a healthy swap.
+#[tokio::test(start_paused = true)]
+async fn test_lease_renewal_error_does_not_fail_signing() {
+    let interval = Duration::from_secs(15);
+    let renewals = std::cell::Cell::new(0);
+    let signing = async {
+        tokio::time::sleep(interval * 4).await;
+        Ok(Vec::new())
+    };
+
+    let result = super::sign_while_renewing(signing, interval, || {
+        let attempt = renewals.get() + 1;
+        renewals.set(attempt);
+        async move {
+            match attempt {
+                1 | 2 => Err(cdk_common::Error::Internal),
+                _ => Ok(true),
+            }
+        }
+    })
+    .await;
+
+    assert!(result.expect("signing succeeds").is_empty());
+    assert_eq!(renewals.get(), 3);
+}
+
+/// Signing stops once another replica has recovered the saga.
+#[tokio::test(start_paused = true)]
+async fn test_lease_renewal_stops_when_saga_is_gone() {
+    let interval = Duration::from_secs(15);
+    let signing = std::future::pending();
+
+    let result = super::sign_while_renewing(signing, interval, || async { Ok(false) }).await;
+
+    assert!(matches!(
+        result,
+        Err(cdk_common::Error::InvalidOperationState)
+    ));
+}
+
+/// The renewal path reports a missing saga instead of an error.
+#[tokio::test]
+async fn test_renew_swap_recovery_lease_reports_missing_saga() {
+    let mint = create_test_mint().await.unwrap();
+    let db = mint.localstore();
+
+    let renewed = super::renew_swap_recovery_lease(&db, &uuid::Uuid::new_v4())
+        .await
+        .expect("renewal query succeeds");
+    assert!(!renewed);
+
+    set_fail_for("SWAP_LEASE_RENEW");
+    assert!(super::renew_swap_recovery_lease(&db, &uuid::Uuid::new_v4())
+        .await
+        .is_err());
+}

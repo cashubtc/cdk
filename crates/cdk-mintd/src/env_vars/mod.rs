@@ -11,6 +11,7 @@ mod limits;
 mod mint_info;
 mod onchain;
 mod payment_backend;
+mod replication;
 mod signatory;
 
 mod auth;
@@ -58,6 +59,7 @@ pub use onchain::*;
 pub use payment_backend::*;
 #[cfg(feature = "prometheus")]
 pub use prometheus::*;
+pub use replication::*;
 
 use crate::config::{DatabaseEngine, OnchainBackend, PaymentBackend, PaymentBackendType, Settings};
 
@@ -131,6 +133,7 @@ impl Settings {
         }
         self.onchain = Some(self.onchain.clone().unwrap_or_default().from_env());
         self.limits = self.limits.clone().from_env();
+        self.replication = self.replication.from_env();
 
         {
             // Check env vars for auth config even if None
