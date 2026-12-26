@@ -34,3 +34,11 @@ def test_reserved_query_key_propagates_ffi_error():
     )
     with pytest.raises(cdk.FfiError):
         cdk.create_bip321_uri_with_params(params)
+
+
+@pytest.mark.parametrize("key", ["req-foo", "req%2Dfoo"])
+async def test_unknown_required_param_is_rejected(key):
+    with pytest.raises(cdk.FfiError):
+        await cdk.parse_bip321_payment_instruction(
+            f"bitcoin:?creq={CREQ}&{key}=1", cdk.BitcoinNetwork.BITCOIN
+        )

@@ -278,30 +278,64 @@ impl PaymentRequestBip321Ext for PaymentRequest {
 /// Unknown query parameters are returned in
 /// [`ParsedPaymentInstruction::query_params`]. They do not count as a payment
 /// method, so a URI still needs at least one supported method to parse.
+///
+/// Keys are percent-decoded before they are matched. A URI with a required
+/// (`req-`) parameter that is not supported is rejected.
 #[instrument(skip_all)]
 pub async fn parse_payment_instruction(
     instruction: &str,
     network: bitcoin::Network,
 ) -> Result<ParsedPaymentInstruction, Error> {
     let resolver = DummyHrnResolver;
+    let instruction = normalize_query_keys(instruction);
 
-    let parsed = PaymentInstructions::parse(instruction, network, &resolver, false)
+    let parsed = PaymentInstructions::parse(&instruction, network, &resolver, false)
         .await
         .map_err(|e| Error::Bip321Parse(format!("{e:?}")))?;
 
     let mut result = convert_payment_instructions(parsed)?;
-    result.query_params = custom_query_params(instruction);
+    result.query_params = custom_query_params(&instruction);
     Ok(result)
+}
+
+/// Split a `bitcoin:` URI into the part before its query and the query.
+fn split_bitcoin_query(instruction: &str) -> Option<(&str, &str)> {
+    match instruction.split_once(':') {
+        Some((scheme, _)) if scheme.eq_ignore_ascii_case("bitcoin") => instruction.split_once('?'),
+        _ => None,
+    }
+}
+
+/// Rewrite equivalent spellings of each query key, such as `req%2Dfoo`, to one.
+///
+/// [`PaymentInstructions::parse`] matches keys without percent-decoding them, so
+/// it would miss an encoded known or required key. Values are left as they are.
+fn normalize_query_keys(instruction: &str) -> String {
+    let Some((base, query)) = split_bitcoin_query(instruction) else {
+        return instruction.to_string();
+    };
+
+    let params: Vec<String> = query
+        .split('&')
+        .map(|param| {
+            let (key, value) = param.split_at(param.find('=').unwrap_or(param.len()));
+            // Keep `+` a literal plus, and encode the decoded key again so that an
+            // `&` or `=` in it does not become a separator.
+            let key = key.replace('+', "%2B");
+            let key = form_urlencoded::parse(key.as_bytes())
+                .map(|(key, _)| form_urlencoded::byte_serialize(key.as_bytes()).collect::<String>())
+                .collect::<String>()
+                .replace('+', "%20");
+            format!("{key}{value}")
+        })
+        .collect();
+
+    format!("{base}?{}", params.join("&"))
 }
 
 /// Collect the query parameters of a `bitcoin:` URI that CDK does not interpret.
 fn custom_query_params(instruction: &str) -> Vec<Bip321QueryParam> {
-    let query = match instruction.split_once(':') {
-        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("bitcoin") => {
-            rest.split_once('?').map_or("", |(_, query)| query)
-        }
-        _ => "",
-    };
+    let query = split_bitcoin_query(instruction).map_or("", |(_, query)| query);
 
     // BIP 321 uses RFC 3986 percent-encoding, where `+` is a literal plus. Form
     // decoding would turn it into a space, so escape it first.
@@ -892,5 +926,70 @@ mod tests {
 
         let result = parse_payment_instruction(&uri, bitcoin::Network::Bitcoin).await;
         assert!(matches!(result, Err(Error::Bip321Parse(_))));
+    }
+
+    #[tokio::test]
+    async fn test_parse_rejects_unknown_required_param_in_any_spelling() {
+        for key in [
+            "req-ark",
+            "rEQ-aRK",
+            "req%2Dark",
+            "req%2dark",
+            "r%65q-ark",
+            "%52%45%51%2D%41%52%4B",
+            "req%2D",
+        ] {
+            let uri = format!("bitcoin:?creq={TEST_CREQ}&{key}=1");
+            let result = parse_payment_instruction(&uri, bitcoin::Network::Bitcoin).await;
+            assert!(
+                matches!(result, Err(Error::Bip321Parse(_))),
+                "{key} should be rejected, got {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_parse_interprets_known_params_with_encoded_keys() {
+        let addr = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq";
+        for key in ["amount", "%61mount", "%41MOUNT", "req%2Damount"] {
+            let uri = format!("bitcoin:{addr}?{key}=0.00001");
+            let parsed = parse_payment_instruction(&uri, bitcoin::Network::Bitcoin)
+                .await
+                .expect("should parse on-chain URI");
+
+            assert_eq!(parsed.amount_msats, Some(1_000_000), "{key}");
+            assert!(parsed.query_params.is_empty());
+        }
+
+        let uri = format!("bitcoin:?r%65q-creq={TEST_CREQ}");
+        let parsed = parse_payment_instruction(&uri, bitcoin::Network::Bitcoin)
+            .await
+            .expect("should parse URI with an encoded CREQ key");
+        assert_demo_cashu(&parsed);
+
+        let uri = format!("bitcoin:{addr}?amount=0.00001&%61mount=0.00002");
+        let result = parse_payment_instruction(&uri, bitcoin::Network::Bitcoin).await;
+        assert!(matches!(result, Err(Error::Bip321Parse(_))));
+    }
+
+    #[tokio::test]
+    async fn test_parse_keeps_custom_params_that_only_resemble_required_ones() {
+        let uri = format!(
+            "bitcoin:?creq={TEST_CREQ}&ark=req-foo&n%6Fte=req%2Dfoo=1&x-req-y=1&req%252Dz=1&a+b%26%3D=1"
+        );
+        let parsed = parse_payment_instruction(&uri, bitcoin::Network::Bitcoin)
+            .await
+            .expect("optional custom parameters should parse");
+
+        assert_eq!(
+            parsed.query_params,
+            vec![
+                query_param("ark", "req-foo"),
+                query_param("note", "req-foo=1"),
+                query_param("x-req-y", "1"),
+                query_param("req%2dz", "1"),
+                query_param("a+b&=", "1"),
+            ]
+        );
     }
 }
