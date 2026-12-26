@@ -23,10 +23,16 @@ where
     Error::Database(Box::new(error))
 }
 
+/// Quotes a schema name so the server selects the name as configured, and never a
+/// case-folded form of it.
+fn quoted_schema(schema: &str) -> Arc<str> {
+    format!("\"{}\"", schema.replace('"', "\"\"")).into()
+}
+
 /// The schema a new connection selects, and the name earlier releases used for it.
 #[derive(Debug, Clone)]
 struct SchemaSetup {
-    schema: String,
+    identifier: Arc<str>,
     legacy_schema: Option<String>,
 }
 
@@ -49,10 +55,10 @@ impl SchemaSetup {
                 return Err(HookError::message(ConfigError::LegacySchema.to_string()));
             }
         }
-        let identifier = format!("\"{}\"", self.schema.replace('"', "\"\""));
         client
             .batch_execute(&format!(
-                "CREATE SCHEMA IF NOT EXISTS {identifier}; SET search_path TO {identifier}"
+                "CREATE SCHEMA IF NOT EXISTS {0}; SET search_path TO {0}",
+                self.identifier
             ))
             .await
             .map_err(HookError::Backend)
@@ -68,6 +74,9 @@ pub struct PostgresBackend {
     pool: Pool,
     config: PgConfig,
     connection_timeout: Duration,
+    /// Quoted identifier of the schema the post-create hook selects, so a checkout
+    /// can select it again after the server loses the session that held it.
+    schema: Option<Arc<str>>,
     // Read guards cover in-flight acquisitions, checked-out leases, and async
     // rollback cleanup. `close` takes the write guard before draining idle
     // connections from Deadpool.
@@ -118,9 +127,10 @@ impl SqlBackend for PostgresBackend {
                 create: Some(connection_timeout),
                 recycle: Some(connection_timeout),
             });
-        if let Some(schema) = config.schema.clone() {
+        let schema = config.schema.as_deref().map(quoted_schema);
+        if let Some(identifier) = schema.clone() {
             let setup = SchemaSetup {
-                schema,
+                identifier,
                 legacy_schema: config.legacy_schema.clone(),
             };
             builder = builder.post_create(Hook::async_fn(move |client, _| {
@@ -141,6 +151,7 @@ impl SqlBackend for PostgresBackend {
             pool,
             config,
             connection_timeout,
+            schema,
             lifecycle: Arc::new(RwLock::new(())),
         })
     }
@@ -165,6 +176,7 @@ impl SqlBackend for PostgresBackend {
         Ok(PostgresConnection::new(
             object,
             self.connection_timeout,
+            self.schema.clone(),
             lifecycle,
         ))
     }

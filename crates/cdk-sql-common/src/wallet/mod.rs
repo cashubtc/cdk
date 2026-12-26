@@ -1073,21 +1073,25 @@ where
         // 999-parameter limit while reducing PostgreSQL round trips.
         const BATCH_SIZE: usize = 300;
         for (batch_index, ys) in transaction.ys.chunks(BATCH_SIZE).enumerate() {
-            let values = (0..ys.len())
-                .map(|index| format!("(:id_{index}, :position_{index}, :y_{index})"))
+            let rows = (0..ys.len())
+                .map(|index| {
+                    let p = index * 3 + 1;
+                    format!("(${}, ${}, ${})", p, p + 1, p + 2)
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
-            let mut statement = query(&format!(
-                "INSERT INTO transaction_ys (transaction_id, position, y) VALUES {values}"
-            ))?;
+            let sql =
+                format!("INSERT INTO transaction_ys (transaction_id, position, y) VALUES {rows}");
+
+            let mut values: Vec<Value> = Vec::with_capacity(ys.len() * 3);
             for (index, y) in ys.iter().enumerate() {
                 let position = batch_index * BATCH_SIZE + index;
-                statement = statement
-                    .bind(format!("id_{index}"), id.as_slice().to_vec())
-                    .bind(format!("position_{index}"), i64::try_from(position)?)
-                    .bind(format!("y_{index}"), y.to_bytes().to_vec());
+                values.push(Value::from(id.as_slice().to_vec()));
+                values.push(Value::from(i64::try_from(position)?));
+                values.push(Value::from(y.to_bytes().to_vec()));
             }
-            statement.execute(&tx).await?;
+
+            Statement::from_positional(sql, values).execute(&tx).await?;
         }
         tx.commit().await?;
         Ok(())
