@@ -137,7 +137,8 @@ pub enum RecoveryOutcome {
     /// The operation took effect.
     ///
     /// For a receive, the mint signed this operation's outputs and the wallet
-    /// stored them.
+    /// stored them, except outputs that have been spent since. The receive may
+    /// therefore add less than its amount to the balance, or nothing.
     ///
     /// For a swap, the inputs are spent. If the mint refused to restore the
     /// outputs, they are not in the wallet yet and [`Wallet::restore`] is
@@ -400,17 +401,17 @@ impl RecoveryHelpers for Wallet {
 }
 
 impl Wallet {
-    /// Ask the mint for the combined state of the proofs with the given Ys.
+    /// Ask the mint for the state of each proof with the given Ys.
     ///
     /// Returns an error if the response doesn't cover every Y, so an incomplete
-    /// response is never taken as proof that the inputs are spent.
-    pub(crate) async fn mint_proofs_state(
+    /// response is never taken as an answer.
+    pub(crate) async fn mint_states_by_y(
         &self,
-        ys: Vec<PublicKey>,
-    ) -> Result<MintProofsState, Error> {
+        ys: &[PublicKey],
+    ) -> Result<HashMap<PublicKey, State>, Error> {
         let response = self
             .client
-            .post_check_state(CheckStateRequest { ys: ys.clone() })
+            .post_check_state(CheckStateRequest { ys: ys.to_vec() })
             .await?;
 
         let states_by_y: HashMap<_, _> = response
@@ -419,13 +420,25 @@ impl Wallet {
             .map(|proof_state| (proof_state.y, proof_state.state))
             .collect();
 
+        ys.iter()
+            .map(|y| {
+                let state = states_by_y.get(y).ok_or_else(|| {
+                    Error::InvalidMintResponse(
+                        "check state response does not cover every requested proof".to_owned(),
+                    )
+                })?;
+                Ok((*y, *state))
+            })
+            .collect()
+    }
+
+    /// Ask the mint for the combined state of the proofs with the given Ys.
+    pub(crate) async fn mint_proofs_state(
+        &self,
+        ys: Vec<PublicKey>,
+    ) -> Result<MintProofsState, Error> {
         let mut combined = MintProofsState::Spent;
-        for y in &ys {
-            let state = states_by_y.get(y).ok_or_else(|| {
-                Error::InvalidMintResponse(
-                    "check state response does not cover every requested proof".to_owned(),
-                )
-            })?;
+        for state in self.mint_states_by_y(&ys).await?.into_values() {
             match state {
                 State::Spent => {}
                 State::Unspent => combined = MintProofsState::NotSpent,
@@ -1222,9 +1235,7 @@ mod tests {
         use cdk_common::amount::{FeeAndAmounts, SplitTarget};
         use cdk_common::wallet::{SwapOperationData, SwapSagaState, TransactionStatus};
 
-        use crate::nuts::{
-            BlindSignature, CheckStateResponse, CurrencyUnit, PreMintSecrets, RestoreResponse,
-        };
+        use crate::nuts::{BlindSignature, CurrencyUnit, PreMintSecrets, RestoreResponse};
         use crate::Error;
 
         for (kind, repeated_amounts) in [
@@ -1335,9 +1346,7 @@ mod tests {
             }
             let stage_spent_inputs = || {
                 client.set_post_swap_response(Err(Error::TokenAlreadySpent));
-                client.set_check_state_response(Ok(CheckStateResponse {
-                    states: vec![(input.y, State::Spent).into()],
-                }));
+                client.set_proof_state(input.y, State::Spent);
             };
             db.add_saga(WalletSaga::new(
                 saga_id,

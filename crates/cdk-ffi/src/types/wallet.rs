@@ -1147,7 +1147,8 @@ pub enum RecoveryOutcome {
     /// The operation took effect.
     ///
     /// For a receive, the mint signed this operation's outputs and the wallet
-    /// stored them.
+    /// stored them, except outputs that have been spent since. The receive may
+    /// therefore add less than its amount to the balance, or nothing.
     ///
     /// For a swap, the inputs are spent. If the mint refused to restore the
     /// outputs, they are not in the wallet yet and `Wallet::restore` is needed
