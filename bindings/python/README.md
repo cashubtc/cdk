@@ -63,7 +63,7 @@ async def main():
         mint_url="https://testnut.cashudevkit.org",
         unit=cdk.CurrencyUnit.SAT(),
         mnemonic=cdk.generate_mnemonic(),
-        store=cdk.sqlite_wallet_store(":memory:"),
+        store=cdk.sqlite_in_memory_wallet_store(),
         config=cdk.WalletConfig(target_proof_count=3),
     )
 
@@ -103,8 +103,9 @@ wallet = cdk.Wallet(
 )
 ```
 
-Pass `":memory:"` as the store path for an ephemeral wallet. A wallet database
-can also be opened on its own:
+Pass `cdk.sqlite_in_memory_wallet_store()` as the store for an ephemeral wallet.
+A wallet database can also be opened on its own, with
+`cdk.WalletDbBackend.SQLITE_IN_MEMORY()` for an ephemeral one:
 
 ```python
 db = cdk.create_wallet_db(cdk.WalletDbBackend.SQLITE(path="/path/to/wallet.db"))
@@ -251,7 +252,7 @@ wallet = cdk.Wallet(
     mint_url="https://testnut.cashudevkit.org",
     unit=cdk.CurrencyUnit.SAT(),
     mnemonic=cdk.generate_mnemonic(),
-    store=cdk.sqlite_wallet_store(":memory:"),
+    store=cdk.sqlite_in_memory_wallet_store(),
     config=cdk.WalletConfig(
         target_proof_count=None,
         rate_limit=cdk.RateLimit.CUSTOM(capacity=5, refill_per_minute=30),

@@ -724,7 +724,7 @@ mod tests {
     async fn create_test_mint_with_protected_ws() -> Arc<Mint> {
         let (localstore, signatory) = test_mint_backing().await;
         let auth_localstore = Arc::new(
-            MintSqliteAuthDatabase::new(":memory:")
+            MintSqliteAuthDatabase::new(cdk_sqlite::SqliteConfig::memory())
                 .await
                 .expect("in-memory auth db"),
         );

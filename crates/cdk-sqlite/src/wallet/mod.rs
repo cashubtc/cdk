@@ -29,7 +29,7 @@ mod tests {
     use cdk_common::secret::Secret;
 
     use crate::test_utils::TestTempDir;
-    use crate::WalletSqliteDatabase;
+    use crate::{SqliteConfig, WalletSqliteDatabase};
 
     /// Upgrade a populated database built from every earlier migration through
     /// the real migration runner, then verify the stored history is unchanged.
@@ -158,7 +158,9 @@ mod tests {
         drop(conn);
 
         // Opening the database runs the pending migration through the runner.
-        let db = WalletSqliteDatabase::new(&path).await.expect("open wallet");
+        let db = WalletSqliteDatabase::new(SqliteConfig::file(&path).expect("valid path"))
+            .await
+            .expect("open wallet");
         for transaction in &expected {
             let stored = db
                 .get_transaction(transaction.id())
@@ -197,7 +199,9 @@ mod tests {
 
         let dir = TestTempDir::new("cdk-transaction-rollback");
         let path = dir.path().join("wallet.sqlite");
-        let db = WalletSqliteDatabase::new(&path).await.unwrap();
+        let db = WalletSqliteDatabase::new(SqliteConfig::file(&path).expect("valid path"))
+            .await
+            .unwrap();
         let conn = sqlite_thin::Connection::open(&path).unwrap();
         let original = Transaction {
             mint_url: "https://mint.example".parse().unwrap(),
@@ -241,7 +245,9 @@ mod tests {
 
         let dir = TestTempDir::new("cdk-transaction-corruption");
         let path = dir.path().join("wallet.sqlite");
-        let db = WalletSqliteDatabase::new(&path).await.unwrap();
+        let db = WalletSqliteDatabase::new(SqliteConfig::file(&path).expect("valid path"))
+            .await
+            .unwrap();
         let conn = sqlite_thin::Connection::open(&path).unwrap();
         let valid = Transaction {
             mint_url: "https://mint.example".parse().unwrap(),
@@ -355,10 +361,10 @@ mod tests {
         use super::*;
         let dir = TestTempDir::new("cdk-test-sqlcipher");
         let path = dir.path().join("wallet.sqlite");
-        let db =
-            WalletSqliteDatabase::new((path.clone(), "password".parse().expect("non-empty key")))
-                .await
-                .unwrap();
+        let config = SqliteConfig::file(&path)
+            .expect("valid path")
+            .with_password("password".parse().expect("non-empty key"));
+        let db = WalletSqliteDatabase::new(config).await.unwrap();
 
         let mint_info = MintInfo::new().description("test");
         let mint_url = MintUrl::from_str("https://mint.xyz").unwrap();
@@ -392,13 +398,10 @@ mod tests {
         let dir = TestTempDir::new("cdk-test-dleq");
         let path = dir.path().join("wallet.sqlite");
 
+        let config = SqliteConfig::file(path).expect("valid path");
         #[cfg(feature = "sqlcipher")]
-        let db = WalletSqliteDatabase::new((path, "password".parse().expect("non-empty key")))
-            .await
-            .unwrap();
-
-        #[cfg(not(feature = "sqlcipher"))]
-        let db = WalletSqliteDatabase::new(path).await.unwrap();
+        let config = config.with_password("password".parse().expect("non-empty key"));
+        let db = WalletSqliteDatabase::new(config).await.unwrap();
 
         // Create a proof with DLEQ
         let keyset_id = Id::from_str("00deadbeef123456").unwrap();
@@ -471,13 +474,10 @@ mod tests {
         let dir = TestTempDir::new("cdk-test-migration");
         let path = dir.path().join("wallet.sqlite");
 
+        let config = SqliteConfig::file(path).expect("valid path");
         #[cfg(feature = "sqlcipher")]
-        let db = WalletSqliteDatabase::new((path, "password".parse().expect("non-empty key")))
-            .await
-            .unwrap();
-
-        #[cfg(not(feature = "sqlcipher"))]
-        let db = WalletSqliteDatabase::new(path).await.unwrap();
+        let config = config.with_password("password".parse().expect("non-empty key"));
+        let db = WalletSqliteDatabase::new(config).await.unwrap();
 
         // Test PaymentMethod variants
         let mint_url = MintUrl::from_str("https://example.com").unwrap();
@@ -526,13 +526,10 @@ mod tests {
         let dir = TestTempDir::new("cdk-test-proofs-by-ys-empty");
         let path = dir.path().join("wallet.sqlite");
 
+        let config = SqliteConfig::file(path).expect("valid path");
         #[cfg(feature = "sqlcipher")]
-        let db = WalletSqliteDatabase::new((path, "password".parse().expect("non-empty key")))
-            .await
-            .unwrap();
-
-        #[cfg(not(feature = "sqlcipher"))]
-        let db = WalletSqliteDatabase::new(path).await.unwrap();
+        let config = config.with_password("password".parse().expect("non-empty key"));
+        let db = WalletSqliteDatabase::new(config).await.unwrap();
 
         let result = db.get_proofs_by_ys(vec![]).await;
         assert!(matches!(result, Err(Error::EmptyInClause(_))));
@@ -548,13 +545,10 @@ mod tests {
         let dir = TestTempDir::new("cdk-test-proofs-by-ys");
         let path = dir.path().join("wallet.sqlite");
 
+        let config = SqliteConfig::file(path).expect("valid path");
         #[cfg(feature = "sqlcipher")]
-        let db = WalletSqliteDatabase::new((path, "password".parse().expect("non-empty key")))
-            .await
-            .unwrap();
-
-        #[cfg(not(feature = "sqlcipher"))]
-        let db = WalletSqliteDatabase::new(path).await.unwrap();
+        let config = config.with_password("password".parse().expect("non-empty key"));
+        let db = WalletSqliteDatabase::new(config).await.unwrap();
 
         let keyset_id = Id::from_str("00deadbeef123456").unwrap();
         let mint_url = MintUrl::from_str("https://example.com").unwrap();
@@ -619,13 +613,10 @@ mod tests {
         let dir = TestTempDir::new("cdk-test-unpaid-quotes");
         let path = dir.path().join("wallet.sqlite");
 
+        let config = SqliteConfig::file(path).expect("valid path");
         #[cfg(feature = "sqlcipher")]
-        let db = WalletSqliteDatabase::new((path, "password".parse().expect("non-empty key")))
-            .await
-            .unwrap();
-
-        #[cfg(not(feature = "sqlcipher"))]
-        let db = WalletSqliteDatabase::new(path).await.unwrap();
+        let config = config.with_password("password".parse().expect("non-empty key"));
+        let db = WalletSqliteDatabase::new(config).await.unwrap();
 
         let mint_url = MintUrl::from_str("https://example.com").unwrap();
 
@@ -739,7 +730,9 @@ mod tests {
 
         let dir = TestTempDir::new("cdk-unparsable-spending-condition");
         let path = dir.path().join("wallet.sqlite");
-        let db = WalletSqliteDatabase::new(&path).await.expect("open db");
+        let db = WalletSqliteDatabase::new(SqliteConfig::file(&path).expect("valid path"))
+            .await
+            .expect("open db");
         let conn = sqlite_thin::Connection::open(&path).expect("open raw sqlite");
 
         let mint_url = MintUrl::from_str("https://mint.example").expect("mint url");

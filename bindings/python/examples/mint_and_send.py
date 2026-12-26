@@ -59,7 +59,7 @@ async def main():
         mint_url=MINT_URL,
         unit=cdk.CurrencyUnit.SAT(),
         mnemonic=cdk.generate_mnemonic(),
-        store=cdk.sqlite_wallet_store(":memory:"),
+        store=cdk.sqlite_in_memory_wallet_store(),
         config=cdk.WalletConfig(target_proof_count=3),
     )
 

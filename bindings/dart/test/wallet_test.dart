@@ -47,7 +47,7 @@ void main() {
       mintUrl: mintUrl,
       unit: SatCurrencyUnit(),
       mnemonic: generateMnemonic(),
-      store: SqliteWalletStore(':memory:'),
+      store: sqliteInMemoryWalletStore(),
       config: WalletConfig(targetProofCount: null),
     );
 
@@ -62,6 +62,14 @@ void main() {
     } finally {
       memoryWallet.dispose();
     }
+  });
+
+  test('in-memory sqlite backend creates a wallet database', () async {
+    final WalletDatabase db = createWalletDb(
+      backend: SqliteInMemoryWalletDbBackend(),
+    );
+
+    expect(await db.getMints(), isEmpty);
   });
 
   Wallet rateLimitedWallet(RateLimit? rateLimit) => Wallet(

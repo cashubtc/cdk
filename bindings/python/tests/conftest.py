@@ -19,27 +19,27 @@ SETTLEMENT_DELAY_SECONDS = int(
 )
 
 
-def build_wallet(mint_url=OFFLINE_MINT_URL, config=None, store_path=":memory:"):
-    """Build a wallet backed by a fresh SQLite store."""
+def build_wallet(mint_url=OFFLINE_MINT_URL, config=None, store=None):
+    """Build a wallet on `store`, by default a fresh in-memory SQLite store."""
     return cdk.Wallet(
         mint_url=mint_url,
         unit=cdk.CurrencyUnit.SAT(),
         mnemonic=cdk.generate_mnemonic(),
-        store=cdk.sqlite_wallet_store(store_path),
+        store=store or cdk.sqlite_in_memory_wallet_store(),
         config=config or cdk.WalletConfig(target_proof_count=None),
     )
 
 
-def build_repository(config=None, store_path=":memory:"):
-    """Build a wallet repository backed by a fresh SQLite store."""
+def build_repository(config=None):
+    """Build a wallet repository on a fresh in-memory SQLite store."""
     if config is None:
         return cdk.WalletRepository(
             mnemonic=cdk.generate_mnemonic(),
-            store=cdk.sqlite_wallet_store(store_path),
+            store=cdk.sqlite_in_memory_wallet_store(),
         )
     return cdk.WalletRepository.new_with_config(
         mnemonic=cdk.generate_mnemonic(),
-        store=cdk.sqlite_wallet_store(store_path),
+        store=cdk.sqlite_in_memory_wallet_store(),
         config=config,
     )
 
@@ -76,7 +76,7 @@ def repository_factory():
 
 @pytest.fixture
 def file_wallet(tmp_path):
-    return build_wallet(store_path=str(tmp_path / "wallet.db"))
+    return build_wallet(store=cdk.sqlite_wallet_store(str(tmp_path / "wallet.db")))
 
 
 @pytest.fixture

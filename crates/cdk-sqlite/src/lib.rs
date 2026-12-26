@@ -4,7 +4,7 @@ mod async_sqlite;
 mod common;
 mod sqlcipher_key;
 
-pub use common::SqliteConnectionManager;
+pub use common::{SqliteConfig, SqliteConfigError, SqliteConnectionManager};
 pub use sqlcipher_key::{SqlcipherKey, SqlcipherKeyError};
 
 #[cfg(feature = "mint")]

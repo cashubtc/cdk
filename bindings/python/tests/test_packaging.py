@@ -40,6 +40,7 @@ def test_public_api_is_reexported():
         "KeysetLoadPolicy",
         "generate_mnemonic",
         "sqlite_wallet_store",
+        "sqlite_in_memory_wallet_store",
         "create_wallet_db",
     ):
         assert hasattr(cdk, name), f"cdk.{name} is missing from the package"

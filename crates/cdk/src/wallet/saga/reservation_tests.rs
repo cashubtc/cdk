@@ -11,7 +11,7 @@ use cdk_sql_common::database::{DatabaseConnector, DatabaseExecutor, DatabaseTran
 use cdk_sql_common::pool::{self, DatabaseConfig, DatabasePool, PoolBackend};
 use cdk_sql_common::stmt::{Column, Statement};
 use cdk_sql_common::SQLWalletDatabase;
-use cdk_sqlite::SqliteConnectionManager;
+use cdk_sqlite::{SqliteConfig, SqliteConnectionManager};
 use tokio::sync::oneshot;
 
 use crate::wallet::test_utils::{
@@ -21,7 +21,6 @@ use crate::wallet::test_utils::{
 use crate::Amount;
 
 type Sqlite = <SqliteConnectionManager as DatabasePool>::Connection;
-type SqliteConfig = <SqliteConnectionManager as DatabasePool>::Config;
 type SqliteTransaction = <Sqlite as DatabaseConnector>::Transaction;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,7 +229,7 @@ async fn check_cancellation(preparation: Preparation, proof_amount: u64) {
         let gate = Arc::new(Mutex::new(None));
         let db = Arc::new(
             SQLWalletDatabase::<PoolBackend<Manager>>::new(Config {
-                sqlite: Arc::new(SqliteConfig::from(":memory:")),
+                sqlite: Arc::new(SqliteConfig::memory()),
                 gate: gate.clone(),
                 counter_hook: Arc::new(Mutex::new(None)),
             })
@@ -375,7 +374,7 @@ async fn swap_persists_own_counter_range_under_concurrent_counter_bump() {
     let counter_hook = Arc::new(Mutex::new(Some(CounterHook::BumpOnce(5))));
     let db = Arc::new(
         SQLWalletDatabase::<PoolBackend<Manager>>::new(Config {
-            sqlite: Arc::new(SqliteConfig::from(":memory:")),
+            sqlite: Arc::new(SqliteConfig::memory()),
             gate: Arc::new(Mutex::new(None)),
             counter_hook,
         })
@@ -442,7 +441,7 @@ async fn swap_create_swap_failure_compensates_reservation_and_saga() {
     let counter_hook = Arc::new(Mutex::new(None));
     let db = Arc::new(
         SQLWalletDatabase::<PoolBackend<Manager>>::new(Config {
-            sqlite: Arc::new(SqliteConfig::from(":memory:")),
+            sqlite: Arc::new(SqliteConfig::memory()),
             gate: Arc::new(Mutex::new(None)),
             counter_hook: counter_hook.clone(),
         })

@@ -13,7 +13,7 @@ use {
     cdk_common::database::MintKeysDatabase,
     cdk_common::CurrencyUnit,
     cdk_signatory::{db_signatory, start_grpc_server},
-    cdk_sqlite::MintSqliteDatabase,
+    cdk_sqlite::{MintSqliteDatabase, SqliteConfig},
     std::collections::HashMap,
     std::net::SocketAddr,
     std::str::FromStr,
@@ -144,10 +144,10 @@ pub async fn cli_main() -> Result<()> {
         match args.engine {
             Engine::Sqlite => {
                 let sql_path = work_dir.join("cdk-cli.sqlite");
-                #[cfg(not(feature = "sqlcipher"))]
-                let db = MintSqliteDatabase::new(&sql_path).await?;
+                let config = SqliteConfig::file(&sql_path)?;
                 #[cfg(feature = "sqlcipher")]
-                let db = MintSqliteDatabase::new((sql_path, args.password)).await?;
+                let config = config.with_password(args.password);
+                let db = MintSqliteDatabase::new(config).await?;
 
                 Arc::new(db)
             }

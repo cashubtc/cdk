@@ -1185,7 +1185,7 @@ mod tests {
     async fn create_blind_auth_test_state() -> MintState {
         let db = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
         let auth_db = Arc::new(
-            cdk_sqlite::mint::MintSqliteAuthDatabase::new(":memory:")
+            cdk_sqlite::mint::MintSqliteAuthDatabase::new(cdk_sqlite::SqliteConfig::memory())
                 .await
                 .unwrap(),
         );

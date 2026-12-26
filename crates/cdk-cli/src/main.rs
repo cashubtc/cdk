@@ -13,7 +13,7 @@ use cdk::cdk_database::WalletDatabase;
 use cdk::nuts::CurrencyUnit;
 #[cfg(feature = "redb")]
 use cdk_redb::WalletRedbDatabase;
-use cdk_sqlite::WalletSqliteDatabase;
+use cdk_sqlite::{SqliteConfig, WalletSqliteDatabase};
 use clap::{Parser, Subcommand, ValueEnum};
 use tracing::Level;
 use tracing_subscriber::EnvFilter;
@@ -224,11 +224,14 @@ async fn main() -> Result<()> {
     {
         #[cfg(not(feature = "sqlcipher"))]
         WalletStore::Sqlite => {
-            Arc::new(WalletSqliteDatabase::new(&work_dir.join("cdk-cli.sqlite")).await?)
+            let config = SqliteConfig::file(work_dir.join("cdk-cli.sqlite"))?;
+            Arc::new(WalletSqliteDatabase::new(config).await?)
         }
         #[cfg(feature = "sqlcipher")]
         WalletStore::Sqlcipher(password) => {
-            Arc::new(WalletSqliteDatabase::new((work_dir.join("cdk-cli.sqlite"), password)).await?)
+            let config =
+                SqliteConfig::file(work_dir.join("cdk-cli.sqlite"))?.with_password(password);
+            Arc::new(WalletSqliteDatabase::new(config).await?)
         }
         #[cfg(feature = "redb")]
         WalletStore::Redb => Arc::new(WalletRedbDatabase::new(&work_dir.join("cdk-cli.redb"))?),

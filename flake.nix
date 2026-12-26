@@ -523,6 +523,7 @@
             else if
               builtins.match ".*cdk-http-client.*" cargoArgs != null
               || builtins.match ".*cdk-mint-rpc.*" cargoArgs != null
+              || builtins.match ".*cdk-sqlite.*" cargoArgs != null
             then
               "--lib --tests"
             else
@@ -535,6 +536,7 @@
           "cargo test --profile ci --tests -p cdk-http-client"
           "cargo test --profile ci --bins -p cdk-cli"
           "cargo test --profile ci --tests -p cdk-mint-rpc"
+          "cargo test --profile ci --tests -p cdk-sqlite"
           "cargo test --profile ci --lib -p cdk-nostr --all-features"
         ];
 

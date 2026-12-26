@@ -2210,11 +2210,15 @@ macro_rules! impl_ffi_wallet_database {
 }
 
 /// FFI-safe database type enum
+///
+/// The `Sqlite` path `":memory:"` is deprecated; use `SqliteInMemory` instead.
 #[derive(uniffi::Enum, Clone)]
 pub enum WalletDbBackend {
     Sqlite {
         path: String,
     },
+    /// A SQLite database held in memory and lost when it is dropped.
+    SqliteInMemory,
     #[cfg(feature = "postgres")]
     Postgres {
         url: String,
@@ -2236,9 +2240,14 @@ pub enum WalletDbBackend {
 /// wrapped in `Arc<dyn Trait>` inside an enum variant work across the FFI boundary.
 #[derive(uniffi::Enum)]
 pub enum WalletStore {
+    /// A SQLite database file at `path`.
+    ///
+    /// The path `":memory:"` is deprecated; use `SqliteInMemory` instead.
     Sqlite {
         path: String,
     },
+    /// A SQLite database held in memory and lost when it is dropped.
+    SqliteInMemory,
     #[cfg(feature = "postgres")]
     Postgres {
         url: String,
@@ -2253,9 +2262,23 @@ pub enum WalletStore {
 /// Wallet operations may later write to this SQLite database. Mobile hosts are
 /// responsible for choosing a durable file path and coordinating background
 /// lifecycle transitions around wallet calls.
+///
+/// The path `":memory:"` is deprecated; use [`sqlite_in_memory_wallet_store`]
+/// instead.
 #[uniffi::export]
 pub fn sqlite_wallet_store(path: String) -> WalletStore {
     WalletStore::Sqlite { path }
+}
+
+/// Create a wallet store backed by an in-memory SQLite database.
+///
+/// The database is lost when the wallet is dropped, so use it only for
+/// ephemeral wallets. SQLite is called directly from Rust, unlike a
+/// [`WalletSqliteDatabase`] passed to [`custom_wallet_store`], which goes
+/// through foreign callbacks.
+#[uniffi::export]
+pub fn sqlite_in_memory_wallet_store() -> WalletStore {
+    WalletStore::SqliteInMemory
 }
 
 /// Create a PostgreSQL-backed wallet store.
@@ -2286,6 +2309,10 @@ pub fn resolve_wallet_store(store: WalletStore) -> Result<Arc<dyn WalletDatabase
             let sqlite = WalletSqliteDatabase::new(path)?;
             Ok(sqlite as Arc<dyn WalletDatabase>)
         }
+        WalletStore::SqliteInMemory => {
+            let sqlite = WalletSqliteDatabase::new_in_memory()?;
+            Ok(sqlite as Arc<dyn WalletDatabase>)
+        }
         #[cfg(feature = "postgres")]
         WalletStore::Postgres { url } => {
             let pg = WalletPostgresDatabase::new(url)?;
@@ -2301,6 +2328,10 @@ pub fn create_wallet_db(backend: WalletDbBackend) -> Result<Arc<dyn WalletDataba
     match backend {
         WalletDbBackend::Sqlite { path } => {
             let sqlite = WalletSqliteDatabase::new(path)?;
+            Ok(sqlite as Arc<dyn WalletDatabase>)
+        }
+        WalletDbBackend::SqliteInMemory => {
+            let sqlite = WalletSqliteDatabase::new_in_memory()?;
             Ok(sqlite as Arc<dyn WalletDatabase>)
         }
         #[cfg(feature = "postgres")]
@@ -2379,6 +2410,33 @@ mod tests {
             Some(vec![42])
         );
         assert!(run(foreign.get_mints()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn in_memory_sqlite_store_and_backend_open_a_fresh_database() {
+        for open in [
+            || resolve_wallet_store(sqlite_in_memory_wallet_store()),
+            || create_wallet_db(WalletDbBackend::SqliteInMemory),
+        ] {
+            let db = open().unwrap();
+            run(db.kv_write(
+                "memory".to_owned(),
+                "".to_owned(),
+                "key".to_owned(),
+                vec![42],
+            ))
+            .unwrap();
+            assert_eq!(
+                run(db.kv_read("memory".to_owned(), "".to_owned(), "key".to_owned())).unwrap(),
+                Some(vec![42])
+            );
+
+            let other = open().unwrap();
+            assert_eq!(
+                run(other.kv_read("memory".to_owned(), "".to_owned(), "key".to_owned())).unwrap(),
+                None
+            );
+        }
     }
 
     fn proof_info() -> CdkProofInfo {
