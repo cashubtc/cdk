@@ -56,6 +56,14 @@ pub enum FfiError {
         /// Human-readable message of the underlying error.
         error_message: String,
     },
+
+    /// A NUT-16 fountain frame belongs to a different transfer than the one
+    /// being decoded. Call `TokenFountainDecoder.reset` to switch transfers.
+    #[error("{error_message}")]
+    FountainTransferMismatch {
+        /// Human-readable error message
+        error_message: String,
+    },
 }
 
 impl FfiError {
@@ -120,7 +128,12 @@ impl From<cdk::nuts::nut00::Error> for FfiError {
 
 impl From<cdk::nuts::nut16::Error> for FfiError {
     fn from(err: cdk::nuts::nut16::Error) -> Self {
-        FfiError::internal(err)
+        match err {
+            cdk::nuts::nut16::Error::FountainTransferMismatch => Self::FountainTransferMismatch {
+                error_message: err.to_string(),
+            },
+            err => FfiError::internal(err),
+        }
     }
 }
 
