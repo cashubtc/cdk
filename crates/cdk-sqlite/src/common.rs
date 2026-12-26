@@ -13,8 +13,8 @@ use crate::sqlcipher_key::SqlcipherKey;
 
 /// The config need to create a new SQLite connection
 pub struct Config {
-    path: Option<String>,
-    password: Option<SqlcipherKey>,
+    pub(crate) path: Option<String>,
+    pub(crate) password: Option<SqlcipherKey>,
     /// Set once the in-memory database has been opened. It lives only inside its
     /// single connection, so a second open means that connection was discarded.
     in_memory_opened: AtomicBool,

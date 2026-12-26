@@ -1,11 +1,16 @@
 //! SQLite storage backend for cdk
 
+mod backend;
 mod common;
+mod connection;
+mod manager;
 mod query;
 mod sqlcipher_key;
 
-pub use common::SqliteConnectionManager;
-pub use sqlcipher_key::{SqlcipherKey, SqlcipherKeyError};
+pub use self::backend::SqliteBackend;
+pub use self::common::{Config, SqliteConnectionManager};
+pub use self::connection::{SqliteConnection, SqliteTransaction};
+pub use self::sqlcipher_key::{SqlcipherKey, SqlcipherKeyError};
 
 #[cfg(feature = "mint")]
 pub mod mint;
