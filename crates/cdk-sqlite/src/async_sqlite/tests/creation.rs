@@ -113,6 +113,19 @@ fn statement_without_runtime_returns_error_and_keeps_connection_usable() {
 }
 
 #[test]
+fn transaction_without_runtime_returns_error_and_keeps_connection_usable() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let fixture = runtime.block_on(Fixture::new());
+    let connection = runtime.block_on(fixture.pool.get()).unwrap();
+    let result = without_runtime(super::Transaction::new(connection));
+    assert!(
+        matches!(result, Err(cdk_common::database::Error::Internal(message))
+        if message == "SQLite operations require a Tokio runtime")
+    );
+    runtime.block_on(fixture.assert_clean_and_write(vec![]));
+}
+
+#[test]
 fn blocking_statement_enters_the_callers_tracing_span() {
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
