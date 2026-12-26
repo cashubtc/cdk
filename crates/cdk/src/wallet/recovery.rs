@@ -14,17 +14,20 @@
 //!   - If successful: The wallet completes the local state update (e.g. marking proofs spent).
 //!   - If failed/unknown: The wallet may rollback or retry depending on the specific state.
 
+use core::fmt;
 use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
-use cdk_common::wallet::{ProofInfo, WalletSagaState};
+use cdk_common::wallet::{
+    OperationData, OperationKind, ProofInfo, TransactionId, WalletSaga, WalletSagaState,
+};
 use cdk_common::BlindedMessage;
 use tracing::instrument;
 
 use crate::dhke::construct_proofs;
 use crate::nuts::{
-    BlindSignature, CheckStateRequest, PreMintSecrets, Proofs, RestoreRequest, RestoreResponse,
-    State, SwapRequest,
+    BlindSignature, CheckStateRequest, PreMintSecrets, Proofs, PublicKey, RestoreRequest,
+    RestoreResponse, State, SwapRequest,
 };
 use crate::wallet::blind_signature::{
     validate_mint_response_signatures, SignatureAmountValidation,
@@ -48,29 +51,126 @@ struct OutputRecoveryParams<'a> {
 /// Whether all requested outputs must have been signed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OutputRecoveryMode {
-    /// Fixed outputs from swap, receive, or issuance must all be recovered.
+    /// Fixed outputs from swap or issuance must all be recovered.
     Complete,
+    /// Fixed outputs from receive must either all be recovered or all be absent.
+    ///
+    /// An empty restore response for a receive with spent inputs indicates the
+    /// mint signed none of this wallet's outputs because the incoming token was
+    /// spent elsewhere. A non-empty partial subset is still rejected.
+    CompleteOrEmpty,
     /// Melt change may leave some blank outputs unsigned.
     Partial,
 }
 
 /// Report of recovery operations performed by [`Wallet::recover_incomplete_sagas`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+///
+/// The counts summarize `operations`, which holds one entry per incomplete
+/// operation the call processed.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RecoveryReport {
     /// Operations successfully completed after crash
     pub recovered: usize,
-    /// Operations rolled back (resources released)
+    /// Operations rolled back (resources released), including receives whose
+    /// token was spent elsewhere
     pub compensated: usize,
     /// Operations still pending (will retry on next call)
     pub skipped: usize,
     /// Operations that could not be recovered
     pub failed: usize,
+    /// Outcome of each operation, in the order they were processed
+    pub operations: Vec<RecoveredOperation>,
 }
 
 impl RecoveryReport {
     /// Returns true if no operations were recovered, compensated, skipped, or failed.
     pub fn is_empty(&self) -> bool {
         self.recovered == 0 && self.compensated == 0 && self.skipped == 0 && self.failed == 0
+    }
+
+    /// Add an operation and count its outcome.
+    fn push(&mut self, operation: RecoveredOperation) {
+        match operation.outcome {
+            RecoveryOutcome::Completed => self.recovered += 1,
+            RecoveryOutcome::Compensated | RecoveryOutcome::SpentElsewhere => self.compensated += 1,
+            RecoveryOutcome::Skipped => self.skipped += 1,
+            RecoveryOutcome::Failed => self.failed += 1,
+        }
+        self.operations.push(operation);
+    }
+}
+
+/// What [`Wallet::recover_incomplete_sagas`] did with one incomplete operation.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RecoveredOperation {
+    /// Operation (saga) ID, also stored as `saga_id` on the operation's transactions
+    pub operation_id: uuid::Uuid,
+    /// Kind of operation
+    pub kind: OperationKind,
+    /// For receives, the token as submitted. `None` for other operations and
+    /// for receives started from proofs without a token.
+    ///
+    /// The token may still be spendable, so treat it as a secret.
+    pub token: Option<String>,
+    /// For receives, the Ys of the input proofs, sorted. Empty for other
+    /// operations and when the wallet no longer has a record of the inputs.
+    pub input_ys: Vec<PublicKey>,
+    /// Outcome of the recovery
+    pub outcome: RecoveryOutcome,
+}
+
+impl fmt::Debug for RecoveredOperation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecoveredOperation")
+            .field("operation_id", &self.operation_id)
+            .field("kind", &self.kind)
+            .field("token", &self.token.as_ref().map(|_| "[redacted]"))
+            .field("input_ys", &self.input_ys)
+            .field("outcome", &self.outcome)
+            .finish()
+    }
+}
+
+/// Outcome of recovering one incomplete operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RecoveryOutcome {
+    /// The operation took effect.
+    ///
+    /// For a receive, the mint signed this operation's outputs and the wallet
+    /// stored them, except outputs that have been spent since. The receive may
+    /// therefore add less than its amount to the balance, or nothing.
+    ///
+    /// For a swap, the inputs are spent. If the mint refused to restore the
+    /// outputs, they are not in the wallet yet and [`Wallet::restore`] is
+    /// needed to find them.
+    ///
+    /// For a send, the token exists. An unclaimed send stays incomplete and is
+    /// reported again by later calls. If the send was being revoked, read its
+    /// transaction status to learn how it ended.
+    Completed,
+    /// The operation did not take effect and was rolled back.
+    Compensated,
+    /// The inputs of a receive were spent, but the mint signed none of this
+    /// operation's outputs, so this operation received nothing.
+    ///
+    /// The spender can be another wallet, or another receive of the same token
+    /// by this wallet.
+    SpentElsewhere,
+    /// The result is not known yet, for example because the mint is unreachable
+    /// or a payment is pending. A later call tries again.
+    Skipped,
+    /// Recovery returned an error, which is logged.
+    Failed,
+}
+
+impl From<RecoveryAction> for RecoveryOutcome {
+    fn from(action: RecoveryAction) -> Self {
+        match action {
+            RecoveryAction::Recovered => Self::Completed,
+            RecoveryAction::Compensated => Self::Compensated,
+            RecoveryAction::SpentElsewhere => Self::SpentElsewhere,
+            RecoveryAction::Skipped => Self::Skipped,
+        }
     }
 }
 
@@ -83,8 +183,22 @@ pub enum RecoveryAction {
     Recovered,
     /// The saga was compensated (rolled back)
     Compensated,
+    /// The saga was cleaned up: its inputs were spent without signing its outputs
+    SpentElsewhere,
     /// The saga was skipped (e.g., mint unreachable, payment pending)
     Skipped,
+}
+
+/// What the mint reports about a set of proofs that one request spends together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MintProofsState {
+    /// Every proof is spent.
+    Spent,
+    /// A request using some of the proofs is still in progress at the mint.
+    Pending,
+    /// Nothing is in progress and at least one proof is unspent, so no request
+    /// spending all of them took effect.
+    NotSpent,
 }
 
 /// Detailed result of a restore attempt against the mint.
@@ -166,13 +280,8 @@ impl RecoveryHelpers for Wallet {
             return Ok(false);
         }
 
-        let ys: Vec<_> = proofs.iter().map(|p| p.y).collect();
-        let response = self
-            .client
-            .post_check_state(CheckStateRequest { ys })
-            .await?;
-
-        Ok(response.states.iter().all(|s| s.state == State::Spent))
+        let ys = proofs.iter().map(|p| p.y).collect();
+        Ok(self.mint_proofs_state(ys).await? == MintProofsState::Spent)
     }
 
     /// Restore outputs using stored blinded messages.
@@ -292,6 +401,104 @@ impl RecoveryHelpers for Wallet {
 }
 
 impl Wallet {
+    /// Ask the mint for the state of each proof with the given Ys.
+    ///
+    /// Returns an error if the response doesn't cover every Y, so an incomplete
+    /// response is never taken as an answer.
+    pub(crate) async fn mint_states_by_y(
+        &self,
+        ys: &[PublicKey],
+    ) -> Result<HashMap<PublicKey, State>, Error> {
+        let response = self
+            .client
+            .post_check_state(CheckStateRequest { ys: ys.to_vec() })
+            .await?;
+
+        let states_by_y: HashMap<_, _> = response
+            .states
+            .into_iter()
+            .map(|proof_state| (proof_state.y, proof_state.state))
+            .collect();
+
+        ys.iter()
+            .map(|y| {
+                let state = states_by_y.get(y).ok_or_else(|| {
+                    Error::InvalidMintResponse(
+                        "check state response does not cover every requested proof".to_owned(),
+                    )
+                })?;
+                Ok((*y, *state))
+            })
+            .collect()
+    }
+
+    /// Ask the mint for the combined state of the proofs with the given Ys.
+    pub(crate) async fn mint_proofs_state(
+        &self,
+        ys: Vec<PublicKey>,
+    ) -> Result<MintProofsState, Error> {
+        let mut combined = MintProofsState::Spent;
+        for state in self.mint_states_by_y(&ys).await?.into_values() {
+            match state {
+                State::Spent => {}
+                State::Unspent => combined = MintProofsState::NotSpent,
+                State::Pending | State::Reserved | State::PendingSpent => {
+                    return Ok(MintProofsState::Pending)
+                }
+            }
+        }
+
+        Ok(combined)
+    }
+
+    /// Ys of the input proofs of a receive saga.
+    ///
+    /// A second receive of the same token takes over the stored proofs, so fall
+    /// back to the Ys recorded on the transaction of this saga.
+    pub(crate) async fn receive_input_ys(
+        &self,
+        saga_id: &uuid::Uuid,
+    ) -> Result<Vec<PublicKey>, Error> {
+        let pending_proofs = self.localstore.get_reserved_proofs(saga_id).await?;
+        // Stores return reserved proofs in different orders (redb by Y,
+        // SQLite by insertion), so sort to keep the report independent of it.
+        let mut ys: Vec<PublicKey> = if pending_proofs.is_empty() {
+            self.localstore
+                .get_transaction(TransactionId::from_saga_id(*saga_id))
+                .await?
+                .map(|transaction| transaction.ys)
+                .unwrap_or_default()
+        } else {
+            pending_proofs.into_iter().map(|proof| proof.y).collect()
+        };
+        ys.sort();
+        Ok(ys)
+    }
+
+    /// Token and input Ys that identify a saga in the recovery report.
+    async fn recovery_identity(&self, saga: &WalletSaga) -> (Option<String>, Vec<PublicKey>) {
+        let data = match &saga.data {
+            OperationData::Receive(data) => data,
+            _ => return (None, Vec::new()),
+        };
+
+        // The Ys only label the report, so failing to read them must not stop
+        // the recovery.
+        let input_ys = match self.receive_input_ys(&saga.id).await {
+            Ok(ys) => ys,
+            Err(e) => {
+                tracing::warn!(
+                    "Receive saga {} - can't read input Ys for the recovery report: {}",
+                    saga.id,
+                    escape_log_value(&e)
+                );
+                Vec::new()
+            }
+        };
+
+        (data.token.clone(), input_ys)
+    }
+
     /// Construct the proofs for the signatures of a replayed request.
     ///
     /// The secrets are re-derived from the stored counter range, which yields
@@ -445,6 +652,11 @@ impl Wallet {
     /// proofs from being stuck in reserved states. Requires network connection.
     /// Run before starting other wallet operations, with no other wallet instance
     /// actively using the same store; recovery may release their reservations.
+    ///
+    /// The returned [`RecoveryReport`] has the outcome of each operation. An
+    /// outcome other than [`RecoveryOutcome::Skipped`] or
+    /// [`RecoveryOutcome::Failed`] is usually reported only once, because the
+    /// operation is then no longer incomplete.
     #[instrument(skip(self))]
     pub async fn recover_incomplete_sagas(&self) -> Result<RecoveryReport, Error> {
         self.cleanup_orphaned_quote_reservations().await?;
@@ -474,6 +686,9 @@ impl Wallet {
                 saga.state.state_str()
             );
 
+            // Read before resuming, which removes the inputs of a settled receive.
+            let (token, input_ys) = self.recovery_identity(&saga).await;
+
             let result: Result<RecoveryAction, Error> = match &saga.state {
                 WalletSagaState::Swap(_) => self.resume_swap_saga(&saga).await,
                 WalletSagaState::Send(_) => self.resume_send_saga(&saga).await,
@@ -495,18 +710,21 @@ impl Wallet {
                 }
             };
 
-            match result {
-                Ok(RecoveryAction::Recovered) => {
-                    tracing::info!("Saga {} recovered successfully", saga.id);
-                    report.recovered += 1;
-                }
-                Ok(RecoveryAction::Compensated) => {
-                    tracing::info!("Saga {} compensated (rolled back)", saga.id);
-                    report.compensated += 1;
-                }
-                Ok(RecoveryAction::Skipped) => {
-                    tracing::info!("Saga {} skipped", saga.id);
-                    report.skipped += 1;
+            let outcome = match result {
+                Ok(action) => {
+                    match action {
+                        RecoveryAction::Recovered => {
+                            tracing::info!("Saga {} recovered successfully", saga.id)
+                        }
+                        RecoveryAction::Compensated => {
+                            tracing::info!("Saga {} compensated (rolled back)", saga.id)
+                        }
+                        RecoveryAction::SpentElsewhere => {
+                            tracing::info!("Saga {} cleaned up, inputs spent elsewhere", saga.id)
+                        }
+                        RecoveryAction::Skipped => tracing::info!("Saga {} skipped", saga.id),
+                    }
+                    RecoveryOutcome::from(action)
                 }
                 Err(e) => {
                     tracing::error!(
@@ -514,9 +732,17 @@ impl Wallet {
                         saga.id,
                         escape_log_value(&e)
                     );
-                    report.failed += 1;
+                    RecoveryOutcome::Failed
                 }
-            }
+            };
+
+            report.push(RecoveredOperation {
+                operation_id: saga.id,
+                kind: saga.kind,
+                token,
+                input_ys,
+                outcome,
+            });
         }
 
         tracing::info!(
@@ -617,14 +843,13 @@ impl Wallet {
                 "restore response contains duplicate, unrequested, or unpaired outputs".to_owned(),
             ));
         }
-        // A subset is not enough to finish an operation with fixed outputs.
-        if mode == OutputRecoveryMode::Complete && !expected.is_empty() {
-            return Err(Error::InvalidMintResponse(
-                "restore response does not cover every expected output exactly once".to_owned(),
-            ));
-        }
-
         if restore_response.signatures.is_empty() {
+            if mode == OutputRecoveryMode::Complete && !expected.is_empty() {
+                return Err(Error::InvalidMintResponse(
+                    "restore response does not cover every expected output exactly once".to_owned(),
+                ));
+            }
+
             tracing::warn!(
                 "{} saga {} - mint returned no signatures. \
                  Outputs may have already been saved or mint doesn't have them.",
@@ -632,6 +857,17 @@ impl Wallet {
                 saga_id
             );
             return Ok(OutputRecoveryResult::EmptyResponse);
+        }
+
+        // A non-empty subset is not enough to finish an operation with fixed outputs.
+        if matches!(
+            mode,
+            OutputRecoveryMode::Complete | OutputRecoveryMode::CompleteOrEmpty
+        ) && !expected.is_empty()
+        {
+            return Err(Error::InvalidMintResponse(
+                "restore response does not cover every expected output exactly once".to_owned(),
+            ));
         }
 
         // Get keyset ID from the first blinded message
@@ -999,9 +1235,7 @@ mod tests {
         use cdk_common::amount::{FeeAndAmounts, SplitTarget};
         use cdk_common::wallet::{SwapOperationData, SwapSagaState, TransactionStatus};
 
-        use crate::nuts::{
-            BlindSignature, CheckStateResponse, CurrencyUnit, PreMintSecrets, RestoreResponse,
-        };
+        use crate::nuts::{BlindSignature, CurrencyUnit, PreMintSecrets, RestoreResponse};
         use crate::Error;
 
         for (kind, repeated_amounts) in [
@@ -1112,9 +1346,7 @@ mod tests {
             }
             let stage_spent_inputs = || {
                 client.set_post_swap_response(Err(Error::TokenAlreadySpent));
-                client.set_check_state_response(Ok(CheckStateResponse {
-                    states: vec![(input.y, State::Spent).into()],
-                }));
+                client.set_proof_state(input.y, State::Spent);
             };
             db.add_saga(WalletSaga::new(
                 saga_id,
@@ -1141,11 +1373,9 @@ mod tests {
             unknown_outputs[0].blinded_secret = test_proof(keyset_id, 1).c;
             // Repeated denominations let a valid duplicate signature preserve
             // both count and total amount while omitting an expected identity.
-            let invalid_responses = [
-                RestoreResponse {
-                    outputs: vec![],
-                    signatures: vec![],
-                },
+            // Receive sagas treat an empty restore response as an externally
+            // spent incoming token rather than an incomplete response.
+            let mut invalid_responses = vec![
                 RestoreResponse {
                     outputs: outputs[..1].to_vec(),
                     signatures: signatures[..1].to_vec(),
@@ -1163,6 +1393,15 @@ mod tests {
                     signatures: signatures[..1].to_vec(),
                 },
             ];
+            if !receive {
+                invalid_responses.insert(
+                    0,
+                    RestoreResponse {
+                        outputs: vec![],
+                        signatures: vec![],
+                    },
+                );
+            }
             for (case, response) in invalid_responses.into_iter().enumerate() {
                 client._set_restore_response(Ok(response));
                 stage_spent_inputs();

@@ -8,12 +8,15 @@
 //! ```text
 //! [saga created] ──► ProofsPending ──► SwapRequested ──► [completed]
 //!                         │                  │
-//!                         │                  ├─ replay succeeds ───► [completed]
-//!                         │                  ├─ proofs spent ──────► [completed] (via /restore)
-//!                         │                  ├─ proofs not spent ──► [compensated]
-//!                         │                  └─ mint unreachable ──► [skipped]
+//!                         │                  ├─ outputs stored or spent since ► [completed]
+//!                         │                  ├─ replay succeeds ──────────────► [completed]
+//!                         │                  ├─ proofs spent + restored ──────► [completed] (via /restore)
+//!                         │                  ├─ proofs spent + empty restore ─► [spent elsewhere]
+//!                         │                  ├─ proofs not spent ─────────────► [compensated]
+//!                         │                  ├─ proofs pending at the mint ───► [skipped]
+//!                         │                  └─ mint or restore unavailable ──► [skipped]
 //!                         │
-//!                         └─ recovery ─────────────────────────────► [compensated]
+//!                         └─ recovery ────────────────────────────────────────► [compensated]
 //! ```
 //!
 //! # States
@@ -27,9 +30,10 @@
 //!
 //! | Outcome | Description |
 //! |---------|-------------|
-//! | `[completed]` | Receive succeeded, new proofs saved to wallet |
+//! | `[completed]` | Receive succeeded, new proofs saved to wallet unless spent since |
 //! | `[compensated]` | Receive failed, pending input proofs removed |
-//! | `[skipped]` | Recovery deferred (mint unreachable), will retry on next recovery |
+//! | `[spent elsewhere]` | Inputs were spent without signing this receive's outputs, pending input proofs removed |
+//! | `[skipped]` | Recovery deferred (mint unreachable or proofs pending there), will retry on next recovery |
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -717,6 +721,7 @@ mod tests {
 
         // The mint may have spent the inputs even though its response was invalid.
         // Keep the request so recovery can obtain valid signatures later.
+        mock.set_proof_state(input.y().unwrap(), State::Spent);
         mock.set_post_swap_response(Ok(SwapResponse {
             signatures: vec![valid_signature],
         }));
