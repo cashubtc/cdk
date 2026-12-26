@@ -1146,11 +1146,9 @@ impl Wallet {
                 token.mint_url()?
             )));
         }
-        // We need the keysets information to properly convert from token proof to proof
-        let proofs = self.token_proofs(token).await?;
-
-        for proof in proofs {
-            let secret: nut10::Secret = (&proof.secret).try_into()?;
+        // Only the secrets are checked, so no keyset lookup is needed
+        for secret in token.token_secrets() {
+            let secret: nut10::Secret = secret.try_into()?;
 
             let proof_conditions: SpendingConditions = secret.try_into()?;
 
