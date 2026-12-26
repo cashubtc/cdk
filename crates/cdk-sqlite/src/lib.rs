@@ -1,7 +1,7 @@
 //! SQLite storage backend for cdk
 
-mod async_sqlite;
 mod common;
+mod query;
 mod sqlcipher_key;
 
 pub use common::SqliteConnectionManager;

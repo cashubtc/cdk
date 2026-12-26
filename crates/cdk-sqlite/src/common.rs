@@ -8,7 +8,7 @@ use cdk_sql_common::pool::{self, DatabasePool};
 use cdk_sql_common::value::Value;
 use sqlite_thin::{ffi, Connection, OptionalExtension, SqliteError};
 
-use crate::async_sqlite;
+use crate::query;
 use crate::sqlcipher_key::SqlcipherKey;
 
 /// The config need to create a new SQLite connection
@@ -61,7 +61,7 @@ pub struct SqliteConnectionManager;
 impl DatabasePool for SqliteConnectionManager {
     type Config = Config;
 
-    type Connection = async_sqlite::AsyncSqlite;
+    type Connection = query::AsyncSqlite;
 
     type Error = sqlite_thin::Error;
 
@@ -130,7 +130,7 @@ impl DatabasePool for SqliteConnectionManager {
             config.in_memory_opened.store(true, Ordering::SeqCst);
         }
 
-        Ok(async_sqlite::AsyncSqlite::new(conn, stale))
+        Ok(query::AsyncSqlite::new(conn, stale))
     }
 }
 
