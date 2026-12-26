@@ -26,6 +26,177 @@
 
 - cdk-common/cdk/cdk-ffi: **BREAKING** - Remove the shared `wallet::Wallet` trait and its forwarding implementations. Use concrete wallet methods instead; see the [v0.19 migration guide](docs/migrations/v0.19.md#wallet-trait-removal). The exported UniFFI API is unchanged.
 
+## [0.18.9](https://github.com/cashubtc/cdk/releases/tag/v0.18.9)
+
+### Summary
+
+Version 0.18.9 trims native binding binaries, preserves host applications’ logging settings, and restores the default secp256k1 tables for desktop and server builds.
+
+### Changed
+
+- cdk-ffi: Reduces binding size by trimming dependencies and optimizing release profiles, linking, and SQLite builds. The bindings retain bundled SQLite on iOS 14 and 16 KiB page alignment on Android (#3201, #3202) ([thesimplekid]).
+
+### Fixed
+
+- cdk-ffi: Initializing logging now preserves an existing tracing subscriber installed by the host application (#3206) ([thesimplekid]).
+- cdk-mintd, cdk-cli: Release builds no longer inherit the Swift bindings’ secp256k1 `lowmemory` feature. Android, iOS, and published Swift packages still use the smaller tables ([thesimplekid]).
+- cdk-bdk: Enables Tokio’s test utilities for standalone Esplora tests so they can run independently of the rest of the workspace ([thesimplekid]).
+
+## [0.18.8](https://github.com/cashubtc/cdk/releases/tag/v0.18.8)
+
+### Summary
+
+Version 0.18.8 limits the work a WebSocket client can cause on the mint: incoming messages are capped in size, repeated subscription filters are deduplicated, and subscription backfill is bounded and stops when the client goes away. It also updates the LDK crates to 0.2.9.
+
+### Added
+
+- cdk-common: `Subscriber::is_closed` and `Subscriber::closed` report when the subscription has been cancelled or its channel closed, so backfill work can stop early ([thesimplekid]).
+
+### Changed
+
+- cdk-ldk-node: Updates `ldk-node` to 0.7.1, `lightning` to 0.2.9, `lightning-invoice` to 0.34.9, `lightning-types` to 0.3.9, `lightning-liquidity` to 0.2.9, and `lightning-persister` and `lightning-transaction-sync` to 0.2.8 (#3128) ([thesimplekid]).
+
+### Fixed
+
+- cdk-axum: WebSocket messages and frames larger than 512 KiB are rejected and the connection is closed. Requests are parsed without building an intermediate `serde_json::Value` or copying the incoming text frame ([thesimplekid]).
+- cdk-common: Repeated filters in a subscription request are deduplicated, keeping their original order; invalid filters are still rejected ([thesimplekid]).
+- cdk: Subscription backfill stops when the client unsubscribes or disconnects, apart from payment checks already in flight, and the mint runs at most 32 backfills concurrently ([thesimplekid]).
+
+## [0.18.7](https://github.com/cashubtc/cdk/releases/tag/v0.18.7)
+
+### Summary
+
+Version 0.18.7 validates the amount of BOLT12 invoices fetched by the CLN backend.
+
+### Fixed
+
+- cdk-cln: A BOLT12 invoice returned by `fetchinvoice` must match the requested amount; a melt whose invoice amount differs fails with `Bolt12InvoiceAmountMismatch` ([thesimplekid]).
+
+## [0.18.6](https://github.com/cashubtc/cdk/releases/tag/v0.18.6)
+
+### Summary
+
+Version 0.18.6 raises the minimum `serde_json` version to 1.0.157.
+
+### Changed
+
+- workspace: Requires `serde_json` 1.0.157 or later and updates the stable, MSRV, and fuzz lockfiles to match ([thesimplekid]).
+
+## [0.18.5](https://github.com/cashubtc/cdk/releases/tag/v0.18.5)
+
+### Summary
+
+Version 0.18.5 fixes wallet restore overwriting the state of proofs the wallet already holds, which could make reserved or pending proofs spendable again. The wallet also verifies keysets against their IDs when loading mint metadata.
+
+### Fixed
+
+- cdk: `restore` inserts only proofs the wallet does not already have, preserving the state and operation ownership of stored proofs; previously an unclaimed sent token or a prepared send became spendable again after a restore. Pending proofs not owned by an operation are released when the mint reports them unspent. Restore totals still count every proof found, including those already stored (#2813) ([amartya1523]).
+- cdk: The wallet selects the requested keyset by ID and verifies its keys against the mint's metadata, including when loading cached keys. It refetches invalid cached keysets and rejects conflicting keys for the same ID ([thesimplekid]).
+
+## [0.18.4](https://github.com/cashubtc/cdk/releases/tag/v0.18.4)
+
+### Summary
+
+Version 0.18.4 fixes HTLC refund spending, rejects duplicate spending condition tags and ambiguous short keyset IDs, and corrects wallet handling of melt change after a keyset rotation and of repeated proofs on receive. It also fixes `cdk-mintd` builds that enable BDK without CLN or LND.
+
+### Fixed
+
+- cashu: Short keyset IDs resolve only when they match a single full V2 keyset ID, as required by NUT-00; ambiguous matches return `AmbiguousShortKeysetId` instead of the first match. Full IDs and repeated metadata for the same keyset still resolve (#2861) ([thesimplekid]).
+- cashu: Spending conditions that repeat a `locktime`, `pubkeys`, `refund`, `sigflag`, `n_sigs`, or `n_sigs_refund` tag are rejected with `DuplicateTag` instead of using the first occurrence (#2888) ([robwoodgate]).
+- cashu: Expired HTLCs can be refunded with a signature-only witness that carries no preimage (#2641) ([Arthur031221]).
+- cashu: HTLC verification falls back to the refund path when the receiver path fails, so an expired HTLC can be spent with refund signatures, or as anyone-can-spend, even when the witness also carries a valid preimage (#2894) ([amartya1523]).
+- cdk: Melt change is unblinded with the keyset the blank outputs were created for rather than the keyset active at finalization, so change remains usable when the keyset rotates during a melt (#2753) ([robwoodgate]).
+- cdk: `receive_proofs` rejects repeated proofs before the receive saga starts, so nothing is reserved or recorded for a request the mint would reject (#2867) ([lorenzolfm]).
+- cdk-mintd: Builds with the `bdk` feature but without `cln` or `lnd` compile again; the shared fee defaults are available to the BDK backend (#2846, #3020) ([thesimplekid]).
+
+## [0.18.3](https://github.com/cashubtc/cdk/releases/tag/v0.18.3)
+
+### Summary
+
+Version 0.18.3 fixes FFI runtime teardown panics, hardens SQL transaction cleanup, and prevents lost SQLite in-memory databases from being silently replaced with empty databases.
+
+### Fixed
+
+- cdk-ffi: Dropping an owned Tokio runtime from an async context no longer panics during binding teardown. Drops from synchronous contexts retain graceful blocking shutdown (#2731).
+- cdk-sql-common/cdk-sqlite: Transaction cleanup retains ownership of pooled connections until the transaction has ended and discards connections when cleanup fails, is cancelled, or times out. SQLite skips rollback when no transaction is active, preserving healthy connections (#2769).
+- cdk-sqlite: Losing an in-memory database connection now causes subsequent operations to return a database error instead of silently opening a fresh, empty database (#2769) ([thesimplekid]).
+
+## [0.18.2](https://github.com/cashubtc/cdk/releases/tag/v0.18.2)
+
+### Summary
+
+Version 0.18.2 adds seed-based recovery of signing keys for known mint quotes and fixes persisted wallet quote state, LND payment validation and rounding, and legacy mint configuration imports. It also updates dependencies and improves BDK signing and receive logging.
+Operators upgrading from v0.17 must still follow the [v0.18 migration guide](docs/migrations/v0.18.md).
+
+### Compatibility Notes
+
+- cdk/cdk-common: **BREAKING for custom wallet trait implementations** - The `Wallet` trait requires `fetch_mint_quote_with_key_search`; downstream implementations must add this method ([thesimplekid]).
+- cdk-mintd/cashu: Historical Nutshell BIP32 keysets with IDs containing an explicit zero expiry can be imported while preserving their original IDs and signing keys. This does not change wallet verification: CDK wallets still reject these noncanonical legacy IDs. Preserve the original raw seed and derivation paths when importing; see the migration guide for details ([thesimplekid]).
+
+### Added
+
+- cdk/cdk-ffi: `fetch_mint_quote_with_key_search` recovers a known quote's NUT-20 signing key from the original wallet seed within a caller-specified search limit. Matching keys are stored and the derivation counter advances past the recovered index; existing keys are preserved, NpubCash quotes are skipped, and unsuccessful searches can be retried with a larger limit. Plain `fetch_mint_quote` does not search ([thesimplekid]).
+- cashu: `derive_quote_locking_keys` derives a range of NUT-20 quote keys from a shared parent ([thesimplekid]).
+- cdk-cli: `mint --quote-id` fetches the quote and searches for its signing key with `--key-search-limit` (default 1,000), allowing restored wallets to claim unissued funds using a known quote ID and the original seed. A `restore-mint-quote` SDK example documents the same workflow ([thesimplekid]).
+
+### Changed
+
+- workspace: Refreshed stable and MSRV dependency lockfiles, including security fixes, and raised the rust-lightning requirement to 0.2.7 ([thesimplekid]).
+- cdk-bdk: Requires BDK wallet 3.2 and uses caller-owned signers for both external and change inputs, reconstructing both signers when reloading the wallet ([thesimplekid]).
+
+### Fixed
+
+- cdk: Mint and melt quote status checks return persisted database state, including current versions, ownership, accounting, and retained payment proofs. Recovery reloads quotes before applying updates so stale snapshots do not overwrite recovery changes (#2639) ([asmo]/[thesimplekid]).
+- cdk: Mint quote fetches and status checks reject mismatched response quote IDs. Batch status checks validate response counts and ordered IDs before updating any local quote ([asmo]/[thesimplekid]).
+- cdk-cli: Minting failures propagate to the caller when claiming quotes ([thesimplekid]).
+- cdk-lnd: Amountless BOLT11 quotes and payments require a positive amount; explicit amounts must match fixed-amount invoices, and dispatch lets LND read fixed amounts from the invoice (#2660) ([thesimplekid]).
+- cdk-lnd: MPP payments require an invoice total and a positive shard no larger than that total, with checked amount and fee-limit conversions. Route-query failures before the first send return an authoritative failure; failures after a send remain ambiguous for recovery (#2661) ([thesimplekid]).
+- cdk-lnd: Sat-denominated BOLT11 quotes round the millisatoshi principal up for fixed, MPP, and amountless payments ([thesimplekid]).
+- cdk-bdk: Ignored receive outputs are logged at TRACE instead of DEBUG, reducing noise during repeated scans ([thesimplekid]).
+- cdk-mintd: Existing-mint imports accept legacy metadata pubkeys unrelated to the signing seed. Embedded signers are verified against recorded historical keysets; remote signers are checked against historical IDs, including issuance and redemption records, with a stored-pubkey fallback when no history exists. Later configuration updates and startup continue to enforce the saved signer fingerprint ([thesimplekid]).
+- cashu/cdk-mintd: Historical Nutshell keyset verification is explicitly scoped to imports, preserving canonical keyset generation and normal verification. Legacy import tests also supply the required SQLCipher password ([thesimplekid]).
+- ci: Publishing an older stable release no longer replaces the `mintd:latest` Docker manifests; only the release matching GitHub's latest release updates them (#2562, #2577) ([thesimplekid]).
+
+## [0.18.1](https://github.com/cashubtc/cdk/releases/tag/v0.18.1)
+
+### Summary
+
+Version 0.18.1 improves wallet signature validation and recovery, payment-backend reliability, and PostgreSQL TLS enforcement.
+It also restores compatibility with existing mints using shorter legacy seeds, adds more detailed payment lifecycle logging, and restores the `armeabi-v7a` and `x86` Android targets in binding releases.
+Operators upgrading from v0.17 must still follow the [v0.18 migration guide](docs/migrations/v0.18.md).
+
+### Added
+
+- cdk/cdk-mintd: Structured payment lifecycle logs include quote and saga transitions, incoming payments, issuance totals, melt fee and change outcomes, and the age and idle time of incomplete melt sagas (#2509) ([thesimplekid]).
+
+### Changed
+
+- workspace: Refreshed the stable and MSRV dependency lockfiles ([thesimplekid]).
+
+### Fixed
+
+- cdk: Receive and restore responses validate signature counts, requested amounts and keysets, and supplied DLEQ proofs before storing spendable proofs, while preserving optional DLEQ support and zero-amount placeholders during seed restore (#2547) ([thesimplekid]/[asmo]).
+- cdk: Swap, issuance, and receive recovery retain pending state until every expected output is restored. Empty, partial, duplicate, unknown, or mismatched responses no longer discard recovery state; optional melt change still supports partial recovery (#2548) ([thesimplekid]).
+- cdk: Mint recovery limits backend payment-status checks to ten seconds and defers stalled operations without releasing reserved proofs ([thesimplekid]).
+- cdk/cdk-cln/cdk-ldk-node: Sat-denominated BOLT11 and BOLT12 quote principals round up, payment totals round principal plus actual fees up once, and recovery preserves native-unit status checks. Paid responses with unexpected units retain recovery state instead of releasing input proofs (#2537) ([thesimplekid]).
+- cdk-cln: Payment event streams reconnect with backoff after RPC failures and resume from the persisted payment index (#2514) ([thesimplekid]).
+- cdk-ldk-node: Existing BOLT12 dispatch claims resolve through outgoing payment status, with amounts converted to the requested unit. Other claim errors propagate instead of reporting a terminal failure while a payment may still settle (#2529) ([thesimplekid]).
+- cdk-ldk-node: Replayed paid BOLT12 payments round combined principal and fees up once when converting millisatoshis to satoshis, matching the initial payment path and avoiding excess change ([thesimplekid]).
+- cdk-lnd: Already-expired invoices fail before payment dispatch, preventing melts from remaining pending when LND never creates a payment; existing paid or pending results are preserved (#2497) ([thesimplekid]).
+- cdk-lnd: Replayed paid and pending BOLT11 payments return totals in the requested unit, rounding fractional satoshis up. Already-paid sat quotes no longer fail with `UnitMismatch`, including when the invoice has since expired ([thesimplekid]).
+- cdk-bdk: Replayed outgoing payments return their durable paid or pending state before validation and fee estimation, including when no spendable UTXOs remain, and convert stored amounts to the requested unit (#2523) ([thesimplekid]).
+- cdk-bdk: Bitcoin Core synchronization handles replacement blocks below the previous tip, retries staged wallet writes before reconciliation, and moves bounded block fetching and transaction broadcasting off async workers. Cancellation stops further block fetching (#2526) ([thesimplekid]).
+- cdk-bdk: Esplora requests use a ten-second timeout, zero request concurrency is rejected, and chain backends skip missed polling ticks to avoid catch-up bursts after slow synchronization (#2527) ([thesimplekid]).
+- cdk-axum: NUT-29 batch issuance and status routes reject oversized batches and duplicate quote IDs before per-quote database lookups; status requests also respect the configured issuance limit (#2536) ([thesimplekid]).
+- cdk-sql-common: Keyset fees update in a consistent keyset-ID order to avoid deadlocks between concurrent completed operations (#2542) ([thesimplekid]).
+- cdk-postgres/cdk-mintd: PostgreSQL TLS modes enforce the requested negotiation and certificate verification policy, preserve connection-string settings when no explicit mode is supplied, and reject invalid modes or connector errors. Primary and authentication database settings are validated without connecting (#2553) ([thesimplekid]).
+- cdk-mintd: Startup compares effective PostgreSQL TLS policies, accepting equivalent stored and bootstrap settings while rejecting invalid modes and conflicting policies ([thesimplekid]).
+- cdk-mintd: Malformed management RPC enablement and management RPC/signatory insecure-transport environment overrides resolve to false, including non-Unicode values, while preserving override precedence (#2553) ([thesimplekid]).
+- cdk-mintd: Existing-mint imports, configuration validation and updates, and restarts accept nonempty legacy seeds shorter than 32 bytes. The minimum applies only to new mints using local signing material; remote signatories skip local seed-length checks (#2501) ([thesimplekid]/[asmo]).
+- cdk-mintd: The logging subscriber honors the most verbose configured output, making configured TRACE logging available (#2509) ([thesimplekid]).
+- bindings: Android releases again include `armeabi-v7a` and `x86` native libraries alongside the 64-bit targets (Evan Kaloudis).
+- bindings: FFI release recipes run workflows from the requested release tag, and release-tag checks use the upstream repository (#2494) ([thesimplekid]).
+
 ## [0.18.0](https://github.com/cashubtc/cdk/releases/tag/v0.18.0)
 
 ### Summary
@@ -145,6 +316,16 @@ Key highlights include:
 - cdk-lnbits: Removed first-class LNbits backend support after its announced final support in v0.17; LNbits integrations can move to an external payment processor ([thesimplekid]).
 - cdk: Removed the superseded wallet keyset load/fetch/refresh APIs (#2096) ([crodas]).
 - cdk-http-client: Removed the public `RequestBuilderExt` import requirement (#1608) ([thesimplekid]).
+
+## [0.17.7](https://github.com/cashubtc/cdk/releases/tag/v0.17.7)
+
+### Fixed
+
+- cdk: Limit payment status checks during mint recovery to ten seconds, deferring timed-out sagas without releasing reserved proofs ([thesimplekid]).
+- cdk-lnd: Reject expired Bolt11 invoices before payment dispatch as definitive failures, while preserving existing paid or pending payment results ([thesimplekid]).
+- cdk-integration-tests: Correct fake-wallet tests to keep proofs pending for uncertain payment outcomes, use definitive failures for refund checks, and bound uncertain-payment cases to prevent hangs ([thesimplekid]).
+- release: Run FFI release workflows from the release tag so backport releases use their matching workflow definitions ([thesimplekid]).
+- release: Check for release tags on the upstream remote before publishing crates ([thesimplekid]).
 
 ## [0.17.6](https://github.com/cashubtc/cdk/releases/tag/v0.17.6)
 
@@ -487,6 +668,12 @@ Key highlights include:
 
 ### Added
 - cdk: Add `get_all_mint_info` to MultiMintWallet ([thesimplekid]).
+
+### Fixed
+- cdk-ldk-node: Account for Lightning fee ([thesimplekid]).
+- cdk-ffi: Fix postgres feature support ([thesimplekid]).
+- cdk: Revert database contention prevention that caused issues ([thesimplekid]).
+
 ## [0.14.0](https://github.com/cashubtc/cdk/releases/tag/v0.14.0)
 ### Summary
 This release focuses on reliability and robustness improvements across the codebase. The mint now implements saga patterns for both melt and swap operations, providing better error recovery and state consistency during these critical operations. Async melt processing has been added for improved throughput. The wallet gains a new Tor mint connector with isolated circuits support for enhanced privacy when communicating with mints, along with a MintMetadataCache that delivers significant performance improvements for key and metadata management. A new proof recovery mechanism automatically handles failed wallet operations. MultiMintWallet receives improvements including the ability to check and wait for mint quotes and configure internal wallets. NUT-11 SIG_ALL message aggregation has been updated to match the latest specification. On the infrastructure side, a generic pubsub module has been introduced in cdk-common, and cdk-ffi adds postgres support. Additional highlights include keyset amount tracking and SQL balance calculation optimization for improved performance, wallet functions to pay human readable addresses (BIP353 and Lightning address), invoice decoding for BOLT11 and BOLT12 in the FFI bindings, and a mutation testing infrastructure to ensure security-critical code coverage. The release also brings numerous bug fixes addressing database contention, HTLC witness handling, and quote state management.
@@ -719,6 +906,8 @@ Version 0.12.0 delivers end-to-end BOLT12 offers and payments, adds BIP‑353 ad
 ### Migration
 - cdk-sql-common: Improve migrations with namespaced and global migrations support ([crodas]).
 
+
+## [0.11.1](https://github.com/cashubtc/cdk/releases/tag/v0.11.1)
 
 ## [0.11.0](https://github.com/cashubtc/cdk/releases/tag/v0.11.0)
 
@@ -1124,3 +1313,7 @@ Additionally, this release introduces a Mint binary cdk-mintd that uses the cdk-
 [orangeshyguy21]: https://github.com/orangeshyguy21
 [j-kon]: https://github.com/j-kon
 [kcres001]: https://github.com/kcres001
+[Arthur031221]: https://github.com/Arthur031221
+[amartya1523]: https://github.com/amartya1523
+[lorenzolfm]: https://github.com/lorenzolfm
+[cloudsupper]: https://github.com/cloudsupper
