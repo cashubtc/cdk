@@ -4,17 +4,28 @@
 //! by a crash. It determines the actual state by querying the mint and
 //! either completes the operation or compensates.
 
+use cdk_common::database;
 use cdk_common::wallet::{
     OperationData, ProofInfo, SendOperationData, SendSagaState, TransactionStatus, WalletSaga,
+    WalletSagaState,
 };
 use tracing::instrument;
 
 use crate::nuts::nut00::ProofsMethods;
-use crate::nuts::State;
+use crate::nuts::{PublicKey, State};
 use crate::wallet::recovery::{RecoveryAction, RecoveryHelpers};
 use crate::wallet::saga::{CompensatingAction, RevertProofReservation};
 use crate::wallet::util::escape_log_value;
 use crate::{Error, Wallet};
+
+/// Proofs that no other operation can take from a send.
+#[derive(Debug, Default)]
+pub(super) struct HeldProofs {
+    /// Reserved by the send.
+    owned: Vec<PublicKey>,
+    /// Reserved without an owner, as the outputs of its swap are.
+    unowned: Vec<PublicKey>,
+}
 
 impl Wallet {
     /// Resume an incomplete send saga after crash recovery.
@@ -49,6 +60,14 @@ impl Wallet {
                     "Send saga {} in ProofsReserved state - compensating",
                     saga.id
                 );
+                // Claim the saga at the version that was read, so that only one
+                // of this recovery and the send itself can go on.
+                let mut claimed = saga.clone();
+                claimed.update_state(saga.state);
+                if !self.localstore.update_saga(claimed).await? {
+                    return Ok(RecoveryAction::Skipped);
+                }
+
                 self.mark_transaction_failed(saga.id).await?;
                 self.compensate_send(&saga.id).await?;
                 Ok(RecoveryAction::Compensated)
@@ -146,9 +165,7 @@ impl Wallet {
                 self.localstore.update_saga(revert_saga).await?;
 
                 let proof_ys: Vec<_> = token_proofs.iter().map(|p| p.y).collect();
-                self.localstore
-                    .update_proofs_state(proof_ys, State::PendingSpent)
-                    .await?;
+                self.protect_sent_proofs(saga_id, proof_ys).await?;
 
                 Ok(RecoveryAction::Recovered)
             }
@@ -184,6 +201,9 @@ impl Wallet {
 
         let proof_ys: Vec<_> = token_proofs.iter().map(|p| p.y).collect();
 
+        // A swap that finished late may have stored the proofs again.
+        self.protect_sent_proofs(saga_id, proof_ys.clone()).await?;
+
         match self.are_proofs_spent(&token_proofs).await {
             Ok(true) => {
                 tracing::info!(
@@ -216,29 +236,140 @@ impl Wallet {
         }
     }
 
-    /// Compensate a send saga by releasing reserved proofs.
-    async fn compensate_send(&self, saga_id: &uuid::Uuid) -> Result<(), Error> {
-        let reserved_proofs = self.localstore.get_reserved_proofs(saga_id).await?;
-        let proof_ys = reserved_proofs.iter().map(|p| p.y).collect();
-
-        let mut pending_spent_proofs: Vec<_> = reserved_proofs
-            .into_iter()
-            .filter(|p| p.state == State::PendingSpent)
-            .collect();
-
-        for proof in pending_spent_proofs.iter_mut() {
-            proof.state = State::Reserved;
+    /// Make sure no other operation can take the proofs of a send.
+    ///
+    /// They are reserved by the send, or without an owner if they came out of a
+    /// swap. A swap that finishes late, or its recovery, may have stored them as
+    /// unspent since. Those are reserved for this send, all of them or none, so
+    /// that undoing the send releases them. Fails if any proof is held elsewhere.
+    pub(super) async fn hold_sent_proofs(
+        &self,
+        saga_id: &uuid::Uuid,
+        proof_ys: Vec<PublicKey>,
+    ) -> Result<HeldProofs, Error> {
+        let proofs = self.localstore.get_proofs_by_ys(proof_ys.clone()).await?;
+        let mut held = HeldProofs::default();
+        let mut missing = Vec::new();
+        for y in proof_ys {
+            let reserved = proofs
+                .iter()
+                .find(|proof| proof.y == y && proof.state == State::Reserved);
+            match reserved.map(|proof| proof.used_by_operation) {
+                Some(None) => held.unowned.push(y),
+                Some(Some(owner)) if owner == *saga_id => held.owned.push(y),
+                _ => missing.push(y),
+            }
         }
 
-        if !pending_spent_proofs.is_empty() {
-            tracing::warn!(
-                "Send saga {} in ProofsReserved state has {} PendingSpent proofs; reverting them",
-                saga_id,
-                pending_spent_proofs.len()
-            );
-            self.localstore
-                .update_proofs(pending_spent_proofs, vec![])
+        if !missing.is_empty() {
+            match self
+                .localstore
+                .reserve_proofs(missing.clone(), saga_id)
+                .await
+            {
+                Err(database::Error::ProofNotUnspent) => return Err(Error::ConcurrentUpdate),
+                result => result?,
+            }
+            held.owned.extend(missing);
+        }
+
+        Ok(held)
+    }
+
+    /// Mark the proofs of a send as pending spent, before it is committed.
+    ///
+    /// Only counts proofs that this call changes from the state they were held
+    /// in. Fails unless that is every one of them: any other one belongs to
+    /// another operation or is spent. The two groups have no proof in common, so
+    /// none can make up for another one that is missing.
+    pub(super) async fn mark_sent_proofs(
+        &self,
+        saga_id: &uuid::Uuid,
+        held: HeldProofs,
+    ) -> Result<(), Error> {
+        for (owner, proof_ys) in [(Some(saga_id), held.owned), (None, held.unowned)] {
+            let expected = proof_ys.len();
+            let marked = self
+                .localstore
+                .transition_proofs_state(proof_ys, owner, State::Reserved, State::PendingSpent)
                 .await?;
+            if marked != expected {
+                return Err(Error::ConcurrentUpdate);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Mark the proofs of a created token again where they are not.
+    ///
+    /// Only changes proofs that the send owns or that have no owner. Any other
+    /// state is newer.
+    pub(super) async fn protect_sent_proofs(
+        &self,
+        saga_id: &uuid::Uuid,
+        proof_ys: Vec<PublicKey>,
+    ) -> Result<(), Error> {
+        for (owner, from) in [
+            (Some(saga_id), State::Reserved),
+            (None, State::Reserved),
+            (None, State::Unspent),
+        ] {
+            self.localstore
+                .transition_proofs_state(proof_ys.clone(), owner, from, State::PendingSpent)
+                .await?;
+        }
+
+        Ok(())
+    }
+
+    /// Undo a send that lost its saga or a proof before its commit.
+    ///
+    /// Returns the error to report. After a storage error the send is left to
+    /// recovery, since its saga may have been committed.
+    pub(super) async fn undo_lost_send(
+        &self,
+        saga_id: uuid::Uuid,
+        error: Error,
+    ) -> Result<Error, Error> {
+        if !matches!(error, Error::ConcurrentUpdate) {
+            return Ok(error);
+        }
+
+        let prepared = WalletSagaState::Send(SendSagaState::ProofsReserved);
+        let saga = self.localstore.get_saga(&saga_id).await?;
+        if saga.is_none_or(|saga| saga.state == prepared) {
+            self.mark_transaction_failed(saga_id).await?;
+            self.compensate_send(&saga_id).await?;
+        }
+
+        Ok(error)
+    }
+
+    /// Compensate a send saga by releasing its proofs.
+    ///
+    /// A send marks its proofs before it is committed. The first release makes
+    /// sure it cannot mark any more of them, the second one covers those it had
+    /// marked by then.
+    async fn compensate_send(&self, saga_id: &uuid::Uuid) -> Result<(), Error> {
+        self.localstore.release_proofs(saga_id).await?;
+
+        let proofs = self.localstore.get_reserved_proofs(saga_id).await?;
+        let proof_ys: Vec<_> = proofs
+            .iter()
+            .filter(|proof| proof.state == State::PendingSpent)
+            .map(|proof| proof.y)
+            .collect();
+        if !proof_ys.is_empty() {
+            self.localstore
+                .transition_proofs_state(
+                    proof_ys.clone(),
+                    Some(saga_id),
+                    State::PendingSpent,
+                    State::Reserved,
+                )
+                .await?;
+            self.localstore.release_proofs(saga_id).await?;
         }
 
         RevertProofReservation {
@@ -267,8 +398,49 @@ mod tests {
         create_test_db, test_keyset_id, test_mint_url, test_proof_info,
     };
     use crate::wallet::test_utils::{
-        create_test_wallet, create_test_wallet_with_mock, MockMintConnector,
+        create_test_wallet, create_test_wallet_with_mock, GatedCall, GatedWalletDatabase,
+        MockMintConnector,
     };
+    use crate::Error;
+
+    /// A proof that is stored again between the two writes does not count twice.
+    #[tokio::test]
+    async fn test_marking_counts_every_proof_once() {
+        let db = create_test_db().await;
+        let proofs =
+            [(); 2].map(|_| test_proof_info(test_keyset_id(), 1, test_mint_url(), State::Unspent));
+        let [owned, unowned] = proofs.each_ref().map(|proof| proof.y);
+        db.update_proofs(proofs.to_vec(), vec![]).await.unwrap();
+        let saga_id = uuid::Uuid::new_v4();
+        db.reserve_proofs(vec![owned], &saga_id).await.unwrap();
+        db.update_proofs_state(vec![unowned], State::Reserved)
+            .await
+            .unwrap();
+
+        let (gated, reached, release) =
+            GatedWalletDatabase::releasable(db.clone(), GatedCall::SecondProofTransition);
+        let wallet = create_test_wallet(gated).await;
+        let marking = tokio::spawn(async move {
+            let held = wallet
+                .hold_sent_proofs(&saga_id, vec![owned, unowned])
+                .await?;
+            wallet.mark_sent_proofs(&saga_id, held).await
+        });
+        reached.notified().await;
+        let mut stored = db.get_proofs_by_ys(vec![owned]).await.unwrap();
+        stored[0].state = State::Reserved;
+        stored[0].used_by_operation = None;
+        db.update_proofs(stored, vec![]).await.unwrap();
+        db.update_proofs_state(vec![unowned], State::Unspent)
+            .await
+            .unwrap();
+        release.notify_one();
+
+        assert!(matches!(
+            marking.await.unwrap(),
+            Err(Error::ConcurrentUpdate)
+        ));
+    }
 
     #[tokio::test]
     async fn test_recover_send_proofs_reserved() {

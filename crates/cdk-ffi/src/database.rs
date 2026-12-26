@@ -173,6 +173,24 @@ pub trait WalletDatabase: Send + Sync {
         state: ProofState,
     ) -> Result<(), FfiError>;
 
+    /// Move proofs from one state to another if nothing else has changed them.
+    ///
+    /// Only proofs whose `used_by_operation` equals `operation_id` (null matches
+    /// proofs without an operation) and whose state is `from` may be changed to
+    /// `to`. All others, and unknown Y values, are left as they are without an
+    /// error. The whole call must be one atomic write that both checks and
+    /// changes the proofs: on an error none of them may have changed, unless the
+    /// connection failed and the outcome is unknown. Returns how many proofs were
+    /// changed by this call. A proof that is listed more than once counts once,
+    /// and if `from` and `to` are the same, matching proofs count as changed.
+    async fn transition_proofs_state(
+        &self,
+        ys: Vec<PublicKey>,
+        operation_id: Option<String>,
+        from: ProofState,
+        to: ProofState,
+    ) -> Result<u64, FfiError>;
+
     /// Add transaction to storage
     async fn add_transaction(&self, transaction: Transaction) -> Result<(), FfiError>;
 
@@ -281,6 +299,10 @@ pub trait WalletDatabase: Send + Sync {
     // ========== Proof reservation methods ==========
 
     /// Reserve proofs for an operation
+    ///
+    /// Store a saga for `operation_id` first and keep it for as long as the
+    /// proofs are needed. Wallet recovery treats a reservation without a saga as
+    /// abandoned and releases it.
     async fn reserve_proofs(
         &self,
         ys: Vec<PublicKey>,
@@ -737,6 +759,26 @@ impl CdkWalletDatabase<cdk::cdk_database::Error> for WalletDatabaseBridge {
             .update_proofs_state(ffi_ys, ffi_state)
             .await
             .map_err(into_database_error)
+    }
+
+    async fn transition_proofs_state(
+        &self,
+        ys: Vec<cdk::nuts::PublicKey>,
+        operation_id: Option<&uuid::Uuid>,
+        from: cdk::nuts::State,
+        to: cdk::nuts::State,
+    ) -> Result<usize, cdk::cdk_database::Error> {
+        let ffi_ys: Vec<PublicKey> = ys.into_iter().map(Into::into).collect();
+        self.ffi_db
+            .transition_proofs_state(
+                ffi_ys,
+                operation_id.map(|id| id.to_string()),
+                from.into(),
+                to.into(),
+            )
+            .await
+            .map_err(into_database_error)
+            .and_then(|changed| usize::try_from(changed).map_err(into_database_error))
     }
 
     async fn add_transaction(
@@ -1510,6 +1552,29 @@ where
             .map_err(FfiError::internal)
     }
 
+    async fn transition_proofs_state(
+        &self,
+        ys: Vec<PublicKey>,
+        operation_id: Option<String>,
+        from: ProofState,
+        to: ProofState,
+    ) -> Result<u64, FfiError> {
+        let cdk_ys: Result<Vec<cdk::nuts::PublicKey>, FfiError> =
+            ys.into_iter().map(|pk| pk.try_into()).collect();
+        let cdk_ys = cdk_ys?;
+        let operation_id = operation_id
+            .map(|id| uuid::Uuid::parse_str(&id))
+            .transpose()
+            .map_err(FfiError::internal)?;
+
+        self.inner
+            .transition_proofs_state(cdk_ys, operation_id.as_ref(), from.into(), to.into())
+            .compat()
+            .await
+            .map_err(FfiError::internal)
+            .and_then(|changed| u64::try_from(changed).map_err(FfiError::internal))
+    }
+
     async fn add_transaction(&self, transaction: Transaction) -> Result<(), FfiError> {
         let cdk_transaction: cdk::wallet::types::Transaction = transaction.try_into()?;
         self.inner
@@ -2008,6 +2073,18 @@ macro_rules! impl_ffi_wallet_database {
                 self.inner.update_proofs_state(ys, state).await
             }
 
+            async fn transition_proofs_state(
+                &self,
+                ys: Vec<PublicKey>,
+                operation_id: Option<String>,
+                from: ProofState,
+                to: ProofState,
+            ) -> Result<u64, FfiError> {
+                self.inner
+                    .transition_proofs_state(ys, operation_id, from, to)
+                    .await
+            }
+
             async fn add_transaction(&self, transaction: Transaction) -> Result<(), FfiError> {
                 self.inner.add_transaction(transaction).await
             }
@@ -2473,6 +2550,14 @@ mod tests {
         info.used_by_operation = Some(uuid::Uuid::new_v4());
         info.created_by_operation = Some(uuid::Uuid::new_v4());
         info
+    }
+
+    #[tokio::test]
+    async fn transition_proofs_state_through_the_bridge() {
+        let native = cdk_sqlite::wallet::memory::empty().await.unwrap();
+        let bridge = WalletDatabaseBridge::new(FfiWalletDatabaseWrapper::new(native));
+
+        cdk_common::database::wallet::test::transition_proofs_state(bridge).await;
     }
 
     #[tokio::test]

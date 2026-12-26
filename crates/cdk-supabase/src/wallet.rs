@@ -755,6 +755,40 @@ impl SupabaseWalletDatabase {
         Ok((status, text))
     }
 
+    /// Read all rows that match `query`.
+    ///
+    /// The server caps the rows of a response, so this reads page after page
+    /// until one is empty. Going on from the last value of the unique `column`
+    /// instead of an offset cannot skip a row when others are added meanwhile.
+    async fn get_every_page<T>(
+        &self,
+        query: &str,
+        column: &str,
+        value: fn(&T) -> &str,
+    ) -> Result<Vec<T>, DatabaseError>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        let query = format!("{query}&order={column}.asc");
+        let mut rows = Vec::new();
+        let mut page = query.clone();
+        loop {
+            let (status, text) = self.get_request(&page).await?;
+            if !status.is_success() {
+                return Err(DatabaseError::Internal(format!(
+                    "reading a page failed: HTTP {status}"
+                )));
+            }
+
+            let items = Self::parse_response::<T>(&text)?.unwrap_or_default();
+            let Some(last) = items.last() else {
+                return Ok(rows);
+            };
+            page = format!("{query}&{column}=gt.{}", url_encode(value(last)));
+            rows.extend(items);
+        }
+    }
+
     /// Make a POST request with JSON body
     async fn post_request<T: Serialize + fmt::Debug>(
         &self,
@@ -1353,20 +1387,11 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
             query.push_str(&format!("&unit=eq.{}", url_encode(&u.to_string())));
         }
 
-        let (status, text) = self.get_request(&query).await?;
-
-        if !status.is_success() {
-            return Err(DatabaseError::Internal(format!(
-                "list_transactions failed: HTTP {}",
-                status
-            )));
-        }
-
-        if let Some(txs) = Self::parse_response::<TransactionTable>(&text)? {
-            txs.into_iter().map(|t| t.try_into()).collect()
-        } else {
-            Ok(Vec::new())
-        }
+        self.get_every_page::<TransactionTable>(&query, "id", |row| &row.id)
+            .await?
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect()
     }
 
     async fn update_proofs(
@@ -1481,6 +1506,47 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
         }
 
         Ok(())
+    }
+
+    async fn transition_proofs_state(
+        &self,
+        ys: Vec<PublicKey>,
+        operation_id: Option<&uuid::Uuid>,
+        from: State,
+        to: State,
+    ) -> Result<usize, DatabaseError> {
+        if ys.is_empty() {
+            return Ok(0);
+        }
+
+        let ys_str: Vec<String> = ys.iter().map(|y| hex::encode(y.to_bytes())).collect();
+        let owner = match operation_id {
+            Some(operation_id) => format!("eq.{}", url_encode(&operation_id.to_string())),
+            None => "is.null".to_string(),
+        };
+        // The conditions are part of the update, so the database checks them in
+        // the same statement that changes the rows.
+        let path = format!(
+            "rest/v1/proof?y=in.({})&state=eq.{}&used_by_operation={}",
+            ys_str.join(","),
+            url_encode(&from.to_string()),
+            owner
+        );
+
+        let (status, response_text) = self
+            .patch_request_returning(&path, &serde_json::json!({ "state": to.to_string() }))
+            .await?;
+
+        if !status.is_success() {
+            return Err(DatabaseError::Internal(format!(
+                "transition_proofs_state failed: HTTP {} - {}",
+                status, response_text
+            )));
+        }
+
+        let changed: Vec<serde_json::Value> = serde_json::from_str(&response_text)
+            .map_err(|e| DatabaseError::Internal(format!("transition_proofs_state: {e}")))?;
+        Ok(changed.len())
     }
 
     async fn add_transaction(&self, transaction: Transaction) -> Result<(), DatabaseError> {
@@ -2315,29 +2381,20 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
         operation_id: &uuid::Uuid,
     ) -> Result<Vec<ProofInfo>, DatabaseError> {
         let op_id_str = operation_id.to_string();
-        let path = format!(
+        let query = format!(
             "rest/v1/proof?used_by_operation=eq.{}",
             url_encode(&op_id_str)
         );
-        let (status, text) = self.get_request(&path).await?;
+        let rows = self
+            .get_every_page::<ProofTable>(&query, "y", |row| &row.y)
+            .await?;
 
-        if !status.is_success() {
-            return Err(DatabaseError::Internal(format!(
-                "get_reserved_proofs failed: HTTP {}",
-                status
-            )));
+        let mut proofs = Vec::with_capacity(rows.len());
+        for mut row in rows {
+            self.decrypt_proof_table(&mut row).await;
+            proofs.push(row.try_into()?);
         }
-
-        if let Some(items) = Self::parse_response::<ProofTable>(&text)? {
-            let mut proofs = Vec::with_capacity(items.len());
-            for mut p in items {
-                self.decrypt_proof_table(&mut p).await;
-                proofs.push(p.try_into()?);
-            }
-            Ok(proofs)
-        } else {
-            Ok(Vec::new())
-        }
+        Ok(proofs)
     }
 
     // ========== Quote reservation methods ==========
@@ -3421,6 +3478,58 @@ mod tests {
         assert!(!debug.contains(refresh_token));
     }
 
+    #[tokio::test]
+    async fn list_transactions_reads_every_page() {
+        let transactions = [1, 2, 3].map(|amount| Transaction {
+            mint_url: MintUrl::from_str("https://mint.example.com").unwrap(),
+            direction: TransactionDirection::Outgoing,
+            amount: cdk_common::Amount::from(amount),
+            fee: cdk_common::Amount::ZERO,
+            unit: CurrencyUnit::Sat,
+            ys: vec![],
+            timestamp: 0,
+            memo: None,
+            metadata: HashMap::new(),
+            quote_id: None,
+            payment_request: None,
+            payment_proof: None,
+            payment_method: None,
+            saga_id: Some(uuid::Uuid::from_u128(u128::from(amount))),
+            status: cdk_common::wallet::TransactionStatus::Completed,
+        });
+        let rows = transactions
+            .clone()
+            .map(|transaction| TransactionTable::try_from(transaction).unwrap());
+
+        // Two rows, then one, then none.
+        let mut server = mockito::Server::new_async().await;
+        let mut pages = Vec::new();
+        for (after, page) in [
+            (String::new(), &rows[..2]),
+            (format!("&id=gt.{}", rows[1].id), &rows[2..]),
+            (format!("&id=gt.{}", rows[2].id), &rows[..0]),
+        ] {
+            let path = format!("/rest/v1/transactions?select=*&order=id.asc{after}");
+            let mock = server
+                .mock("GET", path.as_str())
+                .with_body(serde_json::to_string(page).unwrap())
+                .expect(1)
+                .create_async()
+                .await;
+            pages.push(mock);
+        }
+
+        let db = SupabaseWalletDatabase::new(server.url().parse().unwrap(), "key".to_string())
+            .await
+            .unwrap();
+        let listed = db.list_transactions(None, None, None).await.unwrap();
+
+        assert_eq!(listed, transactions);
+        for page in pages {
+            page.assert_async().await;
+        }
+    }
+
     #[test]
     fn melt_quote_row_without_payment_proof_leaves_the_column_out() {
         let mut quote = wallet::MeltQuote {
@@ -4098,6 +4207,50 @@ mod tests {
         assert_eq!(all.len(), 2);
 
         mock.assert_async().await;
+    }
+
+    /// Whether an operation went ahead can show in the very last of its proofs.
+    #[tokio::test]
+    async fn get_reserved_proofs_reads_every_page() {
+        let operation_id = uuid::Uuid::from_u128(7);
+        let mut proofs = [State::Reserved, State::Reserved, State::PendingSpent].map(|state| {
+            let mut proof = make_test_proof_info(&format!("page-{state}"), state, None, None);
+            proof.used_by_operation = Some(operation_id);
+            proof
+        });
+        proofs[1].y = make_test_proof_info("page-other", State::Reserved, None, None).y;
+        let rows = proofs
+            .clone()
+            .map(|proof| ProofTable::try_from(proof).unwrap());
+
+        // Two rows, then one, then none.
+        let mut server = mockito::Server::new_async().await;
+        let mut pages = Vec::new();
+        for (after, page) in [
+            (String::new(), &rows[..2]),
+            (format!("&y=gt.{}", rows[1].y), &rows[2..]),
+            (format!("&y=gt.{}", rows[2].y), &rows[..0]),
+        ] {
+            let path =
+                format!("/rest/v1/proof?used_by_operation=eq.{operation_id}&order=y.asc{after}");
+            let mock = server
+                .mock("GET", path.as_str())
+                .with_body(serde_json::to_string(page).unwrap())
+                .expect(1)
+                .create_async()
+                .await;
+            pages.push(mock);
+        }
+
+        let db = SupabaseWalletDatabase::new(server.url().parse().unwrap(), "key".to_string())
+            .await
+            .unwrap();
+        let reserved = db.get_reserved_proofs(&operation_id).await.unwrap();
+
+        assert_eq!(reserved, proofs);
+        for page in pages {
+            page.assert_async().await;
+        }
     }
 
     #[tokio::test]
