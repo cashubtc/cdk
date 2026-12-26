@@ -3,9 +3,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use cdk::mint_url::MintUrl;
-use cdk::nuts::Token;
 use cdk::wallet::{ReceiveOptions, WalletRepository};
-use cdk_common::PaymentRequestPayload;
+use cdk_common::ReceivedPaymentRequestPayload;
 use nostr::prelude::{Filter, Keys, Kind, PublicKey, SecretKey, UnwrappedGift};
 use nostr_sdk::prelude::{Client, SignerAuthenticator};
 
@@ -65,24 +64,22 @@ pub async fn check_requests(wallet_repository: &WalletRepository) -> Result<()> 
 
                 for event in events {
                     if let Ok(unwrapped) = UnwrappedGift::from_gift_wrap(&keys, &event) {
-                        if let Ok(payload) =
-                            serde_json::from_str::<PaymentRequestPayload>(&unwrapped.rumor.content)
+                        if let Ok(ReceivedPaymentRequestPayload { token, .. }) =
+                            serde_json::from_str::<ReceivedPaymentRequestPayload>(
+                                &unwrapped.rumor.content,
+                            )
                         {
-                            if !info.accepts_mint(&payload.mint) {
-                                tracing::warn!("{}", unaccepted_mint_warning(&key, &payload.mint));
+                            if !info.accepts_mint(&token.mint_url) {
+                                tracing::warn!(
+                                    "{}",
+                                    unaccepted_mint_warning(&key, &token.mint_url)
+                                );
                                 continue;
                             }
 
-                            let token = Token::new(
-                                payload.mint.clone(),
-                                payload.proofs,
-                                payload.memo,
-                                payload.unit.clone(),
-                            );
-
                             let token_str = token.to_string();
-                            let mint_url = token.mint_url()?;
-                            let unit = token.unit().unwrap_or_default();
+                            let mint_url = token.mint_url;
+                            let unit = token.unit;
 
                             // Get or create wallet for the token's mint
                             let wallet =

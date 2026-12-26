@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 
 use super::amount::{Amount, CurrencyUnit};
 use super::mint::MintUrl;
-use super::proof::Proof;
 use crate::error::FfiError;
 
 /// Transport type for payment request delivery
@@ -543,7 +542,7 @@ impl CreateRequestResult {
 /// Sent over Nostr or other transports.
 #[derive(uniffi::Object)]
 pub struct PaymentRequestPayload {
-    inner: cdk::nuts::PaymentRequestPayload,
+    inner: cdk::nuts::ReceivedPaymentRequestPayload,
 }
 
 #[uniffi::export]
@@ -551,7 +550,7 @@ impl PaymentRequestPayload {
     /// Decode PaymentRequestPayload from JSON string
     #[uniffi::constructor]
     pub fn from_string(json: String) -> Result<Arc<PaymentRequestPayload>, FfiError> {
-        let inner: cdk::nuts::PaymentRequestPayload = serde_json::from_str(&json)?;
+        let inner: cdk::nuts::ReceivedPaymentRequestPayload = serde_json::from_str(&json)?;
         Ok(Arc::new(PaymentRequestPayload { inner }))
     }
 
@@ -562,22 +561,22 @@ impl PaymentRequestPayload {
 
     /// Get the memo
     pub fn memo(&self) -> Option<String> {
-        self.inner.memo.clone()
+        self.inner.token.memo.clone()
     }
 
     /// Get the mint URL
     pub fn mint(&self) -> MintUrl {
-        self.inner.mint.clone().into()
+        self.inner.token.mint_url.clone().into()
     }
 
     /// Get the currency unit
     pub fn unit(&self) -> CurrencyUnit {
-        self.inner.unit.clone().into()
+        self.inner.token.unit.clone().into()
     }
 
-    /// Get the proofs
-    pub fn proofs(&self) -> Vec<Proof> {
-        self.inner.proofs.iter().map(|p| p.clone().into()).collect()
+    /// Get the token. Resolve short keyset IDs with Token.proofs(mint_keysets).
+    pub fn token(&self) -> Arc<crate::token::Token> {
+        Arc::new(cdk::nuts::Token::TokenV4(self.inner.token.clone()).into())
     }
 }
 
@@ -617,14 +616,15 @@ mod tests {
         // Create a sample payload using inner types
         let mint_url = cdk::mint_url::MintUrl::from_str("https://mint.example.com").unwrap();
         let unit = cdk::nuts::CurrencyUnit::Sat;
-        let proofs = vec![];
 
-        let inner = cdk::nuts::PaymentRequestPayload {
+        let inner = cdk::nuts::ReceivedPaymentRequestPayload {
             id: Some("test-id".to_string()),
-            memo: Some("test-memo".to_string()),
-            mint: mint_url.clone(),
-            unit: unit.clone(),
-            proofs: proofs.clone(),
+            token: cdk::nuts::TokenV4 {
+                mint_url,
+                unit,
+                memo: Some("test-memo".to_string()),
+                token: vec![],
+            },
         };
 
         let payload = PaymentRequestPayload { inner };
@@ -633,7 +633,7 @@ mod tests {
         assert_eq!(payload.memo(), Some("test-memo".to_string()));
         assert_eq!(payload.mint().url, "https://mint.example.com");
         assert!(matches!(payload.unit(), CurrencyUnit::Sat));
-        assert!(payload.proofs().is_empty());
+        assert!(payload.token().to_string().starts_with("cashuB"));
     }
 
     #[test]
@@ -642,12 +642,14 @@ mod tests {
         let mint_url = cdk::mint_url::MintUrl::from_str("https://mint.example.com").unwrap();
         let unit = cdk::nuts::CurrencyUnit::Sat;
 
-        let inner = cdk::nuts::PaymentRequestPayload {
+        let inner = cdk::nuts::ReceivedPaymentRequestPayload {
             id: Some("test-id".to_string()),
-            memo: Some("test-memo".to_string()),
-            mint: mint_url,
-            unit,
-            proofs: vec![],
+            token: cdk::nuts::TokenV4 {
+                mint_url,
+                unit,
+                memo: Some("test-memo".to_string()),
+                token: vec![],
+            },
         };
 
         let payload = PaymentRequestPayload { inner };

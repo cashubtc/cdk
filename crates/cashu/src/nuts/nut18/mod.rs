@@ -12,7 +12,8 @@ pub mod transport;
 
 pub use error::Error;
 pub use payment_request::{
-    PaymentRequest, PaymentRequestBuilder, PaymentRequestPayload, SupportedMethod,
+    PaymentRequest, PaymentRequestBuilder, PaymentRequestPayload, ReceivedPaymentRequestPayload,
+    SupportedMethod,
 };
 pub use secret::Nut10SecretRequest;
 pub use transport::{Transport, TransportBuilder, TransportType};

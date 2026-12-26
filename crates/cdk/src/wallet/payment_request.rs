@@ -10,6 +10,8 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use bitcoin::hashes::sha256::Hash as Sha256Hash;
+#[cfg(feature = "nostr")]
+use cdk_common::ReceivedPaymentRequestPayload;
 use cdk_common::{Amount, PaymentRequest, PaymentRequestPayload, SupportedMethod, TransportType};
 #[cfg(feature = "nostr")]
 use futures::StreamExt;
@@ -395,7 +397,7 @@ impl Wallet {
         transport: &Transport,
         token: &crate::nuts::Token,
     ) -> Result<(), Error> {
-        // We need the keysets information to properly convert from token proof to proof
+        // Keep both transports on the legacy payload until receivers have upgraded.
         let proofs = self.token_proofs(token).await?;
 
         let payload = PaymentRequestPayload {
@@ -2375,27 +2377,23 @@ impl WalletRepository {
 
         while let Some(item) = stream.next().await {
             match item {
-                Ok(payload) => {
+                Ok(ReceivedPaymentRequestPayload { token, .. }) => {
                     if !payment_request_mint_policy_accepts_mint(
                         &mints,
                         mint_preferred,
-                        &payload.mint,
+                        &token.mint_url,
                     ) {
                         continue;
                     }
 
-                    let token = crate::nuts::Token::new(
-                        payload.mint.clone(),
-                        payload.proofs,
-                        payload.memo,
-                        payload.unit.clone(),
-                    );
-
                     // Get or create wallet for the token's mint
-                    let unit = payload.unit.clone();
-                    let wallet = match self.get_wallet(&payload.mint, &unit).await {
+                    let mint = &token.mint_url;
+                    let wallet = match self.get_wallet(mint, &token.unit).await {
                         Ok(w) => w,
-                        Err(_) => self.create_wallet(payload.mint.clone(), unit, None).await?,
+                        Err(_) => {
+                            self.create_wallet(mint.clone(), token.unit.clone(), None)
+                                .await?
+                        }
                     };
 
                     // Receive using the individual wallet
@@ -2460,29 +2458,24 @@ impl WalletRepository {
                 match UnwrappedGift::from_gift_wrap(&keys, &event) {
                     Ok(unwrapped) => {
                         let rumor = unwrapped.rumor;
-                        match serde_json::from_str::<PaymentRequestPayload>(&rumor.content) {
-                            Ok(payload) => {
+                        match serde_json::from_str::<ReceivedPaymentRequestPayload>(&rumor.content)
+                        {
+                            Ok(ReceivedPaymentRequestPayload { token, .. }) => {
                                 if !payment_request_mint_policy_accepts_mint(
                                     &mints,
                                     mint_preferred,
-                                    &payload.mint,
+                                    &token.mint_url,
                                 ) {
                                     continue;
                                 }
 
-                                let token = crate::nuts::Token::new(
-                                    payload.mint.clone(),
-                                    payload.proofs,
-                                    payload.memo,
-                                    payload.unit.clone(),
-                                );
-
                                 // Get or create wallet for the token's mint
-                                let unit = payload.unit.clone();
-                                let wallet = match self.get_wallet(&payload.mint, &unit).await {
+                                let mint = &token.mint_url;
+                                let wallet = match self.get_wallet(mint, &token.unit).await {
                                     Ok(w) => w,
                                     Err(_) => {
-                                        self.create_wallet(payload.mint.clone(), unit, None).await?
+                                        self.create_wallet(mint.clone(), token.unit.clone(), None)
+                                            .await?
                                     }
                                 };
 

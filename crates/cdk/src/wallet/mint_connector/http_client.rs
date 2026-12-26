@@ -1603,7 +1603,13 @@ mod tests {
         assert_eq!(calls[0].url, receiver_url());
         assert_eq!(
             calls[0].payload,
-            serde_json::to_value(&payload).expect("serialize payload")
+            serde_json::json!({
+                "id": "payment-id",
+                "mint": "https://mint.example.com",
+                "unit": "sat",
+                "memo": null,
+                "proofs": [],
+            })
         );
     }
 
