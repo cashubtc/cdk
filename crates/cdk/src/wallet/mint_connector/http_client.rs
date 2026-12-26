@@ -302,13 +302,10 @@ where
         }
     }
 
-    /// Create new [`HttpClient`] with a proxy for specific TLDs.
-    /// Specifying `None` for `host_matcher` will use the proxy for all
-    /// requests.
+    /// Create new [`HttpClient`] with a proxy for all requests.
     pub fn with_proxy(
         mint_url: MintUrl,
         proxy: Url,
-        host_matcher: Option<&str>,
         accept_invalid_certs: bool,
     ) -> Result<Self, Error>
     where
@@ -316,7 +313,7 @@ where
     {
         let mut transport = T::default();
         transport
-            .with_proxy(proxy, host_matcher, accept_invalid_certs)
+            .with_proxy(proxy, accept_invalid_certs)
             .map_err(Self::map_http_error)?;
 
         Ok(Self {
@@ -1179,13 +1176,10 @@ where
         }
     }
 
-    /// Create new [`AuthHttpClient`] with a proxy for specific TLDs.
-    /// Specifying `None` for `host_matcher` will use the proxy for all
-    /// requests.
+    /// Create new [`AuthHttpClient`] with a proxy for all requests.
     pub fn with_proxy(
         mint_url: MintUrl,
         proxy: Url,
-        host_matcher: Option<&str>,
         accept_invalid_certs: bool,
         cat: Option<AuthToken>,
     ) -> Result<Self, Error>
@@ -1194,7 +1188,7 @@ where
     {
         let mut transport = T::default();
         transport
-            .with_proxy(proxy, host_matcher, accept_invalid_certs)
+            .with_proxy(proxy, accept_invalid_certs)
             .map_err(HttpClient::<T>::map_http_error)?;
 
         Ok(Self::with_transport(mint_url, transport, cat))
@@ -1362,12 +1356,7 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
     #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
     impl Transport for RecordingPostTransport {
-        fn with_proxy(
-            &mut self,
-            proxy: Url,
-            _host_matcher: Option<&str>,
-            accept_invalid_certs: bool,
-        ) -> Result<(), HttpError> {
+        fn with_proxy(&mut self, proxy: Url, accept_invalid_certs: bool) -> Result<(), HttpError> {
             *self.proxy.lock().expect("lock") = Some(proxy.to_string());
             *self.accept_invalid_certs.lock().expect("lock") = accept_invalid_certs;
             Ok(())
@@ -1466,12 +1455,7 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
     #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
     impl Transport for MockTransport {
-        fn with_proxy(
-            &mut self,
-            _proxy: Url,
-            _host_matcher: Option<&str>,
-            accept_invalid_certs: bool,
-        ) -> Result<(), HttpError> {
+        fn with_proxy(&mut self, _proxy: Url, accept_invalid_certs: bool) -> Result<(), HttpError> {
             *self.accept_invalid_certs.lock().expect("lock") = accept_invalid_certs;
             Ok(())
         }
@@ -1587,7 +1571,7 @@ mod tests {
         let mut transport = RecordingPostTransport::with_response(200, "{}");
         let proxy = Url::parse("http://127.0.0.1:9050").expect("parse proxy url");
         transport
-            .with_proxy(proxy.clone(), None, false)
+            .with_proxy(proxy.clone(), false)
             .expect("configure proxy");
         let client = delivery_client(transport.clone());
         let payload = delivery_payload();
@@ -1790,13 +1774,11 @@ mod tests {
         let verified = HttpClient::<RecordingPostTransport>::with_proxy(
             mint_url.clone(),
             proxy.clone(),
-            None,
             false,
         )
         .expect("build proxy client");
-        let unverified =
-            HttpClient::<RecordingPostTransport>::with_proxy(mint_url, proxy, None, true)
-                .expect("build proxy client");
+        let unverified = HttpClient::<RecordingPostTransport>::with_proxy(mint_url, proxy, true)
+            .expect("build proxy client");
 
         assert!(!verified.tls_verification_disabled);
         assert!(unverified.tls_verification_disabled);
@@ -1810,9 +1792,7 @@ mod tests {
     fn ensure_payment_request_deliverable_refuses_a_pre_configured_unverified_transport() {
         let mut transport = RecordingPostTransport::with_response(200, "{}");
         let proxy = Url::parse("http://127.0.0.1:9050").expect("parse proxy url");
-        transport
-            .with_proxy(proxy, None, true)
-            .expect("configure proxy");
+        transport.with_proxy(proxy, true).expect("configure proxy");
         let client = delivery_client(transport);
 
         assert!(
@@ -1837,9 +1817,7 @@ mod tests {
     fn ensure_payment_request_deliverable_refuses_a_wrapped_unverified_transport() {
         let mut inner = RecordingPostTransport::with_response(200, "{}");
         let proxy = Url::parse("http://127.0.0.1:9050").expect("parse proxy url");
-        inner
-            .with_proxy(proxy, None, true)
-            .expect("configure proxy");
+        inner.with_proxy(proxy, true).expect("configure proxy");
         let transport = RateLimitedTransport::with_manager(
             inner,
             RateLimiterManager::new(RateLimitConfig::default(), None),
@@ -2370,9 +2348,7 @@ mod tests {
         let mut transport = MockTransport::default();
         let get_urls = transport.get_urls.clone();
         let proxy = Url::parse("http://127.0.0.1:9050").expect("parse proxy url");
-        transport
-            .with_proxy(proxy, None, true)
-            .expect("configure proxy");
+        transport.with_proxy(proxy, true).expect("configure proxy");
         let mint_url = MintUrl::from_str("https://mint.example.com").expect("parse url");
         let client = HttpClient::with_transport(mint_url, transport, None);
 
@@ -2396,9 +2372,7 @@ mod tests {
         let mut transport = MockTransport::default();
         let get_urls = transport.get_urls.clone();
         let proxy = Url::parse("http://127.0.0.1:9050").expect("parse proxy url");
-        transport
-            .with_proxy(proxy, None, true)
-            .expect("configure proxy");
+        transport.with_proxy(proxy, true).expect("configure proxy");
         let mint_url = MintUrl::from_str("https://mint.example.com").expect("parse url");
         let client = HttpClient::with_transport(mint_url, transport, None);
 

@@ -120,7 +120,6 @@ reqwest = { version = "0.13", default-features = false, features = [
 home = { version = "0.5.5", default-features = false }
 web-time = "1.1.0"
 rand = "0.9.1"
-regex = { version = "1", default-features = false, features = ["std", "perf-inline"] }
 tonic = { version = "0.14.2", default-features = false }
 tonic-prost = "0.14.2"
 tonic-prost-build = "0.14.2"

@@ -384,12 +384,7 @@ impl TorAsync {
 
 #[async_trait]
 impl Transport for TorAsync {
-    fn with_proxy(
-        &mut self,
-        _proxy: Url,
-        _host_matcher: Option<&str>,
-        _accept_invalid_certs: bool,
-    ) -> Result<(), HttpError> {
+    fn with_proxy(&mut self, _proxy: Url, _accept_invalid_certs: bool) -> Result<(), HttpError> {
         Err(HttpError::Proxy(
             "proxy configuration is not supported with TorAsync transport".to_string(),
         ))

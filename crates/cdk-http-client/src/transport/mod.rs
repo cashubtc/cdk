@@ -38,12 +38,7 @@ pub trait Transport: Send + Sync + Debug + Clone {
     /// SOCKS proxy schemes such as `socks5h` are available only when this crate
     /// is built with the `reqwest` feature. The default `bitreq` backend accepts
     /// HTTP proxy URLs only.
-    fn with_proxy(
-        &mut self,
-        proxy: Url,
-        host_matcher: Option<&str>,
-        accept_invalid_certs: bool,
-    ) -> Result<(), HttpError>;
+    fn with_proxy(&mut self, proxy: Url, accept_invalid_certs: bool) -> Result<(), HttpError>;
 
     /// Whether this transport accepts invalid TLS certificates.
     ///
@@ -130,20 +125,11 @@ impl Default for Async {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl Transport for Async {
-    fn with_proxy(
-        &mut self,
-        proxy: Url,
-        host_matcher: Option<&str>,
-        accept_invalid_certs: bool,
-    ) -> Result<(), HttpError> {
+    fn with_proxy(&mut self, proxy: Url, accept_invalid_certs: bool) -> Result<(), HttpError> {
         let builder = HttpClientBuilder::default()
             .no_redirects()
-            .danger_accept_invalid_certs(accept_invalid_certs);
-
-        let builder = match host_matcher {
-            Some(pattern) => builder.proxy_with_matcher(proxy, pattern)?,
-            None => builder.proxy(proxy),
-        };
+            .danger_accept_invalid_certs(accept_invalid_certs)
+            .proxy(proxy);
 
         self.inner = builder.build()?;
         self.tls_verification_disabled = accept_invalid_certs;
@@ -246,14 +232,12 @@ mod tests {
 
         let mut unverified = Async::default();
         unverified
-            .with_proxy(proxy.clone(), None, true)
+            .with_proxy(proxy.clone(), true)
             .expect("configure proxy");
         assert!(unverified.tls_verification_disabled());
 
         let mut verified = Async::default();
-        verified
-            .with_proxy(proxy, None, false)
-            .expect("configure proxy");
+        verified.with_proxy(proxy, false).expect("configure proxy");
         assert!(!verified.tls_verification_disabled());
     }
 
@@ -266,7 +250,7 @@ mod tests {
 
         let mut transport = Async::default();
         transport
-            .with_proxy(proxy, None, true)
+            .with_proxy(proxy, true)
             .expect_err("bitreq cannot accept invalid certificates");
 
         assert!(!transport.tls_verification_disabled());
