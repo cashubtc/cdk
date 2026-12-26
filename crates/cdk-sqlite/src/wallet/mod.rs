@@ -1,14 +1,13 @@
 //! SQLite Wallet Database
 
-use cdk_sql_common::pool::PoolBackend;
 use cdk_sql_common::SQLWalletDatabase;
 
-use crate::common::SqliteConnectionManager;
+use crate::SqliteBackend;
 
 pub mod memory;
 
 /// Wallet SQLite implementation
-pub type WalletSqliteDatabase = SQLWalletDatabase<PoolBackend<SqliteConnectionManager>>;
+pub type WalletSqliteDatabase = SQLWalletDatabase<SqliteBackend>;
 
 #[cfg(test)]
 mod tests {

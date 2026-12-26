@@ -23,10 +23,12 @@ cdk-prometheus = { workspace = true, optional = true }
 bitcoin.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-tokio.workspace = true
 serde_json.workspace = true
 lightning-invoice.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
 
 [lints]
 workspace = true

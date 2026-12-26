@@ -1,18 +1,17 @@
 //! SQLite Mint
 
 use cdk_sql_common::mint::SQLMintAuthDatabase;
-use cdk_sql_common::pool::PoolBackend;
 use cdk_sql_common::SQLMintDatabase;
 
-use crate::common::SqliteConnectionManager;
+use crate::SqliteBackend;
 
 pub mod memory;
 
 /// Mint SQLite implementation
-pub type MintSqliteDatabase = SQLMintDatabase<PoolBackend<SqliteConnectionManager>>;
+pub type MintSqliteDatabase = SQLMintDatabase<SqliteBackend>;
 
 /// Mint Auth database
-pub type MintSqliteAuthDatabase = SQLMintAuthDatabase<PoolBackend<SqliteConnectionManager>>;
+pub type MintSqliteAuthDatabase = SQLMintAuthDatabase<SqliteBackend>;
 
 #[cfg(test)]
 mod test {
@@ -24,8 +23,7 @@ mod test {
     use cdk_common::database::{self, MintAuthDatabase};
     use cdk_common::secret::Secret;
     use cdk_common::{mint_db_test, AuthProof, Id, SecretKey, State};
-    use cdk_sql_common::database::ConnectionWithTransaction;
-    use cdk_sql_common::pool::Pool;
+    use cdk_sql_common::database::SqlBackend;
     use cdk_sql_common::stmt::query;
 
     use super::*;
@@ -53,22 +51,32 @@ mod test {
         let file = RelativeFileGuard(format!("cdk-sqlite-relative-{}.db", uuid::Uuid::new_v4()));
         let config: Config = file.0.as_str().into();
 
-        let pool = Pool::<SqliteConnectionManager>::new(config);
-        let db = pool.get().await;
+        let backend = SqliteBackend::new(config).expect("backend");
+        let db = backend.acquire().await;
         assert!(db.is_ok());
         drop(db);
-        drop(pool);
+        backend.close().await.expect("close backend");
     }
 
     #[tokio::test]
     async fn exhausted_in_memory_pool_times_out() {
         let config: Config = ":memory:".into();
-        let pool = Pool::<SqliteConnectionManager>::new(config);
+        let backend = SqliteBackend::new(config).expect("backend");
 
-        let _conn = pool.get().await.expect("valid connection");
-        let result = pool.get_timeout(Duration::from_millis(10)).await;
+        let _conn = backend.acquire().await.expect("valid connection");
+        let result = backend
+            .inner
+            .pool()
+            .timeout_get(&deadpool::managed::Timeouts {
+                wait: Some(Duration::from_millis(10)),
+                ..Default::default()
+            })
+            .await;
 
-        assert!(matches!(result, Err(cdk_sql_common::pool::Error::Timeout)));
+        assert!(matches!(
+            result,
+            Err(deadpool::managed::PoolError::Timeout(_))
+        ));
     }
 
     #[tokio::test]
@@ -84,8 +92,6 @@ mod test {
 
     #[test]
     fn discarded_in_memory_connection_is_not_replaced() {
-        let config: Config = ":memory:".into();
-        let pool = Pool::<SqliteConnectionManager>::new(config);
         let runtime = || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -96,20 +102,16 @@ mod test {
         // Dropping the runtime drops the unpolled rollback task, which discards
         // the connection and with it the in-memory database.
         let first = runtime();
-        first.block_on(async {
-            let conn = pool.get().await.expect("valid connection");
-            let tx = ConnectionWithTransaction::new(conn)
-                .await
-                .expect("transaction");
+        let backend = first.block_on(async {
+            let backend = SqliteBackend::new(Config::from(":memory:")).expect("backend");
+            let tx = backend.begin_transaction().await.expect("transaction");
             drop(tx);
+            backend
         });
         drop(first);
 
         runtime().block_on(async {
-            assert!(matches!(
-                pool.get().await,
-                Err(cdk_sql_common::pool::Error::Resource(_))
-            ));
+            assert!(backend.acquire().await.is_err());
         });
     }
 
@@ -176,13 +178,13 @@ mod test {
             #[cfg(feature = "sqlcipher")]
             let config: Config = (file.clone(), "test".parse().expect("non-empty key")).into();
 
-            let pool = Pool::<SqliteConnectionManager>::new(config);
+            let backend = SqliteBackend::new(config).expect("backend");
 
-            let conn = pool.get().await.expect("valid connection");
+            let conn = backend.acquire().await.expect("valid connection");
 
             query(include_str!("../../tests/legacy-sqlx.sql"))
                 .expect("query")
-                .batch(&*conn)
+                .batch(&conn)
                 .await
                 .expect("create former db failed");
         }

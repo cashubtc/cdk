@@ -1,83 +1,145 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 
-use cdk_sql_common::database::ConnectionWithTransaction;
-use cdk_sql_common::pool::{self, DatabaseConfig, DatabasePool, Pool, PoolBackend};
+use cdk_common::database::Error;
+use cdk_sql_common::database::{DatabaseExecutor, SqlBackend, SqlConnection, SqlTransaction};
+use cdk_sql_common::stmt::{Column, Statement};
 use cdk_sql_common::SQLWalletDatabase;
-use cdk_sqlite::SqliteConnectionManager;
+use cdk_sqlite::{
+    Config as SqliteConfig, SqliteBackend, SqliteConnection, SqliteTransaction,
+    WalletSqliteDatabase,
+};
+use tokio::sync::oneshot;
 
 use super::{run, FfiWalletDatabaseWrapper, WakeThread, WalletDatabase};
 
 #[derive(Debug, Clone)]
-struct Config {
-    path: String,
-    creates: Arc<AtomicUsize>,
+struct InspectableConfig {
+    sqlite: SqliteConfig,
+    pause_after_begin: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    backend_slot: Arc<Mutex<Option<SqliteBackend>>>,
 }
 
-impl DatabaseConfig for Config {
-    fn max_size(&self) -> usize {
-        1
+#[derive(Debug, Clone)]
+struct InspectableBackend {
+    inner: SqliteBackend,
+    pause_after_begin: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+}
+
+#[async_trait::async_trait]
+impl SqlBackend for InspectableBackend {
+    type Config = InspectableConfig;
+    type Connection = InspectableConnection;
+    type Transaction = SqliteTransaction;
+
+    fn new(config: Self::Config) -> Result<Self, Error> {
+        let inner = SqliteBackend::new(config.sqlite)?;
+        *config.backend_slot.lock().unwrap() = Some(inner.clone());
+        Ok(Self {
+            inner,
+            pause_after_begin: config.pause_after_begin,
+        })
     }
 
-    fn default_timeout(&self) -> Duration {
-        Duration::from_secs(5)
+    async fn acquire(&self) -> Result<Self::Connection, Error> {
+        Ok(InspectableConnection {
+            inner: self.inner.acquire().await?,
+            pause_after_begin: self.pause_after_begin.clone(),
+        })
+    }
+
+    async fn close(&self) -> Result<(), Error> {
+        self.inner.close().await
     }
 }
 
 #[derive(Debug)]
-struct Manager;
+struct InspectableConnection {
+    inner: SqliteConnection,
+    pause_after_begin: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+}
 
-impl DatabasePool for Manager {
-    type Config = Config;
-    type Connection = <SqliteConnectionManager as DatabasePool>::Connection;
-    type Error = <SqliteConnectionManager as DatabasePool>::Error;
+#[async_trait::async_trait]
+impl SqlConnection for InspectableConnection {
+    type Transaction = SqliteTransaction;
 
-    fn new_resource(
-        config: &Config,
-        stale: Arc<AtomicBool>,
-        timeout: Duration,
-    ) -> Result<Self::Connection, pool::Error<Self::Error>> {
-        config.creates.fetch_add(1, Ordering::SeqCst);
-        SqliteConnectionManager::new_resource(&config.path.as_str().into(), stale, timeout)
+    async fn begin_transaction(self) -> Result<Self::Transaction, Error> {
+        let tx = self.inner.begin_transaction().await?;
+        let entered = self.pause_after_begin.lock().unwrap().take();
+        if let Some(entered) = entered {
+            let _ = entered.send(());
+            std::future::pending::<()>().await;
+        }
+        Ok(tx)
+    }
+}
+
+#[async_trait::async_trait]
+impl DatabaseExecutor for InspectableConnection {
+    fn name() -> &'static str {
+        SqliteConnection::name()
+    }
+
+    async fn execute(&self, statement: Statement) -> Result<usize, Error> {
+        self.inner.execute(statement).await
+    }
+
+    async fn fetch_one(&self, statement: Statement) -> Result<Option<Vec<Column>>, Error> {
+        self.inner.fetch_one(statement).await
+    }
+
+    async fn fetch_all(&self, statement: Statement) -> Result<Vec<Vec<Column>>, Error> {
+        self.inner.fetch_all(statement).await
+    }
+
+    async fn pluck(&self, statement: Statement) -> Result<Option<Column>, Error> {
+        self.inner.pluck(statement).await
+    }
+
+    async fn batch(&self, statement: Statement) -> Result<(), Error> {
+        self.inner.batch(statement).await
     }
 }
 
 #[test]
 fn cancelled_database_trait_call_cleans_up_outside_tokio() {
     let path = std::env::temp_dir().join(format!("cdk-ffi-cancel-{}.sqlite", uuid::Uuid::new_v4()));
-    let config = Config {
-        path: path.to_str().unwrap().to_owned(),
-        creates: Arc::default(),
-    };
+    let path = path.to_str().unwrap().to_owned();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let native = runtime
-        .block_on(SQLWalletDatabase::<PoolBackend<Manager>>::new(
-            config.clone(),
-        ))
+        .block_on(WalletSqliteDatabase::new(path.as_str()))
         .unwrap();
     let foreign: Arc<dyn WalletDatabase> = FfiWalletDatabaseWrapper::new(native);
-    let blocker = Pool::<SqliteConnectionManager>::new(config.path.as_str().into());
-    let transaction = runtime.block_on(async {
-        ConnectionWithTransaction::new(blocker.get().await.unwrap())
-            .await
-            .unwrap()
-    });
+    let blocker = runtime
+        .block_on(async { SqliteBackend::new(path.as_str().into()) })
+        .unwrap();
+    let begin_blocker = || {
+        runtime.block_on(async {
+            blocker
+                .acquire()
+                .await
+                .unwrap()
+                .begin_transaction()
+                .await
+                .unwrap()
+        })
+    };
+    let transaction = begin_blocker();
 
     assert!(tokio::runtime::Handle::try_current().is_err());
     let waker = std::task::Waker::from(Arc::new(WakeThread(std::thread::current())));
     let mut context = std::task::Context::from_waker(&waker);
     let mut pending = foreign.update_proofs(vec![], vec![]);
-    // The warmed single-connection pool reaches BEGIN on the first poll. The
-    // independent writer keeps BEGIN pending until after the foreign caller cancels.
+    // The independent writer keeps BEGIN pending until after the foreign
+    // caller cancels.
     assert!(pending.as_mut().poll(&mut context).is_pending());
     assert!(tokio::runtime::Handle::try_current().is_err());
     drop(pending);
     assert!(tokio::runtime::Handle::try_current().is_err());
     runtime.block_on(transaction.rollback()).unwrap();
 
-    // Checkout waits for rollback. Without Tokio during future destruction,
-    // cleanup discards the connection and this would require a second open.
+    // Cleanup must end the cancelled transaction once its BEGIN completes. A
+    // leaked transaction would keep the write lock and time out this writer.
+    runtime.block_on(begin_blocker().commit()).unwrap();
     run(foreign.kv_write(
         "review".to_owned(),
         "".to_owned(),
@@ -89,12 +151,110 @@ fn cancelled_database_trait_call_cleans_up_outside_tokio() {
         run(foreign.kv_read("review".to_owned(), "".to_owned(), "key".to_owned())).unwrap(),
         Some(vec![42])
     );
-    assert_eq!(config.creates.load(Ordering::SeqCst), 1);
 
     drop(foreign);
     drop(blocker);
     drop(runtime);
     for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", config.path));
+        let _ = std::fs::remove_file(format!("{path}{suffix}"));
     }
+}
+
+#[test]
+fn cancelled_in_memory_transaction_rolls_back_outside_tokio_without_discarding() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let pause_after_begin = Arc::new(Mutex::new(None));
+    let backend_slot = Arc::new(Mutex::new(None));
+    let native = runtime
+        .block_on(SQLWalletDatabase::<InspectableBackend>::new(
+            InspectableConfig {
+                sqlite: SqliteConfig::from(":memory:"),
+                pause_after_begin: pause_after_begin.clone(),
+                backend_slot,
+            },
+        ))
+        .unwrap();
+    let foreign: Arc<dyn WalletDatabase> = FfiWalletDatabaseWrapper::new(native);
+
+    run(foreign.kv_write(
+        "review".to_owned(),
+        "".to_owned(),
+        "before".to_owned(),
+        vec![7],
+    ))
+    .unwrap();
+
+    let (entered_tx, mut entered_rx) = oneshot::channel();
+    *pause_after_begin.lock().unwrap() = Some(entered_tx);
+
+    assert!(tokio::runtime::Handle::try_current().is_err());
+    let waker = std::task::Waker::from(Arc::new(WakeThread(std::thread::current())));
+    let mut context = std::task::Context::from_waker(&waker);
+    let mut pending = foreign.update_proofs(vec![], vec![]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        assert!(pending.as_mut().poll(&mut context).is_pending());
+        if entered_rx.try_recv().is_ok() {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for BEGIN");
+        std::thread::park_timeout(std::time::Duration::from_millis(5));
+    }
+
+    assert!(tokio::runtime::Handle::try_current().is_err());
+    drop(pending);
+    assert!(tokio::runtime::Handle::try_current().is_err());
+
+    // Without Tokio during drop, cleanup would discard the sole in-memory
+    // connection and permanently close the database.
+    assert_eq!(
+        run(foreign.kv_read("review".to_owned(), "".to_owned(), "before".to_owned())).unwrap(),
+        Some(vec![7])
+    );
+    drop(foreign);
+    drop(runtime);
+}
+
+#[test]
+fn database_trait_call_with_full_pool_does_not_panic_outside_tokio() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let backend_slot = Arc::new(Mutex::new(None));
+    let native = runtime
+        .block_on(SQLWalletDatabase::<InspectableBackend>::new(
+            InspectableConfig {
+                sqlite: SqliteConfig::from(":memory:"),
+                pause_after_begin: Arc::new(Mutex::new(None)),
+                backend_slot: backend_slot.clone(),
+            },
+        ))
+        .unwrap();
+    let backend = backend_slot.lock().unwrap().take().expect("backend stored");
+    let foreign: Arc<dyn WalletDatabase> = FfiWalletDatabaseWrapper::new(native);
+
+    run(foreign.kv_write(
+        "review".to_owned(),
+        "".to_owned(),
+        "key".to_owned(),
+        vec![9],
+    ))
+    .unwrap();
+
+    // Hold the sole in-memory connection so Deadpool's pool is full.
+    let held = runtime.block_on(backend.acquire()).unwrap();
+
+    assert!(tokio::runtime::Handle::try_current().is_err());
+    let waker = std::task::Waker::from(Arc::new(WakeThread(std::thread::current())));
+    let mut context = std::task::Context::from_waker(&waker);
+    let mut waiting = foreign.kv_read("review".to_owned(), "".to_owned(), "key".to_owned());
+    // Polling while the pool is full enters Deadpool's wait timeout and must
+    // not panic outside a Tokio runtime.
+    assert!(waiting.as_mut().poll(&mut context).is_pending());
+    assert!(tokio::runtime::Handle::try_current().is_err());
+
+    drop(held);
+    assert_eq!(run(waiting).unwrap(), Some(vec![9]));
+    drop(foreign);
+    drop(backend);
+    drop(runtime);
 }
