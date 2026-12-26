@@ -6,6 +6,8 @@ use std::fmt;
 use std::path::PathBuf;
 
 use anyhow::{bail, Result};
+#[cfg(feature = "sqlite")]
+use cdk_sqlite::{SqliteConfig, SqliteConfigError};
 
 #[cfg(feature = "postgres")]
 use crate::config::PostgresConfig;
@@ -104,16 +106,12 @@ impl SqliteKey {
         }
     }
 
-    /// The database at `path` with this key, in the form that cdk-sqlite opens.
-    #[cfg(feature = "sqlcipher")]
-    pub(crate) fn database(&self, path: PathBuf) -> (PathBuf, cdk_sqlite::SqlcipherKey) {
-        (path, self.sqlcipher.clone())
-    }
-
-    /// The database at `path` with this key, in the form that cdk-sqlite opens.
-    #[cfg(not(feature = "sqlcipher"))]
-    pub(crate) fn database(&self, path: PathBuf) -> PathBuf {
-        path
+    /// The config that opens the database at `path` with this key.
+    pub(crate) fn config(&self, path: PathBuf) -> Result<SqliteConfig, SqliteConfigError> {
+        let config = SqliteConfig::file(path)?;
+        #[cfg(feature = "sqlcipher")]
+        let config = config.with_password(self.sqlcipher.clone());
+        Ok(config)
     }
 }
 

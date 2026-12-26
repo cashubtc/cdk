@@ -363,9 +363,10 @@ async fn build_test_mint(
     let (localstore, temp_dir) = if file_backed {
         let dir = create_temp_dir("cdk-tps-mint");
         let path = dir.join("mint.db");
-        let db = cdk_sqlite::MintSqliteDatabase::new(path.to_str().unwrap())
-            .await
-            .unwrap();
+        let db =
+            cdk_sqlite::MintSqliteDatabase::new(cdk_sqlite::SqliteConfig::file(&path).unwrap())
+                .await
+                .unwrap();
         (Arc::new(db), Some(dir))
     } else {
         let db = cdk_sqlite::mint::memory::empty().await.unwrap();
@@ -1151,9 +1152,11 @@ async fn run_suite_wallet() {
         let wallet_dir = create_temp_dir("cdk-tps-wallet");
         let wallet_db_path = wallet_dir.join("wallet.db");
         let wallet_db = Arc::new(
-            cdk_sqlite::WalletSqliteDatabase::new(wallet_db_path.to_str().unwrap())
-                .await
-                .unwrap(),
+            cdk_sqlite::WalletSqliteDatabase::new(
+                cdk_sqlite::SqliteConfig::file(&wallet_db_path).unwrap(),
+            )
+            .await
+            .unwrap(),
         );
         let mint_url: cdk::mint_url::MintUrl = "https://bench.mint.local".parse().unwrap();
         let seed = Mnemonic::generate(12).unwrap().to_seed_normalized("");

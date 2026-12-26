@@ -1062,7 +1062,7 @@ async fn setup_sqlite_database(
 
     #[cfg(feature = "sqlcipher")]
     tracing::info!("Using SQLCipher encryption for SQLite database");
-    let db = MintSqliteDatabase::new(key.database(sql_db_path)).await?;
+    let db = MintSqliteDatabase::new(key.config(sql_db_path)?).await?;
 
     tracing::info!("SQLite database initialized successfully");
     Ok(Arc::new(db))
@@ -1796,7 +1796,7 @@ async fn setup_authentication(
             #[cfg(feature = "sqlite")]
             PrimaryDatabase::Sqlite(ref key) => {
                 let sql_db_path = _work_dir.join("cdk-mintd-auth.sqlite");
-                Arc::new(MintSqliteAuthDatabase::new(key.database(sql_db_path)).await?)
+                Arc::new(MintSqliteAuthDatabase::new(key.config(sql_db_path)?).await?)
             }
             #[cfg(feature = "postgres")]
             PrimaryDatabase::Postgres(_) => {
@@ -3055,15 +3055,11 @@ mod tests {
             .configure_unit(CurrencyUnit::Sat, Default::default())
             .unwrap();
         let mint = builder.build_with_seed(db, &[7; 32]).await.unwrap();
-        #[cfg(feature = "sqlcipher")]
-        let auth_path = (
-            ":memory:",
-            "test".parse::<cdk_sqlite::SqlcipherKey>().unwrap(),
+        let auth: cdk_common::database::DynMintAuthDatabase = Arc::new(
+            MintSqliteAuthDatabase::new(cdk_sqlite::SqliteConfig::memory())
+                .await
+                .unwrap(),
         );
-        #[cfg(not(feature = "sqlcipher"))]
-        let auth_path = ":memory:";
-        let auth: cdk_common::database::DynMintAuthDatabase =
-            Arc::new(MintSqliteAuthDatabase::new(auth_path).await.unwrap());
         let serve = || async {
             RunningMintd {
                 mint: mint.clone(),

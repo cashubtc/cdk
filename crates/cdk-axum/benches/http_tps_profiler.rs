@@ -168,9 +168,10 @@ async fn build_test_mint(file_backed: bool) -> (Arc<Mint>, Option<PathBuf>) {
     let (localstore, temp_dir) = if file_backed {
         let dir = create_temp_dir("cdk-http-tps-mint");
         let path = dir.join("mint.db");
-        let db = cdk_sqlite::MintSqliteDatabase::new(path.to_str().unwrap())
-            .await
-            .unwrap();
+        let db =
+            cdk_sqlite::MintSqliteDatabase::new(cdk_sqlite::SqliteConfig::file(&path).unwrap())
+                .await
+                .unwrap();
         (Arc::new(db), Some(dir))
     } else {
         let db = cdk_sqlite::mint::memory::empty().await.unwrap();

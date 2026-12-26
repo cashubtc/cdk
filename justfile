@@ -242,6 +242,7 @@ test:
   cargo test --tests -p cdk-http-client
   cargo test --bins -p cdk-cli
   cargo test --tests -p cdk-mint-rpc
+  cargo test --tests -p cdk-sqlite
 
   # Run the mint integration test (from the pre-built nextest archive when
   # CDK_ITEST_ARCHIVE is set, otherwise via cargo test)
@@ -258,6 +259,7 @@ test-units:
   cargo test --tests -p cdk-http-client
   cargo test --bins -p cdk-cli
   cargo test --tests -p cdk-mint-rpc
+  cargo test --tests -p cdk-sqlite
 
   # run doc tests
   cargo test --doc

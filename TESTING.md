@@ -37,7 +37,7 @@ This document describes CDK's five-tier testing architecture, where new tests be
 ### Tier 1 & Tier 2: Unit, Conformance & Crate Tests
 
 ```bash
-# Workspace unit tests, crate integration tests (cdk-mint-rpc), and doc tests
+# Workspace unit tests, crate integration tests (cdk-mint-rpc, cdk-sqlite), and doc tests
 just test-units
 
 # Workspace unit tests + in-process `mint` integration test
@@ -51,7 +51,7 @@ just final-check
 
 # Single crate or single test
 cargo test -p cashu --lib
-cargo test -p cdk-sqlite --lib
+cargo test -p cdk-sqlite --lib --tests
 cargo test -p cdk-sqlite --lib --features sqlcipher
 cargo test -p cdk-redb --lib
 cargo test -p cdk-mint-rpc --lib --tests
