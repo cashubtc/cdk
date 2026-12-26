@@ -7,6 +7,22 @@
 
 ## [Unreleased]
 
+## [0.18.9](https://github.com/cashubtc/cdk/releases/tag/v0.18.9)
+
+### Summary
+
+Version 0.18.9 trims native binding binaries, preserves host applications’ logging settings, and restores the default secp256k1 tables for desktop and server builds.
+
+### Changed
+
+- cdk-ffi: Reduces binding size by trimming dependencies and optimizing release profiles, linking, and SQLite builds. The bindings retain bundled SQLite on iOS 14 and 16 KiB page alignment on Android (#3201, #3202) ([thesimplekid]).
+
+### Fixed
+
+- cdk-ffi: Initializing logging now preserves an existing tracing subscriber installed by the host application (#3206) ([thesimplekid]).
+- cdk-mintd, cdk-cli: Release builds no longer inherit the Swift bindings’ secp256k1 `lowmemory` feature. Android, iOS, and published Swift packages still use the smaller tables ([thesimplekid]).
+- cdk-bdk: Enables Tokio’s test utilities for standalone Esplora tests so they can run independently of the rest of the workspace ([thesimplekid]).
+
 ## [0.18.8](https://github.com/cashubtc/cdk/releases/tag/v0.18.8)
 
 ### Summary
