@@ -1,12 +1,14 @@
 use anyhow::Result;
+use cdk_common::terminal::escape_control;
 use clap::Args;
 use tonic::transport::Channel;
 use tonic::Request;
 
 use crate::payment_method::payment_method_service_client::PaymentMethodServiceClient;
 use crate::payment_method::{
-    Bolt11MeltMethodOptions, Bolt11MintMethodOptions, UpdateDisabledRequest,
-    UpdateMeltMethodRequest, UpdateMintMethodRequest,
+    BackendKind, BackendNetwork, Bolt11MeltMethodOptions, Bolt11MintMethodOptions,
+    ListPaymentBackendsRequest, UpdateDisabledRequest, UpdateMeltMethodRequest,
+    UpdateMintMethodRequest,
 };
 
 /// Command to update the settings of a mint (NUT-04) payment method
@@ -214,4 +216,51 @@ pub async fn update_disabled(
     println!("Melting disabled: {}", response.melt_disabled);
 
     Ok(())
+}
+
+/// Prints each payment backend of the mint, what it reports about itself, and the units and
+/// methods it serves.
+pub async fn list_payment_backends(client: &mut PaymentMethodServiceClient<Channel>) -> Result<()> {
+    let response = client
+        .list_payment_backends(Request::new(ListPaymentBackendsRequest {}))
+        .await?
+        .into_inner();
+
+    for (index, backend) in response.backends.into_iter().enumerate() {
+        println!("backend {}", index + 1);
+        let kind =
+            BackendKind::try_from(backend.kind).map_or("unrecognized", |kind| kind.as_str_name());
+        let network = BackendNetwork::try_from(backend.network)
+            .map_or("unrecognized", |network| network.as_str_name());
+        let details = [
+            ("kind", describe_enum(kind, "BACKEND_KIND_")),
+            ("implementation", backend.implementation),
+            ("version", backend.version),
+            ("id", backend.id),
+            ("label", backend.label),
+            ("network", describe_enum(network, "BACKEND_NETWORK_")),
+        ];
+        for (name, value) in details {
+            if let Some(value) = value {
+                println!("  {name}: {}", escape_control(&value));
+            }
+        }
+        let serves: Vec<String> = backend
+            .serves
+            .iter()
+            .map(|served| format!("{} {}", served.unit, served.method))
+            .collect();
+        println!("  serves: {}", escape_control(&serves.join(", ")));
+    }
+
+    Ok(())
+}
+
+/// Describes a proto enum name in words, or returns `None` if unspecified
+fn describe_enum(name: &str, prefix: &str) -> Option<String> {
+    let words = name
+        .trim_start_matches(prefix)
+        .to_lowercase()
+        .replace('_', " ");
+    (words != "unspecified").then_some(words)
 }

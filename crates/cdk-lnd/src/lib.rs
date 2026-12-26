@@ -20,9 +20,9 @@ use cdk_common::database::DynKVStore;
 use cdk_common::lightning_invoice::Currency;
 use cdk_common::nuts::{CurrencyUnit, MeltOptions, MeltQuoteState};
 use cdk_common::payment::{
-    self, CreateIncomingPaymentResponse, Event, IncomingPaymentOptions, MakePaymentResponse,
-    MintPayment, OutgoingPaymentOptions, PaymentIdentifier, PaymentQuoteResponse, SettingsResponse,
-    WaitPaymentResponse,
+    self, BackendInfo, BackendKind, BackendNetwork, CreateIncomingPaymentResponse, Event,
+    IncomingPaymentOptions, MakePaymentResponse, MintPayment, OutgoingPaymentOptions,
+    PaymentIdentifier, PaymentQuoteResponse, SettingsResponse, WaitPaymentResponse,
 };
 use cdk_common::util::{hex, unix_time};
 use cdk_common::Bolt11Invoice;
@@ -63,6 +63,7 @@ pub struct Lnd {
     wait_invoice_cancel_token: CancellationToken,
     wait_invoice_is_active: Arc<AtomicBool>,
     settings: SettingsResponse,
+    backend_info: BackendInfo,
     unit: CurrencyUnit,
 }
 
@@ -173,7 +174,8 @@ impl Lnd {
             .await
             .map_err(Error::GetInfo)?
             .into_inner();
-        let (node_pubkey, invoice_currency) = lnd_node_identity(&info)?;
+        let (node_pubkey, invoice_currency, network) = lnd_node_identity(&info)?;
+        let backend_info = lnd_backend_info(&info, &node_pubkey, network);
 
         let unit = CurrencyUnit::Msat;
         Ok(Self {
@@ -199,6 +201,7 @@ impl Lnd {
                 onchain: None,
                 custom: std::collections::HashMap::new(),
             },
+            backend_info,
             unit,
         })
     }
@@ -259,8 +262,12 @@ impl Lnd {
     }
 }
 
-/// Validate the immutable node identity and invoice network returned by LND.
-fn lnd_node_identity(info: &lnrpc::GetInfoResponse) -> Result<(PublicKey, Currency), Error> {
+/// Validate the immutable node identity and network returned by LND.
+///
+/// The network comes back as the invoice currency and, except on simnet, the backend network.
+fn lnd_node_identity(
+    info: &lnrpc::GetInfoResponse,
+) -> Result<(PublicKey, Currency, Option<BackendNetwork>), Error> {
     let node_pubkey = PublicKey::from_str(&info.identity_pubkey).map_err(|_| {
         Error::InvalidConfig("LND GetInfo returned an invalid identity pubkey".to_owned())
     })?;
@@ -272,12 +279,13 @@ fn lnd_node_identity(info: &lnrpc::GetInfoResponse) -> Result<(PublicKey, Curren
             ))
         }
     };
-    let invoice_currency = match chain.network.as_str() {
-        "mainnet" => Currency::Bitcoin,
-        "testnet" | "testnet4" => Currency::BitcoinTestnet,
-        "regtest" => Currency::Regtest,
-        "simnet" => Currency::Simnet,
-        "signet" => Currency::Signet,
+    let (invoice_currency, network) = match chain.network.as_str() {
+        "mainnet" => (Currency::Bitcoin, Some(BackendNetwork::Mainnet)),
+        "testnet" => (Currency::BitcoinTestnet, Some(BackendNetwork::Testnet)),
+        "testnet4" => (Currency::BitcoinTestnet, Some(BackendNetwork::Testnet4)),
+        "regtest" => (Currency::Regtest, Some(BackendNetwork::Regtest)),
+        "simnet" => (Currency::Simnet, None),
+        "signet" => (Currency::Signet, Some(BackendNetwork::Signet)),
         _ => {
             return Err(Error::InvalidConfig(format!(
                 "LND GetInfo returned an unsupported network: {}",
@@ -285,7 +293,24 @@ fn lnd_node_identity(info: &lnrpc::GetInfoResponse) -> Result<(PublicKey, Curren
             )))
         }
     };
-    Ok((node_pubkey, invoice_currency))
+    Ok((node_pubkey, invoice_currency, network))
+}
+
+/// Describe the node from its `GetInfo` response and validated identity.
+fn lnd_backend_info(
+    info: &lnrpc::GetInfoResponse,
+    node_pubkey: &PublicKey,
+    network: Option<BackendNetwork>,
+) -> BackendInfo {
+    BackendInfo {
+        kind: Some(BackendKind::LightningNode),
+        implementation: Some("lnd".to_owned()),
+        // LND reports e.g. "0.19.1-beta commit=v0.19.1-beta"
+        version: info.version.split_whitespace().next().map(str::to_owned),
+        id: Some(node_pubkey.to_string()),
+        label: Some(info.alias.clone()).filter(|alias| !alias.is_empty()),
+        network,
+    }
 }
 
 /// Validate a full payment's amount and select the amount sent to LND.
@@ -416,6 +441,11 @@ impl MintPayment for Lnd {
     #[instrument(skip_all)]
     async fn get_settings(&self) -> Result<SettingsResponse, Self::Err> {
         Ok(self.settings.clone())
+    }
+
+    #[instrument(skip_all)]
+    async fn get_backend_info(&self) -> Result<BackendInfo, Self::Err> {
+        Ok(self.backend_info.clone())
     }
 
     #[instrument(skip_all)]
@@ -1397,13 +1427,21 @@ mod tests {
     fn node_info_maps_supported_invoice_networks() {
         let invoice = invoice_with_timestamp(Duration::from_secs(unix_time()));
         let pubkey = invoice.get_payee_pub_key();
-        for (network, currency) in [
-            ("mainnet", Currency::Bitcoin),
-            ("testnet", Currency::BitcoinTestnet),
-            ("testnet4", Currency::BitcoinTestnet),
-            ("regtest", Currency::Regtest),
-            ("simnet", Currency::Simnet),
-            ("signet", Currency::Signet),
+        for (network, currency, backend_network) in [
+            ("mainnet", Currency::Bitcoin, Some(BackendNetwork::Mainnet)),
+            (
+                "testnet",
+                Currency::BitcoinTestnet,
+                Some(BackendNetwork::Testnet),
+            ),
+            (
+                "testnet4",
+                Currency::BitcoinTestnet,
+                Some(BackendNetwork::Testnet4),
+            ),
+            ("regtest", Currency::Regtest, Some(BackendNetwork::Regtest)),
+            ("simnet", Currency::Simnet, None),
+            ("signet", Currency::Signet, Some(BackendNetwork::Signet)),
         ] {
             let info = lnrpc::GetInfoResponse {
                 identity_pubkey: pubkey.to_string(),
@@ -1413,8 +1451,34 @@ mod tests {
                 }],
                 ..Default::default()
             };
-            assert_eq!(lnd_node_identity(&info).unwrap(), (pubkey, currency));
+            assert_eq!(
+                lnd_node_identity(&info).unwrap(),
+                (pubkey, currency, backend_network)
+            );
         }
+    }
+
+    #[test]
+    fn backend_info_reports_node_identity() {
+        let invoice = invoice_with_timestamp(Duration::from_secs(unix_time()));
+        let node_pubkey = invoice.get_payee_pub_key();
+        let info = lnrpc::GetInfoResponse {
+            alias: "alice".to_owned(),
+            version: "0.19.1-beta commit=v0.19.1-beta".to_owned(),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            lnd_backend_info(&info, &node_pubkey, Some(BackendNetwork::Regtest)),
+            BackendInfo {
+                kind: Some(BackendKind::LightningNode),
+                implementation: Some("lnd".to_owned()),
+                version: Some("0.19.1-beta".to_owned()),
+                id: Some(node_pubkey.to_string()),
+                label: Some("alice".to_owned()),
+                network: Some(BackendNetwork::Regtest),
+            }
+        );
     }
 
     #[test]
