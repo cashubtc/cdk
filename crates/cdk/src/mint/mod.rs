@@ -21,7 +21,7 @@ use cdk_signatory::signatory::{
 };
 use futures::{Stream, StreamExt};
 use nut21::ProtectedEndpoint;
-use subscription::PubSubManager;
+pub use subscription::{MintPubSubSpec, NotificationBus, PubSubManager};
 use tokio::sync::{watch, Mutex};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -128,6 +128,8 @@ pub const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a stopping mint waits for aborted operations and for each
 /// background service to end before it moves on.
 const STOP_GRACE: Duration = Duration::from_secs(5);
+/// How long [`Mint::start`] waits for the notification bus to connect.
+const BUS_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What happened to the swaps and melts that were running when the mint was
 /// stopped.
@@ -304,6 +306,7 @@ impl Mint {
             payment_processors,
             max_inputs,
             max_outputs,
+            None,
         )
         .await
     }
@@ -326,13 +329,15 @@ impl Mint {
             payment_processors,
             max_inputs,
             max_outputs,
+            None,
         )
         .await
     }
 
     /// Internal function to create a new [`Mint`] with shared logic
     #[inline]
-    async fn new_internal(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn new_internal(
         mint_info: MintInfo,
         signatory: Arc<dyn Signatory + Send + Sync>,
         localstore: DynMintDatabase,
@@ -340,6 +345,7 @@ impl Mint {
         payment_processors: HashMap<PaymentProcessorKey, DynMintPayment>,
         max_inputs: usize,
         max_outputs: usize,
+        notification_bus: Option<NotificationBus>,
     ) -> Result<Self, Error> {
         // Subscribe up front and bootstrap the in-memory snapshot from the same
         // receiver that keeps it fresh. `borrow_and_update` pins the receiver
@@ -444,6 +450,7 @@ impl Mint {
                     signatory,
                 ),
                 connections.clone(),
+                notification_bus,
             ),
             localstore,
             oidc_client: computed_info.nuts.nut21.as_ref().map(|nut21| {
@@ -555,6 +562,11 @@ impl Mint {
             // Don't fail startup
         }
 
+        // Listen for peers' events before serving requests or accepting
+        // subscriptions.
+        self.pubsub_manager
+            .wait_for_bus(BUS_CONNECT_TIMEOUT)
+            .await?;
         // Start all payment processors first
         tracing::info!("Starting payment processors...");
         let processors = Self::unique_payment_processors(&self.payment_processors);

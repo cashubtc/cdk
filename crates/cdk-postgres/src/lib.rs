@@ -8,6 +8,7 @@ use cdk_sql_common::{SQLMintDatabase, SQLWalletDatabase};
 use tokio_postgres::NoTls;
 
 mod backend;
+mod bus;
 mod config;
 mod connection;
 mod db;
@@ -15,6 +16,7 @@ mod tls;
 mod value;
 
 pub use self::backend::PostgresBackend;
+pub use self::bus::{PgBus, MAX_NOTIFY_PAYLOAD};
 pub use self::config::PgConfig;
 pub use self::connection::{PostgresConnection, PostgresTransaction};
 

@@ -290,13 +290,35 @@ fn notification_text(sub_id: Arc<SubId>, payload: NotificationPayload<QuoteId>) 
         .ok()
 }
 
+/// Tell the client to reconnect and resubscribe from the database, because
+/// events from peers may have been missed.
+async fn close_for_restart(socket: &mut WebSocket) {
+    tracing::debug!("Notification bus is or was disconnected, closing ws");
+    let _ = socket
+        .send(Message::Close(Some(CloseFrame {
+            code: axum::extract::ws::close_code::RESTART,
+            reason: "mint state subscription restarted".into(),
+        })))
+        .await;
+}
+
 async fn serve_messages(
     socket: &mut WebSocket,
     context: &mut WsContext,
     subscriber: &mut mpsc::Receiver<(Arc<SubId>, NotificationPayload<QuoteId>)>,
 ) {
+    let mut bus_status = context.state.mint.pubsub_manager().bus_status();
+    if *bus_status.borrow_and_update() == Some(false) {
+        // The client connected while the bus is down.
+        close_for_restart(socket).await;
+        return;
+    }
     loop {
         tokio::select! {
+            Ok(()) = bus_status.changed() => {
+                close_for_restart(socket).await;
+                break;
+            }
             Some((sub_id, payload)) = subscriber.recv() => {
                 if !context.subscriptions.contains_key(&sub_id) {
                     // It may be possible an incoming message has come from a dropped Subscriptions that has not yet been
@@ -1161,6 +1183,53 @@ mod tests {
 
         let (refused, _) = handshake(addr).await;
         assert_eq!(refused, 503);
+
+        server.abort();
+    }
+
+    /// A bus that drops every event, with a connection state the test controls.
+    struct SilentBus;
+
+    impl cdk_common::pub_sub::Bus<cdk::mint::MintPubSubSpec> for SilentBus {}
+
+    /// A client that connects during a bus outage is told to reconnect, like
+    /// one that was already connected when the outage began.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connection_during_a_bus_outage_is_closed_for_restart() {
+        use tokio::io::AsyncReadExt;
+
+        let localstore = Arc::new(memory::empty().await.expect("in-memory db"));
+        let (_connected, status) = watch::channel(false);
+        let mint = cdk::mint::MintBuilder::new(localstore.clone())
+            .with_notification_bus(cdk::mint::NotificationBus::new(move |_context| {
+                (Arc::new(SilentBus), status)
+            }))
+            .build_with_seed(localstore, &[0u8; 64])
+            .await
+            .expect("mint");
+        let (addr, server) = serve_ws(ws_state(mint, 1)).await;
+
+        let (accepted, mut socket) = handshake(addr).await;
+        assert_eq!(accepted, 101);
+        let mut received = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            socket.read_to_end(&mut received),
+        )
+        .await
+        .expect("the mint closes the connection")
+        .expect("read until the connection closes");
+
+        let headers = received
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("end of the handshake");
+        let frame = &received[headers + 4..];
+        assert_eq!(frame.first(), Some(&0x88), "expected a close frame");
+        assert_eq!(
+            frame.get(2..4),
+            Some(&axum::extract::ws::close_code::RESTART.to_be_bytes()[..]),
+        );
 
         server.abort();
     }

@@ -409,7 +409,7 @@ impl Mint {
                 "mint quote created and persisted",
             );
 
-            if self.pubsub_manager.active_subscribers() > 0 {
+            if self.pubsub_manager.has_audience() {
                 if payment_method.is_bolt11() {
                     let res: MintQuoteBolt11Response<QuoteId> = quote.clone().into();
                     self.pubsub_manager
