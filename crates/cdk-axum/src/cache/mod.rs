@@ -155,7 +155,22 @@ impl HttpCache {
                     } else {
                         match redis::Client::open(connection_string) {
                             Ok(single_client) => {
-                                match redis::aio::ConnectionManager::new(single_client).await {
+                                // Same explicit timeouts as the cluster client.
+                                // Without them a stalled Redis holds every
+                                // cached request, even after its work has
+                                // committed. Reconnection attempts are at most
+                                // 2 s apart, so the cache resumes soon after
+                                // Redis returns.
+                                let manager_config = redis::aio::ConnectionManagerConfig::new()
+                                    .set_connection_timeout(Duration::from_secs(5))
+                                    .set_response_timeout(Duration::from_secs(5))
+                                    .set_max_delay(2_000);
+                                match redis::aio::ConnectionManager::new_with_config(
+                                    single_client,
+                                    manager_config,
+                                )
+                                .await
+                                {
                                     Ok(conn) => RedisClient::Single(conn),
                                     Err(err) => {
                                         tracing::error!(
@@ -378,5 +393,99 @@ mod tests {
 
         let retrieved: Option<String> = cache.get(&key).await;
         assert_eq!(retrieved, Some("test_value_cluster".to_string()));
+    }
+
+    /// Forwards to Redis until `down` is set, which drops every connection and
+    /// refuses new ones.
+    async fn interruptible_redis() -> (String, tokio::sync::watch::Sender<bool>) {
+        let url = std::env::var("CDK_MINTD_CACHE_REDIS_URL")
+            .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
+        let target = url
+            .trim_start_matches("redis://")
+            .trim_end_matches('/')
+            .to_string();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind an ephemeral port");
+        let addr = listener.local_addr().expect("listen address");
+        let (down, status) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                let target = target.clone();
+                let mut status = status.clone();
+                tokio::spawn(async move {
+                    if *status.borrow() {
+                        return;
+                    }
+                    let mut server = tokio::net::TcpStream::connect(target)
+                        .await
+                        .expect("connect to Redis");
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                        _ = status.wait_for(|down| *down) => {}
+                    }
+                });
+            }
+        });
+        (format!("redis://{addr}"), down)
+    }
+
+    async fn single_node_cache(url: String) -> Arc<HttpCache> {
+        Arc::new(
+            HttpCache::from_config(Config {
+                backend: Backend::Redis(RedisConfig {
+                    connection_string: url,
+                    use_cluster: false,
+                    cluster_nodes: None,
+                    key_prefix: None,
+                }),
+                ttl: Some(60),
+                tti: Some(60),
+            })
+            .await
+            .expect("failed to connect to single-node Redis"),
+        )
+    }
+
+    /// The request behind a cached response has already committed, so losing
+    /// the response would leave its client with nothing to retry for.
+    #[tokio::test]
+    async fn redis_outage_does_not_lose_a_committed_response() {
+        let (url, down) = interruptible_redis().await;
+        let cache = single_node_cache(url.clone()).await;
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time since the epoch")
+            .as_nanos()
+            .to_string();
+        let key = cache.calculate_key(&unique).expect("key");
+
+        down.send_replace(true);
+        let started = std::time::Instant::now();
+        cache.set_raw(key.clone(), b"committed".to_vec()).await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(7),
+            "the outage held the request for {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            cache.get_raw(&key).await,
+            Some(b"committed".to_vec()),
+            "a retry on the same instance is answered during the outage"
+        );
+
+        down.send_replace(false);
+        let peer = single_node_cache(url).await;
+        let replayed = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                if let Some(value) = peer.get_raw(&key).await {
+                    return value;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the response reaches Redis after the outage");
+        assert_eq!(replayed, b"committed");
     }
 }
