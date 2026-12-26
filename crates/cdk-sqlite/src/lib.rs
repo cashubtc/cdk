@@ -8,7 +8,7 @@ mod query;
 mod sqlcipher_key;
 
 pub use self::backend::SqliteBackend;
-pub use self::common::{Config, SqliteConnectionManager};
+pub use self::common::Config;
 pub use self::connection::{SqliteConnection, SqliteTransaction};
 pub use self::sqlcipher_key::{SqlcipherKey, SqlcipherKeyError};
 
