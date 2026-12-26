@@ -2210,6 +2210,8 @@ macro_rules! impl_ffi_wallet_database {
 }
 
 /// FFI-safe database type enum
+///
+/// The `Sqlite` path `":memory:"` is deprecated; use `SqliteInMemory` instead.
 #[derive(uniffi::Enum, Clone)]
 pub enum WalletDbBackend {
     Sqlite {
@@ -2238,6 +2240,9 @@ pub enum WalletDbBackend {
 /// wrapped in `Arc<dyn Trait>` inside an enum variant work across the FFI boundary.
 #[derive(uniffi::Enum)]
 pub enum WalletStore {
+    /// A SQLite database file at `path`.
+    ///
+    /// The path `":memory:"` is deprecated; use `SqliteInMemory` instead.
     Sqlite {
         path: String,
     },
@@ -2257,6 +2262,9 @@ pub enum WalletStore {
 /// Wallet operations may later write to this SQLite database. Mobile hosts are
 /// responsible for choosing a durable file path and coordinating background
 /// lifecycle transitions around wallet calls.
+///
+/// The path `":memory:"` is deprecated; use [`sqlite_in_memory_wallet_store`]
+/// instead.
 #[uniffi::export]
 pub fn sqlite_wallet_store(path: String) -> WalletStore {
     WalletStore::Sqlite { path }
