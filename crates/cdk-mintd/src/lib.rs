@@ -2043,6 +2043,129 @@ async fn reconcile_canonical_configuration(
     Ok(())
 }
 
+/// Build the per-method protected endpoint rules derived from `[auth]` settings.
+fn build_payment_method_auth_endpoints(
+    auth_settings: &config::Auth,
+    custom_methods: &[String],
+) -> HashMap<ProtectedEndpoint, AuthRequired> {
+    let mut protected_endpoints = HashMap::new();
+
+    let to_auth_required = |auth_type: &AuthType| match auth_type {
+        AuthType::Clear => Some(AuthRequired::Clear),
+        AuthType::Blind => Some(AuthRequired::Blind),
+        AuthType::None => None,
+    };
+
+    let mint_quote_auth = to_auth_required(&auth_settings.get_mint_quote);
+    let check_mint_quote_auth = to_auth_required(&auth_settings.check_mint_quote);
+    let mint_auth = to_auth_required(&auth_settings.mint);
+    let melt_quote_auth = to_auth_required(&auth_settings.get_melt_quote);
+    let check_melt_quote_auth = to_auth_required(&auth_settings.check_melt_quote);
+    let melt_auth = to_auth_required(&auth_settings.melt);
+
+    for method_name in custom_methods {
+        let normalized_method = PaymentMethod::from(method_name.as_str()).to_string();
+        tracing::debug!(
+            "Adding auth endpoints for payment method: {}",
+            normalized_method
+        );
+
+        if let Some(auth) = mint_quote_auth {
+            protected_endpoints.insert(
+                ProtectedEndpoint::new(
+                    Method::Post,
+                    RoutePath::MintQuote(normalized_method.clone()),
+                ),
+                auth,
+            );
+        }
+        if let Some(auth) = check_mint_quote_auth {
+            protected_endpoints.insert(
+                ProtectedEndpoint::new(
+                    Method::Get,
+                    RoutePath::MintQuote(normalized_method.clone()),
+                ),
+                auth,
+            );
+        }
+        if let Some(auth) = mint_auth {
+            protected_endpoints.insert(
+                ProtectedEndpoint::new(Method::Post, RoutePath::Mint(normalized_method.clone())),
+                auth,
+            );
+        }
+        if let Some(auth) = melt_quote_auth {
+            protected_endpoints.insert(
+                ProtectedEndpoint::new(
+                    Method::Post,
+                    RoutePath::MeltQuote(normalized_method.clone()),
+                ),
+                auth,
+            );
+        }
+        if let Some(auth) = check_melt_quote_auth {
+            protected_endpoints.insert(
+                ProtectedEndpoint::new(
+                    Method::Get,
+                    RoutePath::MeltQuote(normalized_method.clone()),
+                ),
+                auth,
+            );
+        }
+        if let Some(auth) = melt_auth {
+            protected_endpoints.insert(
+                ProtectedEndpoint::new(Method::Post, RoutePath::Melt(normalized_method.clone())),
+                auth,
+            );
+        }
+    }
+
+    protected_endpoints
+}
+
+/// Replace stored per-method auth rules in `auth_db` with the rules for the
+/// currently configured payment methods.
+async fn sync_payment_method_auth_endpoints(
+    auth_settings: &config::Auth,
+    auth_db: &cdk_common::database::DynMintAuthDatabase,
+    custom_methods: &[String],
+) -> Result<()> {
+    let existing_endpoints = auth_db.get_auth_for_endpoints().await?;
+    let payment_method_endpoints_to_remove: Vec<ProtectedEndpoint> = existing_endpoints
+        .keys()
+        .filter(|endpoint| {
+            matches!(
+                endpoint.path,
+                RoutePath::MintQuote(_)
+                    | RoutePath::Mint(_)
+                    | RoutePath::MeltQuote(_)
+                    | RoutePath::Melt(_)
+            )
+        })
+        .cloned()
+        .collect();
+
+    if !payment_method_endpoints_to_remove.is_empty() {
+        tracing::debug!(
+            "Removing {} old payment method endpoints from database",
+            payment_method_endpoints_to_remove.len()
+        );
+        let mut tx = auth_db.begin_transaction().await?;
+        tx.remove_protected_endpoints(payment_method_endpoints_to_remove)
+            .await?;
+        tx.commit().await?;
+    }
+
+    let protected_endpoints = build_payment_method_auth_endpoints(auth_settings, custom_methods);
+    if !protected_endpoints.is_empty() {
+        let mut tx = auth_db.begin_transaction().await?;
+        tx.add_protected_endpoints(protected_endpoints).await?;
+        tx.commit().await?;
+    }
+
+    Ok(())
+}
+
 /// A mint daemon with every resource built and all database reconciliation
 /// completed, ready to start its services.
 struct PreparedMintd {
@@ -2174,7 +2297,14 @@ impl PreparedMintd {
         let nut05_methods = mint_info.nuts.nut05.supported_methods();
 
         // Get custom payment methods from payment processors
-        let mut custom_methods = mint.get_custom_payment_methods().await?;
+        let mut seen_methods = HashSet::new();
+        let mut custom_methods: Vec<String> = mint
+            .get_custom_payment_methods()
+            .await?
+            .into_iter()
+            .map(|method| PaymentMethod::from(method.as_str()).to_string())
+            .filter(|method| seen_methods.insert(method.clone()))
+            .collect();
 
         // Add bolt11 if it's supported by any payment processor
         let bolt11_method = PaymentMethod::Known(KnownMethod::Bolt11);
@@ -2190,20 +2320,14 @@ impl PreparedMintd {
         let onchain_supported =
             nut04_methods.contains(&&onchain_method) || nut05_methods.contains(&&onchain_method);
 
-        if bolt11_supported
-            && !custom_methods.contains(&PaymentMethod::Known(KnownMethod::Bolt11).to_string())
-        {
-            custom_methods.push(PaymentMethod::Known(KnownMethod::Bolt11).to_string());
+        if bolt11_supported && seen_methods.insert(bolt11_method.to_string()) {
+            custom_methods.push(bolt11_method.to_string());
         }
-        if bolt12_supported
-            && !custom_methods.contains(&PaymentMethod::Known(KnownMethod::Bolt12).to_string())
-        {
-            custom_methods.push(PaymentMethod::Known(KnownMethod::Bolt12).to_string());
+        if bolt12_supported && seen_methods.insert(bolt12_method.to_string()) {
+            custom_methods.push(bolt12_method.to_string());
         }
-        if onchain_supported
-            && !custom_methods.contains(&PaymentMethod::Known(KnownMethod::Onchain).to_string())
-        {
-            custom_methods.push(PaymentMethod::Known(KnownMethod::Onchain).to_string());
+        if onchain_supported && seen_methods.insert(onchain_method.to_string()) {
+            custom_methods.push(onchain_method.to_string());
         }
 
         tracing::info!("Payment methods: {:?}", custom_methods);
@@ -2211,152 +2335,7 @@ impl PreparedMintd {
         // Configure auth for custom payment methods if auth is enabled
         if let (Some(ref auth_settings), Some(auth_db)) = (&settings.auth, &auth_localstore) {
             if auth_settings.auth_enabled {
-                use std::collections::HashMap;
-
-                use cdk::nuts::nut21::{Method, ProtectedEndpoint, RoutePath};
-                use cdk::nuts::AuthRequired;
-
-                use crate::config::AuthType;
-
-                // First, remove all existing payment-method-related endpoints from the database
-                // to ensure old payment methods don't persist when configuration changes
-                let existing_endpoints = auth_db.get_auth_for_endpoints().await?;
-                let payment_method_endpoints_to_remove: Vec<ProtectedEndpoint> = existing_endpoints
-                    .keys()
-                    .filter(|endpoint| {
-                        matches!(
-                            endpoint.path,
-                            RoutePath::MintQuote(_)
-                                | RoutePath::Mint(_)
-                                | RoutePath::MeltQuote(_)
-                                | RoutePath::Melt(_)
-                        )
-                    })
-                    .cloned()
-                    .collect();
-
-                if !payment_method_endpoints_to_remove.is_empty() {
-                    tracing::debug!(
-                        "Removing {} old payment method endpoints from database",
-                        payment_method_endpoints_to_remove.len()
-                    );
-                    let mut tx = auth_db.begin_transaction().await?;
-                    tx.remove_protected_endpoints(payment_method_endpoints_to_remove)
-                        .await?;
-                    tx.commit().await?;
-                }
-
-                // Now add endpoints for current payment methods
-                if !custom_methods.is_empty() {
-                    let mut protected_endpoints = HashMap::new();
-
-                    for method_name in &custom_methods {
-                        tracing::debug!(
-                            "Adding auth endpoints for payment method: {}",
-                            method_name
-                        );
-
-                        // Determine auth type based on settings
-                        let mint_quote_auth = match auth_settings.get_mint_quote {
-                            AuthType::Clear => Some(AuthRequired::Clear),
-                            AuthType::Blind => Some(AuthRequired::Blind),
-                            AuthType::None => None,
-                        };
-
-                        let check_mint_quote_auth = match auth_settings.check_mint_quote {
-                            AuthType::Clear => Some(AuthRequired::Clear),
-                            AuthType::Blind => Some(AuthRequired::Blind),
-                            AuthType::None => None,
-                        };
-
-                        let mint_auth = match auth_settings.mint {
-                            AuthType::Clear => Some(AuthRequired::Clear),
-                            AuthType::Blind => Some(AuthRequired::Blind),
-                            AuthType::None => None,
-                        };
-
-                        let melt_quote_auth = match auth_settings.get_melt_quote {
-                            AuthType::Clear => Some(AuthRequired::Clear),
-                            AuthType::Blind => Some(AuthRequired::Blind),
-                            AuthType::None => None,
-                        };
-
-                        let check_melt_quote_auth = match auth_settings.check_melt_quote {
-                            AuthType::Clear => Some(AuthRequired::Clear),
-                            AuthType::Blind => Some(AuthRequired::Blind),
-                            AuthType::None => None,
-                        };
-
-                        let melt_auth = match auth_settings.melt {
-                            AuthType::Clear => Some(AuthRequired::Clear),
-                            AuthType::Blind => Some(AuthRequired::Blind),
-                            AuthType::None => None,
-                        };
-
-                        // Create endpoints for each payment method operation
-                        if let Some(auth) = mint_quote_auth {
-                            protected_endpoints.insert(
-                                ProtectedEndpoint::new(
-                                    Method::Post,
-                                    RoutePath::MintQuote(method_name.clone()),
-                                ),
-                                auth,
-                            );
-                        }
-                        if let Some(auth) = check_mint_quote_auth {
-                            protected_endpoints.insert(
-                                ProtectedEndpoint::new(
-                                    Method::Get,
-                                    RoutePath::MintQuote(method_name.clone()),
-                                ),
-                                auth,
-                            );
-                        }
-                        if let Some(auth) = mint_auth {
-                            protected_endpoints.insert(
-                                ProtectedEndpoint::new(
-                                    Method::Post,
-                                    RoutePath::Mint(method_name.clone()),
-                                ),
-                                auth,
-                            );
-                        }
-                        if let Some(auth) = melt_quote_auth {
-                            protected_endpoints.insert(
-                                ProtectedEndpoint::new(
-                                    Method::Post,
-                                    RoutePath::MeltQuote(method_name.clone()),
-                                ),
-                                auth,
-                            );
-                        }
-                        if let Some(auth) = check_melt_quote_auth {
-                            protected_endpoints.insert(
-                                ProtectedEndpoint::new(
-                                    Method::Get,
-                                    RoutePath::MeltQuote(method_name.clone()),
-                                ),
-                                auth,
-                            );
-                        }
-                        if let Some(auth) = melt_auth {
-                            protected_endpoints.insert(
-                                ProtectedEndpoint::new(
-                                    Method::Post,
-                                    RoutePath::Melt(method_name.clone()),
-                                ),
-                                auth,
-                            );
-                        }
-                    }
-
-                    // Add all custom endpoints in one transaction
-                    if !protected_endpoints.is_empty() {
-                        let mut tx = auth_db.begin_transaction().await?;
-                        tx.add_protected_endpoints(protected_endpoints).await?;
-                        tx.commit().await?;
-                    }
-                }
+                sync_payment_method_auth_endpoints(auth_settings, auth_db, &custom_methods).await?;
             }
         }
 
@@ -6039,5 +6018,896 @@ backend = "fakewallet"
                 "{key} should be named, got {err}"
             );
         }
+    }
+
+    #[test]
+    fn build_payment_method_auth_endpoints_generates_expected_normalized_rules() {
+        let auth_settings = config::Auth {
+            auth_enabled: true,
+            get_mint_quote: AuthType::Clear,
+            check_mint_quote: AuthType::None,
+            mint: AuthType::Blind,
+            get_melt_quote: AuthType::Blind,
+            check_melt_quote: AuthType::Clear,
+            melt: AuthType::Clear,
+            ..Default::default()
+        };
+
+        let methods = vec![
+            "bolt11".to_string(),
+            "BOLT12".to_string(),
+            "PayPal".to_string(),
+        ];
+        let rules = build_payment_method_auth_endpoints(&auth_settings, &methods);
+
+        assert_eq!(rules.len(), 15);
+        for canonical in ["bolt11", "bolt12", "paypal"] {
+            assert_eq!(
+                rules.get(&ProtectedEndpoint::new(
+                    Method::Post,
+                    RoutePath::MintQuote(canonical.to_string()),
+                )),
+                Some(&AuthRequired::Clear)
+            );
+            assert_eq!(
+                rules.get(&ProtectedEndpoint::new(
+                    Method::Get,
+                    RoutePath::MintQuote(canonical.to_string()),
+                )),
+                None
+            );
+            assert_eq!(
+                rules.get(&ProtectedEndpoint::new(
+                    Method::Post,
+                    RoutePath::Mint(canonical.to_string()),
+                )),
+                Some(&AuthRequired::Blind)
+            );
+            assert_eq!(
+                rules.get(&ProtectedEndpoint::new(
+                    Method::Post,
+                    RoutePath::MeltQuote(canonical.to_string()),
+                )),
+                Some(&AuthRequired::Blind)
+            );
+            assert_eq!(
+                rules.get(&ProtectedEndpoint::new(
+                    Method::Get,
+                    RoutePath::MeltQuote(canonical.to_string()),
+                )),
+                Some(&AuthRequired::Clear)
+            );
+            assert_eq!(
+                rules.get(&ProtectedEndpoint::new(
+                    Method::Post,
+                    RoutePath::Melt(canonical.to_string()),
+                )),
+                Some(&AuthRequired::Clear)
+            );
+        }
+    }
+
+    #[cfg(all(feature = "fakewallet", feature = "sqlite"))]
+    #[tokio::test]
+    async fn mintd_generated_payment_method_auth_rules_enforce_across_case_variants() {
+        use axum::body::{to_bytes, Body};
+        use axum::http::{Request, StatusCode};
+        use axum::routing::get;
+        use axum::Json;
+        use cdk::mint::{MintBuilder, MintMeltLimits, MintServer, QuoteId};
+        use cdk::nuts::{
+            BatchCheckMintQuoteRequest, BatchMintRequest, BlindAuthToken, BlindedMessage,
+            CurrencyUnit, MeltQuoteBolt11Request, MeltQuoteBolt12Request, MeltQuoteCustomRequest,
+            MeltQuoteState, MeltRequest, MintQuoteBolt11Request, MintQuoteBolt12Request,
+            MintQuoteCustomRequest, MintQuoteState, MintRequest, SecretKey,
+        };
+        use cdk::types::FeeReserve;
+        use cdk::Amount;
+        use cdk_common::database::DynMintAuthDatabase;
+        use cdk_common::payment::{
+            Bolt12IncomingPaymentOptions, IncomingPaymentOptions, MintPayment,
+        };
+        use cdk_fake_wallet::FakeWallet;
+        use cdk_sqlite::mint::{memory, MintSqliteAuthDatabase};
+        use tower::ServiceExt;
+
+        const TEST_OIDC_JWKS_N: &str = "pp9-ak3nTZZg4fI8xWgO45QWT4A9q0d3K0zMfPieOnIQhJT2Jtncb-kvYymmVAkfmv66bjvc2wK3SM1GvHQphEIpV5iFBvXNQ2NTPnwB6sxt4l8zuyqssc8NtvcFB7ty2o9URBp5m-ssgLtWd5vsi1j0daVkBte_pCJB6M-UI9T2bQbA86BHgiJPU_8Ki18qvlsxptoYQlr9GgbOyj0OD7_g2bD4hO0bV-SD-nl8psqjTNIfk5fqvsaudGQgFkqQuT0KhPHK1yRXWkWhoOsQPrEP6VB_uv4e_zRH9acwv9H-zn0OxaulkRJ2w74OObRruNCgqTQgxNQjdiISUKjY0w";
+        const TEST_CAT_JWT: &str = "eyJhbGciOiJSUzI1NiIsImtpZCI6InRlc3QifQ.eyJpc3MiOiJodHRwczovL2V4YW1wbGUuY29tIiwiY2xpZW50X2lkIjoidGVzdC1jbGllbnQiLCJleHAiOjQxMDI0NDQ4MDB9.cKzTzB8Y-tnvoYhRY5SrUGQtzTgw_Cvhc_MOB6c23cv6FWafEK5hUuDPHF89lvc8HOfPZ9L519-S2bR_ibF6PW4_ntG5olPhfQj_YiOmek-mtHg8aiXtRRH1G077WEH_FvW9wxwkoL-MpupZSoqN3RHftLdO9O3kxJm6sa9ylHuvepC2CNkHnqrIwHoI90xMzzV8lyf1d3ybnXtG-Vcso58vlh-DbNIfUyRNHJ-hz18q1OuSNuvRh8wb5thX3So971hs-eVNt2dfuuYd3Kk3eIGhmLwZbjmgATt3NltRp3h-iCyuP2zRsxhrlxP23MCiHSjTewHDnTCA1gBdbo5m0Q";
+
+        let oidc_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock OIDC");
+        let oidc_addr = oidc_listener.local_addr().expect("oidc addr");
+        let jwks_uri = format!("http://{oidc_addr}/jwks");
+        let token_endpoint = format!("http://{oidc_addr}/token");
+        let device_endpoint = format!("http://{oidc_addr}/device");
+        let oidc_router = Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                get(move || {
+                    let jwks_uri = jwks_uri.clone();
+                    let token_endpoint = token_endpoint.clone();
+                    let device_endpoint = device_endpoint.clone();
+                    async move {
+                        Json(serde_json::json!({
+                            "issuer": "https://example.com",
+                            "jwks_uri": jwks_uri,
+                            "token_endpoint": token_endpoint,
+                            "device_authorization_endpoint": device_endpoint,
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/jwks",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "keys": [{
+                            "kty": "RSA",
+                            "kid": "test",
+                            "alg": "RS256",
+                            "n": TEST_OIDC_JWKS_N,
+                            "e": "AQAB"
+                        }]
+                    }))
+                }),
+            );
+        let oidc_handle = tokio::spawn(async move {
+            axum::serve(oidc_listener, oidc_router)
+                .await
+                .expect("serve mock OIDC");
+        });
+
+        let db = Arc::new(memory::empty().await.expect("mint db"));
+        let auth_db: DynMintAuthDatabase = Arc::new(
+            MintSqliteAuthDatabase::new(":memory:")
+                .await
+                .expect("auth db"),
+        );
+
+        let custom_methods_map = HashMap::from([("paypal".to_string(), "{}".to_string())]);
+        let mut builder = MintBuilder::new(db.clone()).with_batch_minting(
+            Some(10),
+            Some(vec![
+                KnownMethod::Bolt11.to_string(),
+                KnownMethod::Bolt12.to_string(),
+                "paypal".to_string(),
+            ]),
+        );
+
+        for method in [
+            PaymentMethod::Known(KnownMethod::Bolt11),
+            PaymentMethod::Known(KnownMethod::Bolt12),
+            PaymentMethod::Custom("paypal".to_string()),
+        ] {
+            let fake = FakeWallet::new(
+                FeeReserve {
+                    min_fee_reserve: 1.into(),
+                    percent_fee_reserve: 0.0,
+                },
+                HashMap::default(),
+                HashSet::default(),
+                0,
+                CurrencyUnit::Sat,
+            )
+            .with_custom_payment_methods(custom_methods_map.clone());
+
+            builder
+                .add_payment_processor(
+                    CurrencyUnit::Sat,
+                    method,
+                    MintMeltLimits::new(1, 10_000),
+                    Arc::new(fake),
+                )
+                .await
+                .expect("add processor");
+        }
+
+        // Seed a stale payment-method endpoint to verify sync_payment_method_auth_endpoints replaces it.
+        {
+            let mut tx = auth_db.begin_transaction().await.expect("tx");
+            tx.add_protected_endpoints(HashMap::from([(
+                ProtectedEndpoint::new(Method::Post, RoutePath::Mint("stale".to_string())),
+                AuthRequired::Clear,
+            )]))
+            .await
+            .expect("seed stale endpoint");
+            tx.commit().await.expect("commit stale endpoint");
+        }
+
+        let auth_settings = config::Auth {
+            auth_enabled: true,
+            openid_discovery: format!("http://{oidc_addr}/.well-known/openid-configuration"),
+            openid_client_id: "test-client".to_string(),
+            mint_max_bat: 50,
+            get_mint_quote: AuthType::Clear,
+            check_mint_quote: AuthType::None,
+            mint: AuthType::Blind,
+            get_melt_quote: AuthType::Blind,
+            check_melt_quote: AuthType::Clear,
+            melt: AuthType::Clear,
+            ..Default::default()
+        };
+
+        let mnemonic = Mnemonic::generate(12).expect("mnemonic");
+        let mint = builder
+            .with_auth(
+                Arc::clone(&auth_db),
+                auth_settings.openid_discovery.clone(),
+                auth_settings.openid_client_id.clone(),
+                vec![ProtectedEndpoint::new(
+                    Method::Post,
+                    RoutePath::MintBlindAuth,
+                )],
+            )
+            .with_blind_auth(auth_settings.mint_max_bat, vec![])
+            .build_with_seed(db, &mnemonic.to_seed_normalized(""))
+            .await
+            .expect("build mint");
+        mint.set_quote_ttl(QuoteTTL::new(10_000, 10_000))
+            .await
+            .expect("set quote ttl");
+        mint.start().await.expect("start mint");
+
+        let configured_methods = vec![
+            "bolt11".to_string(),
+            "bolt12".to_string(),
+            "PayPal".to_string(),
+        ];
+        sync_payment_method_auth_endpoints(&auth_settings, &auth_db, &configured_methods)
+            .await
+            .expect("sync mintd payment method auth endpoints");
+
+        let stored = auth_db
+            .get_auth_for_endpoints()
+            .await
+            .expect("read stored endpoints");
+        assert!(!stored.contains_key(&ProtectedEndpoint::new(
+            Method::Post,
+            RoutePath::Mint("stale".to_string()),
+        )));
+
+        let router = cdk_axum::create_mint_router(
+            Arc::clone(&mint),
+            vec![
+                "bolt11".to_string(),
+                "bolt12".to_string(),
+                "paypal".to_string(),
+            ],
+        )
+        .await
+        .expect("create router");
+
+        let issue_bat = || {
+            let mint = Arc::clone(&mint);
+            async move {
+                let auth_keyset_id = *mint
+                    .get_active_keysets()
+                    .get(&CurrencyUnit::Auth)
+                    .expect("auth keyset");
+                let secret = cdk_common::secret::Secret::generate();
+                let (blinded_secret, r) =
+                    cdk::dhke::blind_message(secret.as_bytes(), None).expect("blind");
+                let blinded_message =
+                    BlindedMessage::new(Amount::ONE, auth_keyset_id, blinded_secret);
+                let signature = mint.auth_blind_sign(&blinded_message).await.expect("sign");
+                let auth_keys = mint
+                    .auth_pubkeys()
+                    .expect("auth pubkeys")
+                    .keysets
+                    .into_iter()
+                    .find(|k| k.id == auth_keyset_id)
+                    .expect("auth keys")
+                    .keys;
+                let proof =
+                    cdk::dhke::construct_proofs(vec![signature], vec![r], vec![secret], &auth_keys)
+                        .expect("proof")
+                        .pop()
+                        .expect("proof");
+                BlindAuthToken::new(proof.try_into().expect("auth proof")).to_string()
+            }
+        };
+
+        let send = |http_method: &str,
+                    path: &str,
+                    header: Option<(&str, &str)>,
+                    body: Option<serde_json::Value>| {
+            let router = router.clone();
+            let http_method = http_method.to_string();
+            let path = path.to_string();
+            let header = header.map(|(k, v)| (k.to_string(), v.to_string()));
+            async move {
+                let mut builder = Request::builder().method(http_method.as_str()).uri(&path);
+                if let Some((k, v)) = header {
+                    builder = builder.header(k, v);
+                }
+                let req = match body {
+                    Some(payload) => builder
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                        .unwrap(),
+                    None => builder.body(Body::empty()).unwrap(),
+                };
+                let resp = router.oneshot(req).await.expect("router response");
+                let status = resp.status();
+                let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                (status, bytes)
+            }
+        };
+
+        let sat_outputs = |amount: u64| {
+            let keyset_id = *mint
+                .get_active_keysets()
+                .get(&CurrencyUnit::Sat)
+                .expect("sat keyset");
+            vec![BlindedMessage::new(
+                Amount::from(amount),
+                keyset_id,
+                SecretKey::generate().public_key(),
+            )]
+        };
+
+        let create_paid_quote = |method: PaymentMethod| {
+            let mint = Arc::clone(&mint);
+            async move {
+                let (req, sk) = match &method {
+                    PaymentMethod::Known(KnownMethod::Bolt11) => (
+                        cdk::mint::MintQuoteRequest::Bolt11(MintQuoteBolt11Request {
+                            amount: Amount::from(2u64),
+                            unit: CurrencyUnit::Sat,
+                            description: None,
+                            pubkey: None,
+                        }),
+                        None,
+                    ),
+                    PaymentMethod::Known(KnownMethod::Bolt12) => {
+                        let sk = SecretKey::generate();
+                        (
+                            cdk::mint::MintQuoteRequest::Bolt12(MintQuoteBolt12Request {
+                                amount: Some(Amount::from(2u64)),
+                                unit: CurrencyUnit::Sat,
+                                description: None,
+                                pubkey: sk.public_key(),
+                            }),
+                            Some(sk),
+                        )
+                    }
+                    PaymentMethod::Custom(_) => (
+                        cdk::mint::MintQuoteRequest::Custom {
+                            method: method.clone(),
+                            request: MintQuoteCustomRequest {
+                                amount: Some(Amount::from(2u64)),
+                                unit: CurrencyUnit::Sat,
+                                description: None,
+                                pubkey: None,
+                                extra: serde_json::Value::Null,
+                            },
+                        },
+                        None,
+                    ),
+                    PaymentMethod::Known(KnownMethod::Onchain) => unreachable!(),
+                };
+                let quote_id = mint
+                    .post_mint_quote(req)
+                    .await
+                    .expect("create quote")
+                    .quote()
+                    .clone();
+                for _ in 0..100 {
+                    let _ = mint
+                        .check_mint_quotes(std::slice::from_ref(&quote_id), None)
+                        .await
+                        .expect("check");
+                    if let Some(stored) = mint
+                        .localstore()
+                        .get_mint_quote(&quote_id)
+                        .await
+                        .expect("load")
+                    {
+                        if stored.state() == MintQuoteState::Paid {
+                            return (quote_id, sk);
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                panic!("quote did not become paid");
+            }
+        };
+
+        let mint_proofs = || {
+            let mint = Arc::clone(&mint);
+            async move {
+                let sat_keyset_id = *mint
+                    .get_active_keysets()
+                    .get(&CurrencyUnit::Sat)
+                    .expect("sat keyset");
+                let mut secrets = Vec::new();
+                let mut rs = Vec::new();
+                let mut outputs = Vec::new();
+                for amount in [2u64, 1u64] {
+                    let secret = cdk_common::secret::Secret::generate();
+                    let (blinded_secret, r) =
+                        cdk::dhke::blind_message(secret.as_bytes(), None).expect("blind");
+                    outputs.push(BlindedMessage::new(
+                        Amount::from(amount),
+                        sat_keyset_id,
+                        blinded_secret,
+                    ));
+                    secrets.push(secret);
+                    rs.push(r);
+                }
+                let quote_for_3 = mint
+                    .post_mint_quote(cdk::mint::MintQuoteRequest::Bolt11(
+                        MintQuoteBolt11Request {
+                            amount: Amount::from(3u64),
+                            unit: CurrencyUnit::Sat,
+                            description: None,
+                            pubkey: None,
+                        },
+                    ))
+                    .await
+                    .expect("quote 3")
+                    .quote()
+                    .clone();
+                for _ in 0..100 {
+                    let _ = mint
+                        .check_mint_quotes(std::slice::from_ref(&quote_for_3), None)
+                        .await
+                        .expect("check 3");
+                    if mint
+                        .localstore()
+                        .get_mint_quote(&quote_for_3)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .state()
+                        == MintQuoteState::Paid
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let res = mint
+                    .post_mint(
+                        &PaymentMethod::Known(KnownMethod::Bolt11),
+                        MintRequest {
+                            quote: quote_for_3,
+                            outputs,
+                            signature: None,
+                        },
+                    )
+                    .await
+                    .expect("mint 3");
+                let sat_keys = mint
+                    .keyset_pubkeys(&sat_keyset_id)
+                    .unwrap()
+                    .keysets
+                    .into_iter()
+                    .find(|k| k.id == sat_keyset_id)
+                    .unwrap()
+                    .keys;
+                cdk::dhke::construct_proofs(res.signatures, rs, secrets, &sat_keys).unwrap()
+            }
+        };
+
+        let fake_offer_maker = FakeWallet::new(
+            FeeReserve {
+                min_fee_reserve: 1.into(),
+                percent_fee_reserve: 0.0,
+            },
+            HashMap::default(),
+            HashSet::default(),
+            0,
+            CurrencyUnit::Sat,
+        );
+
+        let clear_err_code = serde_json::to_value(cdk::error::ErrorCode::ClearAuthRequired)
+            .expect("serialize clear auth error code");
+        let blind_err_code = serde_json::to_value(cdk::error::ErrorCode::BlindAuthRequired)
+            .expect("serialize blind auth error code");
+
+        for (method, spellings) in [
+            (
+                PaymentMethod::Known(KnownMethod::Bolt11),
+                &["bolt11", "BOLT11", "Bolt11"][..],
+            ),
+            (
+                PaymentMethod::Known(KnownMethod::Bolt12),
+                &["bolt12", "BOLT12"][..],
+            ),
+            (
+                PaymentMethod::Custom("paypal".to_string()),
+                &["paypal", "PAYPAL", "PayPal"][..],
+            ),
+        ] {
+            for spelling in spellings {
+                // POST /v1/mint/quote/{method} -> Clear auth
+                let before_mint_quotes = mint.mint_quotes().await.unwrap().len();
+                let mint_quote_body = match &method {
+                    PaymentMethod::Known(KnownMethod::Bolt11) => {
+                        serde_json::to_value(MintQuoteBolt11Request {
+                            amount: Amount::from(2u64),
+                            unit: CurrencyUnit::Sat,
+                            description: None,
+                            pubkey: None,
+                        })
+                        .unwrap()
+                    }
+                    PaymentMethod::Known(KnownMethod::Bolt12) => {
+                        serde_json::to_value(MintQuoteBolt12Request {
+                            amount: Some(Amount::from(2u64)),
+                            unit: CurrencyUnit::Sat,
+                            description: None,
+                            pubkey: SecretKey::generate().public_key(),
+                        })
+                        .unwrap()
+                    }
+                    PaymentMethod::Custom(_) => serde_json::to_value(MintQuoteCustomRequest {
+                        amount: Some(Amount::from(2u64)),
+                        unit: CurrencyUnit::Sat,
+                        description: None,
+                        pubkey: None,
+                        extra: serde_json::Value::Null,
+                    })
+                    .unwrap(),
+                    PaymentMethod::Known(KnownMethod::Onchain) => unreachable!(),
+                };
+                let (status, body) = send(
+                    "POST",
+                    &format!("/v1/mint/quote/{spelling}"),
+                    None,
+                    Some(mint_quote_body.clone()),
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+                    clear_err_code
+                );
+                assert_eq!(mint.mint_quotes().await.unwrap().len(), before_mint_quotes);
+
+                let wrong_bat = issue_bat().await;
+                let (status, body) = send(
+                    "POST",
+                    &format!("/v1/mint/quote/{spelling}"),
+                    Some(("Blind-auth", wrong_bat.as_str())),
+                    Some(mint_quote_body.clone()),
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+                    clear_err_code
+                );
+                assert_eq!(mint.mint_quotes().await.unwrap().len(), before_mint_quotes);
+
+                let (status, _) = send(
+                    "POST",
+                    &format!("/v1/mint/quote/{spelling}"),
+                    Some(("Clear-auth", TEST_CAT_JWT)),
+                    Some(mint_quote_body),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(
+                    mint.mint_quotes().await.unwrap().len(),
+                    before_mint_quotes + 1
+                );
+
+                // GET /v1/mint/quote/{method}/{id} -> AuthType::None (unprotected control)
+                let (paid_quote_id, sk) = create_paid_quote(method.clone()).await;
+                let (status, _) = send(
+                    "GET",
+                    &format!("/v1/mint/quote/{spelling}/{paid_quote_id}"),
+                    None,
+                    None,
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+
+                // POST /v1/mint/quote/{method}/check -> Clear auth
+                let batch_check_body = serde_json::to_value(BatchCheckMintQuoteRequest {
+                    quotes: vec![paid_quote_id.clone()],
+                })
+                .unwrap();
+                let (status, body) = send(
+                    "POST",
+                    &format!("/v1/mint/quote/{spelling}/check"),
+                    None,
+                    Some(batch_check_body.clone()),
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+                    clear_err_code
+                );
+                let (status, _) = send(
+                    "POST",
+                    &format!("/v1/mint/quote/{spelling}/check"),
+                    Some(("Clear-auth", TEST_CAT_JWT)),
+                    Some(batch_check_body),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+
+                // POST /v1/mint/{method} -> Blind auth
+                let mut mint_req = MintRequest {
+                    quote: paid_quote_id.clone(),
+                    outputs: sat_outputs(2),
+                    signature: None,
+                };
+                if let Some(ref secret_key) = sk {
+                    mint_req.sign(secret_key).expect("sign bolt12");
+                }
+                let mint_body = serde_json::to_value(&mint_req).unwrap();
+                let (status, body) = send(
+                    "POST",
+                    &format!("/v1/mint/{spelling}"),
+                    None,
+                    Some(mint_body.clone()),
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+                    blind_err_code
+                );
+                let (status, body) = send(
+                    "POST",
+                    &format!("/v1/mint/{spelling}"),
+                    Some(("Clear-auth", TEST_CAT_JWT)),
+                    Some(mint_body.clone()),
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+                    blind_err_code
+                );
+                assert_eq!(
+                    mint.localstore()
+                        .get_mint_quote(&paid_quote_id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .state(),
+                    MintQuoteState::Paid
+                );
+                let bat = issue_bat().await;
+                let (status, _) = send(
+                    "POST",
+                    &format!("/v1/mint/{spelling}"),
+                    Some(("Blind-auth", bat.as_str())),
+                    Some(mint_body),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+
+                // POST /v1/mint/{method}/batch -> Blind auth
+                let (batch_quote_id, batch_sk) = create_paid_quote(method.clone()).await;
+                let mut batch_req = BatchMintRequest {
+                    quotes: vec![batch_quote_id.clone()],
+                    quote_amounts: None,
+                    outputs: sat_outputs(2),
+                    signatures: None,
+                };
+                if let Some(ref sk) = batch_sk {
+                    let sig = batch_req
+                        .sign_quote(&batch_quote_id, sk)
+                        .expect("sign bolt12 batch quote");
+                    batch_req.signatures = Some(vec![Some(sig)]);
+                }
+                let batch_mint_body = serde_json::to_value(&batch_req).unwrap();
+                let (status, body) = send(
+                    "POST",
+                    &format!("/v1/mint/{spelling}/batch"),
+                    Some(("Clear-auth", TEST_CAT_JWT)),
+                    Some(batch_mint_body.clone()),
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+                    blind_err_code
+                );
+                let bat = issue_bat().await;
+                let (status, _) = send(
+                    "POST",
+                    &format!("/v1/mint/{spelling}/batch"),
+                    Some(("Blind-auth", bat.as_str())),
+                    Some(batch_mint_body),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+
+                // POST /v1/melt/quote/{method} -> Blind auth
+                let before_melt_quotes = mint.melt_quotes().await.unwrap().len();
+                let melt_quote_body = match &method {
+                    PaymentMethod::Known(KnownMethod::Bolt11) => {
+                        let invoice = cdk_fake_wallet::create_fake_invoice(2_000, String::new());
+                        serde_json::to_value(MeltQuoteBolt11Request {
+                            request: invoice,
+                            unit: CurrencyUnit::Sat,
+                            options: None,
+                        })
+                        .unwrap()
+                    }
+                    PaymentMethod::Known(KnownMethod::Bolt12) => {
+                        let offer = fake_offer_maker
+                            .create_incoming_payment_request(IncomingPaymentOptions::Bolt12(
+                                Box::new(Bolt12IncomingPaymentOptions {
+                                    description: Some("mintd-test".to_string()),
+                                    amount: Some(cdk_common::Amount::new(2, CurrencyUnit::Sat)),
+                                    unix_expiry: None,
+                                }),
+                            ))
+                            .await
+                            .unwrap()
+                            .request;
+                        serde_json::to_value(MeltQuoteBolt12Request {
+                            request: offer,
+                            unit: CurrencyUnit::Sat,
+                            options: None,
+                        })
+                        .unwrap()
+                    }
+                    PaymentMethod::Custom(_) => serde_json::to_value(MeltQuoteCustomRequest {
+                        method: spelling.to_string(),
+                        request: "paypal-recipient".to_string(),
+                        unit: CurrencyUnit::Sat,
+                        amount: Some(Amount::from(2u64)),
+                        extra: serde_json::Value::Null,
+                    })
+                    .unwrap(),
+                    PaymentMethod::Known(KnownMethod::Onchain) => unreachable!(),
+                };
+                let (status, body) = send(
+                    "POST",
+                    &format!("/v1/melt/quote/{spelling}"),
+                    None,
+                    Some(melt_quote_body.clone()),
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+                    blind_err_code
+                );
+                assert_eq!(mint.melt_quotes().await.unwrap().len(), before_melt_quotes);
+
+                let (status, body) = send(
+                    "POST",
+                    &format!("/v1/melt/quote/{spelling}"),
+                    Some(("Clear-auth", TEST_CAT_JWT)),
+                    Some(melt_quote_body.clone()),
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+                    blind_err_code
+                );
+                assert_eq!(mint.melt_quotes().await.unwrap().len(), before_melt_quotes);
+
+                let bat = issue_bat().await;
+                let (status, body) = send(
+                    "POST",
+                    &format!("/v1/melt/quote/{spelling}"),
+                    Some(("Blind-auth", bat.as_str())),
+                    Some(melt_quote_body),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                let melt_quote_id: QuoteId = serde_json::from_value(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap()["quote"].clone(),
+                )
+                .unwrap();
+
+                // GET /v1/melt/quote/{method}/{id} -> Clear auth
+                let (status, body) = send(
+                    "GET",
+                    &format!("/v1/melt/quote/{spelling}/{melt_quote_id}"),
+                    None,
+                    None,
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+                    clear_err_code
+                );
+                let wrong_bat = issue_bat().await;
+                let (status, body) = send(
+                    "GET",
+                    &format!("/v1/melt/quote/{spelling}/{melt_quote_id}"),
+                    Some(("Blind-auth", wrong_bat.as_str())),
+                    None,
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+                    clear_err_code
+                );
+                let (status, _) = send(
+                    "GET",
+                    &format!("/v1/melt/quote/{spelling}/{melt_quote_id}"),
+                    Some(("Clear-auth", TEST_CAT_JWT)),
+                    None,
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+
+                // POST /v1/melt/{method} -> Clear auth
+                let proofs = mint_proofs().await;
+                let melt_body =
+                    serde_json::to_value(MeltRequest::new(melt_quote_id.clone(), proofs, None))
+                        .unwrap();
+                let (status, body) = send(
+                    "POST",
+                    &format!("/v1/melt/{spelling}"),
+                    None,
+                    Some(melt_body.clone()),
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+                    clear_err_code
+                );
+                assert_eq!(
+                    mint.localstore()
+                        .get_melt_quote(&melt_quote_id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .state,
+                    MeltQuoteState::Unpaid
+                );
+                let wrong_bat = issue_bat().await;
+                let (status, body) = send(
+                    "POST",
+                    &format!("/v1/melt/{spelling}"),
+                    Some(("Blind-auth", wrong_bat.as_str())),
+                    Some(melt_body.clone()),
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+                    clear_err_code
+                );
+                let (status, _) = send(
+                    "POST",
+                    &format!("/v1/melt/{spelling}"),
+                    Some(("Clear-auth", TEST_CAT_JWT)),
+                    Some(melt_body),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+            }
+        }
+
+        // Unsupported payment method is rejected.
+        let (status, _) = send(
+            "POST",
+            "/v1/mint/quote/venmo",
+            Some(("Clear-auth", TEST_CAT_JWT)),
+            Some(
+                serde_json::to_value(MintQuoteCustomRequest {
+                    amount: Some(Amount::from(2u64)),
+                    unit: CurrencyUnit::Sat,
+                    description: None,
+                    pubkey: None,
+                    extra: serde_json::Value::Null,
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        oidc_handle.abort();
     }
 }
