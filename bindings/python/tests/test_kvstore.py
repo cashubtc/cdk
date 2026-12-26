@@ -155,7 +155,7 @@ async def test_sqlite_close_before_backup(tmp_path):
 
 async def test_kv_in_memory_concurrent_access():
     """Concurrent FFI access to the single-connection in-memory SQLite pool."""
-    db = cdk.create_wallet_db(cdk.WalletDbBackend.SQLITE(path=":memory:"))
+    db = cdk.create_wallet_db(cdk.WalletDbBackend.SQLITE_IN_MEMORY())
 
     async def write_and_read(index):
         key = f"key_{index}"

@@ -64,7 +64,8 @@ The core `cdk-ffi` crate (`crates/cdk-ffi/`) contains:
 - A `WalletDatabase` callback interface so foreign languages can provide their
   own storage backend
 - `WalletStore` enum with factory functions (`sqliteWalletStore`,
-  `postgresWalletStore`, `customWalletStore`) for easy database setup
+  `sqliteInMemoryWalletStore`, `postgresWalletStore`, `customWalletStore`) for
+  easy database setup
 
 Each language wrapper crate is a single `pub use cdk_ffi::*;` re-export with its
 own `uniffi.toml` controlling language-specific code generation.

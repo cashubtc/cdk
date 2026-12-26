@@ -29,6 +29,17 @@ async def test_in_memory_sqlite_concurrent_access(wallet):
     assert all(balance.value == 0 for balance in balances)
 
 
+def test_in_memory_repository_opens_without_an_event_loop(repository_factory):
+    assert repository_factory().is_rate_limited()
+
+
+async def test_in_memory_repository_opens_on_a_running_event_loop(repository_factory):
+    """The constructor blocks this loop, so it must not wait for a Python callback."""
+    repository = repository_factory()
+
+    assert await repository.get_balances() == {}
+
+
 async def test_transaction_history_starts_empty(wallet):
     assert await wallet.list_transactions(None) == []
     assert await wallet.list_transactions(cdk.TransactionDirection.INCOMING) == []

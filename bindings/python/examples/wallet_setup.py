@@ -13,12 +13,12 @@ import cdk
 MINT_URL = "https://testnut.cashudevkit.org"
 
 
-def build_wallet(store_path):
+def build_wallet(store):
     return cdk.Wallet(
         mint_url=MINT_URL,
         unit=cdk.CurrencyUnit.SAT(),
         mnemonic=cdk.generate_mnemonic(),
-        store=cdk.sqlite_wallet_store(store_path),
+        store=store,
         config=cdk.WalletConfig(target_proof_count=3),
     )
 
@@ -34,11 +34,11 @@ async def report(label, wallet):
 
 
 async def main():
-    await report("In-memory wallet", build_wallet(":memory:"))
+    await report("In-memory wallet", build_wallet(cdk.sqlite_in_memory_wallet_store()))
 
     with tempfile.TemporaryDirectory() as tmp:
         db_path = str(Path(tmp) / "wallet.db")
-        await report(f"\nFile-backed wallet ({db_path})", build_wallet(db_path))
+        await report(f"\nFile-backed wallet ({db_path})", build_wallet(cdk.sqlite_wallet_store(db_path)))
 
     mnemonic = cdk.generate_mnemonic()
     print(f"\nA fresh mnemonic has {len(mnemonic.split())} words")
