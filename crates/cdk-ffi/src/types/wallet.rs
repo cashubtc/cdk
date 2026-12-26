@@ -1112,15 +1112,18 @@ impl From<cdk::nuts::MeltOptions> for MeltOptions {
 }
 
 /// Restored Data
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+///
+/// `spent`, `unspent` and `pending` are scan totals and include proofs that
+/// were already stored. `newly_added_unspent` and `newly_added_pending` count
+/// only what this restore call added. A zero newly added amount does not mean
+/// the wallet holds no funds.
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct Restored {
     pub spent: Amount,
     pub unspent: Amount,
     pub pending: Amount,
-    /// Next derivation index to scan for each keyset in this wallet.
-    /// Pass to `RestoreStart::KeysetIndices` to continue from each keyset's
-    /// next index (completed keysets still re-probe their `max_gap` empty tail).
-    pub next_keyset_indices: HashMap<String, u32>,
+    pub newly_added_unspent: Amount,
+    pub newly_added_pending: Amount,
 }
 
 impl From<cdk_common::wallet::Restored> for Restored {
@@ -1129,11 +1132,8 @@ impl From<cdk_common::wallet::Restored> for Restored {
             spent: restored.spent.into(),
             unspent: restored.unspent.into(),
             pending: restored.pending.into(),
-            next_keyset_indices: restored
-                .next_keyset_indices
-                .into_iter()
-                .map(|(id, index)| (id.to_string(), index))
-                .collect(),
+            newly_added_unspent: restored.newly_added_unspent.into(),
+            newly_added_pending: restored.newly_added_pending.into(),
         }
     }
 }
