@@ -207,6 +207,7 @@ async fn start_lnd_mint(
         fee_percent: 0.0,
         reserve_fee_min: 0.into(),
         allow_self_payment: true,
+        expose_private_channels: false,
     };
 
     // Create settings struct for LND mint using shared function
