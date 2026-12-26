@@ -20,9 +20,10 @@ Other independently opened connections to the same file must also be closed
 before relying on SQLite's final WAL checkpoint for a main-file-only backup.
 For live backups, use a SQLite-aware backup mechanism instead of copying files.
 
-Dropping the last handle inside Tokio schedules connection disposal but does not
-wait for it. Outside a Tokio runtime, disposal is synchronous. Explicit close is
-the completion boundary; dropping a handle alone is not a backup boundary.
+Dropping the last handle schedules connection disposal but does not wait for it.
+Outside Tokio, disposal runs on the runtime that opened each connection, and is
+synchronous only if that runtime has shut down. Explicit close is the completion
+boundary; dropping a handle alone is not a backup boundary.
 
 The FFI `WalletSqliteDatabase` also exposes async `close()` with the same semantics.
 
