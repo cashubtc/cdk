@@ -102,6 +102,8 @@ async fn heartbeat_renews_and_release_stops_it() {
     let mut lease = MeltLease::with_timing(
         db.clone(),
         &quote,
+        tokio::time::Instant::now(),
+        Duration::from_secs(MELT_LEASE_SECONDS),
         Duration::from_millis(10),
         Duration::from_secs(2),
         crate::mint::tasks::Operations::new(),
@@ -141,6 +143,8 @@ async fn transient_renewal_error_is_retried() {
     let mut lease = MeltLease::with_timing(
         db.clone(),
         &quote,
+        tokio::time::Instant::now(),
+        Duration::from_secs(MELT_LEASE_SECONDS),
         Duration::from_millis(10),
         Duration::from_secs(2),
         crate::mint::tasks::Operations::new(),
@@ -183,6 +187,8 @@ async fn budget_stops_renewal_and_times_out_work() {
     let mut lease = MeltLease::with_timing(
         db.clone(),
         &quote,
+        tokio::time::Instant::now(),
+        Duration::from_secs(MELT_LEASE_SECONDS),
         Duration::from_millis(10),
         Duration::from_millis(50),
         operations,
@@ -344,6 +350,8 @@ async fn lost_lease_stops_work() {
     let mut lease = MeltLease::with_timing(
         db.clone(),
         &quote,
+        tokio::time::Instant::now(),
+        Duration::from_secs(MELT_LEASE_SECONDS),
         Duration::from_millis(10),
         Duration::from_secs(2),
         crate::mint::tasks::Operations::new(),
@@ -400,6 +408,8 @@ async fn committed_completion_preserves_executor_result() {
     let mut lease = MeltLease::with_timing(
         db.clone(),
         &quote,
+        tokio::time::Instant::now(),
+        Duration::from_secs(MELT_LEASE_SECONDS),
         Duration::from_millis(10),
         Duration::from_secs(10),
         crate::mint::tasks::Operations::new(),
@@ -452,6 +462,8 @@ async fn another_owner_completing_recovery_stops_executor() {
     let mut lease = MeltLease::with_timing(
         db.clone(),
         &quote,
+        tokio::time::Instant::now(),
+        Duration::from_secs(MELT_LEASE_SECONDS),
         Duration::from_millis(10),
         Duration::from_secs(2),
         crate::mint::tasks::Operations::new(),
@@ -549,7 +561,8 @@ async fn committed_rollback_unlocks_quote_after_release() {
             tx.commit().await.unwrap();
         }
 
-        let mut lease = MeltLease::owned(db.clone(), &quote, operations);
+        let mut lease =
+            MeltLease::owned(db.clone(), &quote, tokio::time::Instant::now(), operations);
         lease
             .run(rollback_melt_quote(
                 &db,
@@ -580,5 +593,95 @@ async fn committed_rollback_unlocks_quote_after_release() {
             .unwrap()
             .iter()
             .all(Option::is_none));
+    }
+}
+
+// Paused time keeps the deadline check independent of scheduler delays.
+#[tokio::test(start_paused = true)]
+async fn lease_is_given_up_before_it_can_lapse_in_the_database() {
+    let mint = create_test_mint().await.unwrap();
+    let db = mint.localstore();
+    let quote = pending_quote(&db).await;
+    let mut tx = db.begin_transaction().await.unwrap();
+    let quote = tx
+        .claim_melt_quote_lease(&quote.id, "owner", MELT_LEASE_SECONDS)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    // Every renewal fails, as if this replica had lost its database.
+    for _ in 0..1_000 {
+        set_fail_for("MELT_LEASE_RENEW");
+    }
+    let started = tokio::time::Instant::now();
+    let lease_length = Duration::from_millis(600);
+    let mut lease = MeltLease::with_timing(
+        db.clone(),
+        &quote,
+        started,
+        lease_length,
+        Duration::from_millis(20),
+        Duration::from_secs(10),
+        crate::mint::tasks::Operations::new(),
+    );
+    let result = lease.run(std::future::pending::<Result<(), Error>>()).await;
+    crate::test_helpers::mint::clear_fail_for("MELT_LEASE_RENEW");
+
+    assert!(matches!(result, Err(Error::MeltQuoteLocked)));
+    assert!(
+        started.elapsed() < lease_length,
+        "work must stop before the lease lapses"
+    );
+    lease.release().await;
+}
+
+#[tokio::test]
+async fn lapsed_lease_skips_database_unlock_on_release_and_drop() {
+    let mint = create_test_mint().await.unwrap();
+    let db = mint.localstore();
+    let operations = crate::mint::tasks::Operations::new();
+
+    for call_release in [true, false] {
+        let quote = pending_quote(&db).await;
+        let mut tx = db.begin_transaction().await.unwrap();
+        let quote = tx
+            .claim_melt_quote_lease(&quote.id, "owner", MELT_LEASE_SECONDS)
+            .await
+            .unwrap()
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        for _ in 0..1_000 {
+            set_fail_for("MELT_LEASE_RENEW");
+        }
+        let mut lease = MeltLease::with_timing(
+            db.clone(),
+            &quote,
+            tokio::time::Instant::now(),
+            Duration::from_millis(300),
+            Duration::from_millis(20),
+            Duration::from_secs(10),
+            operations.clone(),
+        );
+        let result = lease.run(std::future::pending::<Result<(), Error>>()).await;
+        crate::test_helpers::mint::clear_fail_for("MELT_LEASE_RENEW");
+        assert!(matches!(result, Err(Error::MeltQuoteLocked)));
+        assert!(lease.lost.is_cancelled());
+
+        // Neither release() nor Drop should attempt to unlock in the database
+        // once the lease has already been lost.
+        set_fail_for("MELT_LEASE_RELEASE");
+        if call_release {
+            lease.release().await;
+            assert!(lease.released);
+        }
+        drop(lease);
+        assert_eq!(operations.active(), 0);
+        assert!(
+            should_fail_for("MELT_LEASE_RELEASE"),
+            "release/drop must not touch the database after lease loss"
+        );
+        crate::test_helpers::mint::clear_fail_for("MELT_LEASE_RELEASE");
     }
 }
