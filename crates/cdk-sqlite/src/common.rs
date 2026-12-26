@@ -52,7 +52,7 @@ fn names_directory(path: &Path) -> bool {
 
 /// An absolute path that SQLite reads as exactly that file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct DatabaseFile(PathBuf);
+pub(crate) struct DatabaseFile(PathBuf);
 
 impl DatabaseFile {
     fn new(path: PathBuf) -> Result<Self, SqliteConfigError> {
@@ -105,7 +105,7 @@ const MEMORY_CONNECTIONS_MAX: usize = 1;
 const _: () = assert!(MEMORY_CONNECTIONS_MAX == 1);
 
 /// Where the database lives.
-enum Location {
+pub(crate) enum Location {
     File(DatabaseFile),
     /// The database exists only inside its single connection.
     Memory {
@@ -141,8 +141,8 @@ impl fmt::Debug for Location {
 /// connection opened from one config reaches the same database.
 #[derive(Clone)]
 pub struct SqliteConfig {
-    location: Location,
-    password: Option<SqlcipherKey>,
+    pub(crate) location: Location,
+    pub(crate) password: Option<SqlcipherKey>,
 }
 
 impl SqliteConfig {
@@ -206,27 +206,25 @@ impl pool::DatabaseConfig for SqliteConfig {
     }
 }
 
-fn cant_open(message: &str) -> pool::Error<sqlite_thin::Error> {
-    pool::Error::Resource(sqlite_thin::Error::SqliteFailure(
+pub(crate) fn cant_open(message: &str) -> sqlite_thin::Error {
+    sqlite_thin::Error::SqliteFailure(
         SqliteError::new(ffi::SQLITE_CANTOPEN),
         Some(message.to_owned()),
-    ))
+    )
 }
 
-fn open_file(file: &DatabaseFile) -> Result<Connection, pool::Error<sqlite_thin::Error>> {
+pub(crate) fn open_file(file: &DatabaseFile) -> Result<Connection, sqlite_thin::Error> {
     let name = file.sqlite_name();
     if let Some(parent) = name.parent() {
         if !parent.exists() {
-            return Err(pool::Error::Resource(sqlite_thin::Error::InvalidPath(
-                name.to_path_buf(),
-            )));
+            return Err(sqlite_thin::Error::InvalidPath(name.to_path_buf()));
         }
     }
 
     // `open_file` fails if SQLite opened a temporary or in-memory database. Such
     // a database is private to its connection, so the pool's other connections
     // would each see a different one.
-    Ok(Connection::open_file(name)?)
+    Connection::open_file(name)
 }
 
 /// Sqlite connection manager
@@ -258,9 +256,9 @@ impl DatabasePool for SqliteConnectionManager {
                     tracing::error!(
                         "In-memory SQLite connection was discarded; its database is lost"
                     );
-                    return Err(cant_open(
+                    return Err(pool::Error::Resource(cant_open(
                         "in-memory database was lost after its connection was discarded",
-                    ));
+                    )));
                 }
                 Connection::open_in_memory()?
             }

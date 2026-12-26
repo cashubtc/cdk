@@ -1804,6 +1804,7 @@ dependencies = [
  "cdk-common",
  "cdk-prometheus",
  "cdk-sql-common",
+ "deadpool",
  "serde_json",
  "sqlite-thin",
  "thiserror 2.0.21",
