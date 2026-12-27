@@ -35,11 +35,14 @@ pub enum DbDiscardReason {
     RuntimeUnavailable,
     /// The runtime cancelled the cleanup task before completion.
     TaskCancelled,
+    /// The server lost the session state the connection was set up with.
+    SessionStateLost,
 }
 
 impl DbDiscardReason {
     fn as_str(self) -> &'static str {
         match self {
+            Self::SessionStateLost => "session_state_lost",
             Self::Timeout => "timeout",
             Self::RollbackError => "rollback_error",
             Self::RuntimeUnavailable => "runtime_unavailable",
