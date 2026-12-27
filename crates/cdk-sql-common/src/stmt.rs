@@ -524,6 +524,12 @@ mod tests {
             .bind_vec("ys", vec![vec![1u8], vec![2u8]])
             .unwrap();
         assert!(!variable.is_cacheable());
+
+        let positional = Statement::from_positional(
+            "SELECT * FROM proof WHERE y = $1".to_owned(),
+            vec![Value::from(vec![1u8])],
+        );
+        assert!(!positional.is_cacheable());
     }
 
     #[test]

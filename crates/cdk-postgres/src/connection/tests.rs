@@ -578,6 +578,39 @@ async fn a_failed_batch_clears_the_statement_cache() {
     tx.rollback().await.unwrap();
 }
 
+/// Cancelling a batch mid-flight skips everything after `batch_execute().await`, while
+/// `Lease::drop` still rolls back and returns the connection to the pool once the server
+/// finishes the enqueued `SimpleQuery`. Clearing the statement cache before awaiting ensures
+/// non-transactional statements like `DEALLOCATE ALL` cannot leave stale handles behind.
+#[tokio::test]
+async fn a_cancelled_batch_clears_the_statement_cache() {
+    let backend = backend(None, 1);
+    let conn = backend.acquire().await.unwrap();
+
+    conn.fetch_one(probe("cancelled_batch_probe"))
+        .await
+        .unwrap();
+
+    let mut batch = Box::pin(conn.batch(query("DEALLOCATE ALL").unwrap()));
+    assert!(poll!(&mut batch).is_pending());
+    drop(batch);
+    drop(conn);
+
+    // Capacity is 1, so this checkout gets the same connection once cleanup finishes.
+    let conn = backend.acquire().await.unwrap();
+    assert_eq!(
+        cached_statements_like(&conn, "%cancelled_batch_probe%").await,
+        0,
+        "the cancelled batch's DEALLOCATE ALL ran on the server"
+    );
+
+    let tx = conn.begin_transaction().await.unwrap();
+    tx.fetch_one(probe("cancelled_batch_probe"))
+        .await
+        .expect("a cancelled batch must not leave an entry that names a lost statement");
+    tx.rollback().await.unwrap();
+}
+
 #[tokio::test]
 async fn variable_arity_statement_is_not_cached() {
     let backend = backend_without_schema();
@@ -601,6 +634,27 @@ async fn variable_arity_statement_is_not_cached() {
         cached_statements_like(&conn, "%arity_probe%").await,
         0,
         "a set placeholder renders different SQL per call and must not be cached"
+    );
+}
+
+#[tokio::test]
+async fn positional_statement_is_not_cached() {
+    let backend = backend_without_schema();
+    let conn = backend.acquire().await.unwrap();
+
+    for value in 1..=3_i64 {
+        conn.pluck(Statement::from_positional(
+            "SELECT $1::BIGINT WHERE 'positional_probe' = 'positional_probe'".to_owned(),
+            vec![Value::from(value)],
+        ))
+        .await
+        .unwrap();
+    }
+
+    assert_eq!(
+        cached_statements_like(&conn, "%positional_probe%").await,
+        0,
+        "positional SQL is built per call and must not be cached"
     );
 }
 
@@ -780,8 +834,120 @@ async fn a_reset_session_without_a_schema_reparses_in_place() {
         "a connection that recovered in place must stay in the pool"
     );
 }
-/// Parse analysis raises `0A000` for a query the server will never accept, which is the code
-/// a lost statement also carries. The connection is healthy, so it must go back to the pool
+
+/// Adding a column invalidates a cached `SELECT *` plan with `0A000`
+/// (`FEATURE_NOT_SUPPORTED`: "cached plan must not change result type"). Outside a
+/// transaction, the connection clears its cache, re-parses the statement against the new
+/// table definition, and stays in the pool.
+#[tokio::test]
+async fn a_stale_plan_outside_a_transaction_reparses_in_place() {
+    let schema = format!("stale_plan_auto_{}", uuid::Uuid::new_v4().simple());
+    let ddl_backend = backend(Some(schema.clone()), 1);
+    let backend = database_in(&schema).await;
+
+    let conn = backend.acquire().await.unwrap();
+    conn.execute(query("INSERT INTO test VALUES (1)").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        conn.fetch_one(query("SELECT * FROM test").unwrap())
+            .await
+            .unwrap(),
+        Some(vec![Value::Integer(1)])
+    );
+
+    let ddl_conn = ddl_backend.acquire().await.unwrap();
+    ddl_conn
+        .execute(query("ALTER TABLE test ADD COLUMN extra BIGINT NOT NULL DEFAULT 2").unwrap())
+        .await
+        .unwrap();
+    drop(ddl_conn);
+
+    assert_eq!(
+        conn.fetch_one(query("SELECT * FROM test").unwrap())
+            .await
+            .unwrap(),
+        Some(vec![Value::Integer(1), Value::Integer(2)]),
+        "an autocommit statement must re-parse after DDL changes its result type"
+    );
+
+    drop(conn);
+    assert_eq!(
+        backend.pool().status().size,
+        1,
+        "a connection that recovered from a stale plan in place must stay in the pool"
+    );
+}
+
+/// Inside a transaction, a `0A000` (`FEATURE_NOT_SUPPORTED`) stale cached plan aborts the
+/// transaction before execution, so `should_reparse` reports `SessionStateLost` and discards
+/// the connection from the pool.
+#[tokio::test]
+async fn a_stale_plan_inside_a_transaction_discards_the_connection() {
+    let schema = format!("stale_plan_tx_{}", uuid::Uuid::new_v4().simple());
+    let ddl_backend = backend(Some(schema.clone()), 1);
+    let backend = database_in(&schema).await;
+
+    let conn = backend.acquire().await.unwrap();
+    conn.execute(query("INSERT INTO test VALUES (1)").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        conn.fetch_one(query("SELECT * FROM test").unwrap())
+            .await
+            .unwrap(),
+        Some(vec![Value::Integer(1)])
+    );
+    drop(conn);
+
+    let tx = backend
+        .acquire()
+        .await
+        .unwrap()
+        .begin_transaction()
+        .await
+        .unwrap();
+
+    // Run DDL before `tx` acquires a table lock on `test`, while `tx` still holds the
+    // cached 1-column plan for `SELECT * FROM test`.
+    let ddl_conn = ddl_backend.acquire().await.unwrap();
+    ddl_conn
+        .execute(query("ALTER TABLE test ADD COLUMN extra BIGINT NOT NULL DEFAULT 2").unwrap())
+        .await
+        .unwrap();
+    drop(ddl_conn);
+
+    let err = tx
+        .fetch_one(query("SELECT * FROM test").unwrap())
+        .await
+        .expect_err("cached plan must not change result type inside a transaction");
+    let source_code = match &err {
+        Error::Database(err) => err
+            .downcast_ref::<SessionStateLost>()
+            .and_then(|lost| std::error::Error::source(lost))
+            .and_then(|source| source.downcast_ref::<tokio_postgres::Error>())
+            .and_then(|pg_err| pg_err.code())
+            .cloned(),
+        _ => None,
+    };
+    assert_eq!(
+        source_code,
+        Some(tokio_postgres::error::SqlState::FEATURE_NOT_SUPPORTED),
+        "expected SessionStateLost wrapping 0A000 (FEATURE_NOT_SUPPORTED), got: {err:?}"
+    );
+
+    drop(tx);
+    assert_eq!(
+        backend.pool().status().size,
+        0,
+        "a connection whose transaction hit a stale cached plan must leave the pool"
+    );
+}
+
+/// Parse analysis raises `0A000` (`FEATURE_NOT_SUPPORTED`) for a query the server will never
+/// accept, which is the same code a stale cached plan carries after DDL (a lost statement
+/// carries `26000`, `INVALID_SQL_STATEMENT_NAME`). Because this error comes from `prepare`
+/// rather than executing a cached handle, the connection is healthy, must go back to the pool,
 /// and the caller must read the error of the query it sent.
 #[tokio::test]
 async fn a_query_that_fails_to_parse_keeps_its_connection() {
