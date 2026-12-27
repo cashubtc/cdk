@@ -53,31 +53,6 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    #[test]
-    fn test_builder_proxy_with_valid_matcher() {
-        let proxy_url = url::Url::parse("http://localhost:8080").expect("Valid proxy URL");
-        let result =
-            HttpClientBuilder::default().proxy_with_matcher(proxy_url, r".*\.example\.com$");
-        assert!(result.is_ok());
-
-        let builder = result.expect("Valid matcher should succeed");
-        let client_result = builder.build();
-        assert!(client_result.is_ok());
-    }
-
-    #[test]
-    fn test_builder_proxy_with_invalid_matcher() {
-        let proxy_url = url::Url::parse("http://localhost:8080").expect("Valid proxy URL");
-        let result = HttpClientBuilder::default().proxy_with_matcher(proxy_url, r"[invalid");
-        assert!(result.is_err());
-
-        if let Err(crate::error::HttpError::Proxy(msg)) = result {
-            assert!(msg.contains("Invalid proxy pattern"));
-        } else {
-            panic!("Expected HttpError::Proxy");
-        }
-    }
-
     #[cfg(all(feature = "bitreq", not(feature = "reqwest")))]
     mod bitreq_tests {
         use super::*;

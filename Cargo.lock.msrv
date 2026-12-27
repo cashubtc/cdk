@@ -1468,7 +1468,6 @@ dependencies = [
  "hyper-util",
  "js-sys",
  "mockito",
- "regex",
  "reqwest 0.13.5",
  "rustls",
  "rustls-native-certs",

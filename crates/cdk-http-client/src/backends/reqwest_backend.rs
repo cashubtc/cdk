@@ -12,14 +12,12 @@ use crate::response::{RawResponse, Response};
 #[derive(Clone)]
 pub(crate) struct ProxyConfig {
     url: url::Url,
-    matcher: Option<regex::Regex>,
 }
 
 impl std::fmt::Debug for ProxyConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProxyConfig")
             .field("url", &url_for_debug(self.url.as_str()))
-            .field("matcher", &self.matcher)
             .finish()
     }
 }
@@ -306,22 +304,8 @@ impl HttpClientBuilder {
     /// The `reqwest` backend supports HTTP and SOCKS proxy schemes, including
     /// `socks5h`.
     pub fn proxy(mut self, url: url::Url) -> Self {
-        self.proxy = Some(ProxyConfig { url, matcher: None });
+        self.proxy = Some(ProxyConfig { url });
         self
-    }
-
-    /// Set a proxy URL with a host pattern matcher.
-    ///
-    /// The `reqwest` backend supports HTTP and SOCKS proxy schemes, including
-    /// `socks5h`.
-    pub fn proxy_with_matcher(mut self, url: url::Url, pattern: &str) -> Response<Self> {
-        let matcher = regex::Regex::new(pattern)
-            .map_err(|e| HttpError::Proxy(format!("Invalid proxy pattern: {}", e)))?;
-        self.proxy = Some(ProxyConfig {
-            url,
-            matcher: Some(matcher),
-        });
-        Ok(self)
     }
 
     /// Build the HTTP client.
@@ -334,19 +318,8 @@ impl HttpClientBuilder {
         }
 
         if let Some(proxy) = self.proxy {
-            let proxy_url = proxy.url.to_string();
-            let proxy = match proxy.matcher {
-                Some(matcher) => reqwest::Proxy::custom(move |url| {
-                    if matcher.is_match(url.host_str().unwrap_or("")) {
-                        Some(proxy_url.clone())
-                    } else {
-                        None
-                    }
-                }),
-                None => {
-                    reqwest::Proxy::all(&proxy_url).map_err(|e| HttpError::Proxy(e.to_string()))?
-                }
-            };
+            let proxy = reqwest::Proxy::all(proxy.url.as_str())
+                .map_err(|e| HttpError::Proxy(e.to_string()))?;
             builder = builder.proxy(proxy);
         }
 

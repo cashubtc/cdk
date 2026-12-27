@@ -13,14 +13,12 @@ use crate::response::{RawResponse, Response};
 #[derive(Clone)]
 pub(crate) struct ProxyConfig {
     url: url::Url,
-    matcher: Option<regex::Regex>,
 }
 
 impl std::fmt::Debug for ProxyConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProxyConfig")
             .field("url", &url_for_debug(self.url.as_str()))
-            .field("matcher", &self.matcher)
             .finish()
     }
 }
@@ -36,25 +34,12 @@ fn validate_proxy_url(url: &url::Url) -> Response<()> {
 
 pub(crate) fn apply_proxy_if_needed(
     request: bitreq::Request,
-    url: &str,
     proxy_config: &Option<ProxyConfig>,
 ) -> Response<bitreq::Request> {
     if let Some(ref config) = proxy_config {
-        if let Some(ref matcher) = config.matcher {
-            if let Ok(parsed_url) = url::Url::parse(url) {
-                if let Some(host) = parsed_url.host_str() {
-                    if matcher.is_match(host) {
-                        let proxy = bitreq::Proxy::new_http(&config.url)
-                            .map_err(|e| HttpError::Proxy(e.to_string()))?;
-                        return Ok(request.with_proxy(proxy));
-                    }
-                }
-            }
-        } else {
-            let proxy = bitreq::Proxy::new_http(&config.url)
-                .map_err(|e| HttpError::Proxy(e.to_string()))?;
-            return Ok(request.with_proxy(proxy));
-        }
+        let proxy =
+            bitreq::Proxy::new_http(&config.url).map_err(|e| HttpError::Proxy(e.to_string()))?;
+        return Ok(request.with_proxy(proxy));
     }
     Ok(request)
 }
@@ -276,7 +261,7 @@ impl BitreqRequestBuilder {
         if let Some(err) = self.error {
             return Err(err);
         }
-        let request = apply_proxy_if_needed(self.inner, &self.url, &self.proxy_config)?;
+        let request = apply_proxy_if_needed(self.inner, &self.proxy_config)?;
         let request = if self.no_redirects {
             request.with_max_redirects(0)
         } else {
@@ -328,22 +313,8 @@ impl HttpClientBuilder {
     /// The `bitreq` backend supports HTTP proxy URLs only. SOCKS proxy schemes
     /// such as `socks5h` require building this crate with the `reqwest` feature.
     pub fn proxy(mut self, url: url::Url) -> Self {
-        self.proxy = Some(ProxyConfig { url, matcher: None });
+        self.proxy = Some(ProxyConfig { url });
         self
-    }
-
-    /// Set an HTTP proxy URL with a host pattern matcher.
-    ///
-    /// The `bitreq` backend supports HTTP proxy URLs only. SOCKS proxy schemes
-    /// such as `socks5h` require building this crate with the `reqwest` feature.
-    pub fn proxy_with_matcher(mut self, url: url::Url, pattern: &str) -> Response<Self> {
-        let matcher = regex::Regex::new(pattern)
-            .map_err(|e| HttpError::Proxy(format!("Invalid proxy pattern: {}", e)))?;
-        self.proxy = Some(ProxyConfig {
-            url,
-            matcher: Some(matcher),
-        });
-        Ok(self)
     }
 
     /// Build the HTTP client

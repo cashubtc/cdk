@@ -300,14 +300,6 @@ impl HttpClientBuilder {
         self
     }
 
-    /// Set a proxy URL with a host pattern matcher (not supported on WASM)
-    pub fn proxy_with_matcher(mut self, _url: url::Url, pattern: &str) -> Response<Self> {
-        regex::Regex::new(pattern)
-            .map_err(|e| HttpError::Proxy(format!("Invalid proxy pattern: {}", e)))?;
-        self.set_proxy_error();
-        Ok(self)
-    }
-
     /// Build the HTTP client
     pub fn build(self) -> Response<HttpClient> {
         if let Some(err) = self.error {
@@ -367,19 +359,6 @@ mod tests {
         match result {
             Err(HttpError::Proxy(message)) => {
                 assert!(message.contains("proxy configuration"));
-            }
-            _ => panic!("Expected HttpError::Proxy"),
-        }
-    }
-
-    #[test]
-    fn proxy_with_matcher_preserves_invalid_pattern_error() {
-        let proxy_url = url::Url::parse("http://localhost:8080").expect("Valid proxy URL");
-        let result = HttpClientBuilder::default().proxy_with_matcher(proxy_url, "[invalid");
-
-        match result {
-            Err(HttpError::Proxy(message)) => {
-                assert!(message.contains("Invalid proxy pattern"));
             }
             _ => panic!("Expected HttpError::Proxy"),
         }

@@ -774,14 +774,8 @@ impl<T: Transport> Transport for RateLimitedTransport<T> {
         self.inner.ws_connect(url, headers).await
     }
 
-    fn with_proxy(
-        &mut self,
-        proxy: Url,
-        host_matcher: Option<&str>,
-        accept_invalid_certs: bool,
-    ) -> Result<(), HttpError> {
-        self.inner
-            .with_proxy(proxy, host_matcher, accept_invalid_certs)
+    fn with_proxy(&mut self, proxy: Url, accept_invalid_certs: bool) -> Result<(), HttpError> {
+        self.inner.with_proxy(proxy, accept_invalid_certs)
     }
 
     /// Decorating a transport must not launder its certificate policy: the
@@ -1413,12 +1407,7 @@ mod tests {
 
     #[async_trait]
     impl Transport for CountingTransport {
-        fn with_proxy(
-            &mut self,
-            _proxy: Url,
-            _host_matcher: Option<&str>,
-            accept_invalid_certs: bool,
-        ) -> Result<(), HttpError> {
+        fn with_proxy(&mut self, _proxy: Url, accept_invalid_certs: bool) -> Result<(), HttpError> {
             self.proxied
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             self.unverified
@@ -1545,7 +1534,7 @@ mod tests {
             RateLimiterManager::new(config(1, 300), None),
         );
 
-        transport.with_proxy(url(), None, false).expect("proxy set");
+        transport.with_proxy(url(), false).expect("proxy set");
         // with_proxy reached the inner transport and consumed no rate-limit slot.
         assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(counter.http_calls(), 0);
@@ -1563,7 +1552,7 @@ mod tests {
             "an unconfigured transport verifies certificates"
         );
 
-        transport.with_proxy(url(), None, true).expect("proxy set");
+        transport.with_proxy(url(), true).expect("proxy set");
 
         assert!(
             transport.tls_verification_disabled(),

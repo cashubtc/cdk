@@ -35,7 +35,6 @@ tor = [
 async-trait.workspace = true
 cashu.workspace = true
 serde_urlencoded = "0.7"
-regex.workspace = true
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
