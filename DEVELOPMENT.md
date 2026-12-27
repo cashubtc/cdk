@@ -367,6 +367,14 @@ git fetch upstream
 git rebase upstream/main
 ```
 
+### Changelog
+
+Include a [changelog fragment](changelog.d/README.md) in the same PR as any
+change visible to SDK users, binding users, wallet users or mint operators.
+Run `just changelog-check` and `just changelog-preview` to review your entry.
+Include any required upgrade steps in the fragment. Maintainers update
+`CHANGELOG.md` and the guides under `docs/migrations/` during release preparation.
+
 ## Common Development Tasks
 
 ### Building the Project

@@ -73,6 +73,8 @@ jobs:
         run: nix develop --fallback -i -L .#stable --command bash -c "find . -name '*.nix' -not -path './.git/*' -not -path './.jj/*' -print0 | xargs -0 nixpkgs-fmt --check"
       - name: typos
         run: nix develop --fallback -i -L .#stable --command typos
+      - name: Validate changelog fragments and test release assembly
+        run: nix develop --fallback -i -L .#merge-tools --command just changelog-check test-changelog
       - name: Merge tooling tests
         run: nix develop --fallback -i -L .#merge-tools --command just test-merge
       - name: actionlint

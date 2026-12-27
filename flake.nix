@@ -1956,6 +1956,7 @@
                 shellHook = commonShellHook + pgShellHook + redisShellHook;
                 buildInputs = baseBuildInputs ++ [
                   stable_toolchain
+                  pkgs.python3
                 ];
                 inherit nativeBuildInputs;
 
