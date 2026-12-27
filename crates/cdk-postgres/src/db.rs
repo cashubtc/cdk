@@ -140,16 +140,17 @@ where
 }
 
 /// Multi-statement DDL invalidates the plans cached on this connection, so it starts over.
-/// A batch that fails clears the cache too, because `DEALLOCATE` and `DISCARD` are not
-/// transactional: a statement that ran before the failure can leave every entry in the cache
-/// with the name of a statement that the server no longer has.
+/// Clearing before awaiting `batch_execute` covers failures and mid-flight cancellation too,
+/// because `DEALLOCATE` and autocommit DDL are not undone by a cleanup rollback and can leave
+/// cached entries pointing at statements or plans the server no longer has.
+///
+/// This does not restore session-level pool settings such as `search_path`; callers must not
+/// run session-resetting commands (like `DISCARD ALL` or `SET search_path`) through `batch`.
 pub async fn pg_batch(conn: &ClientWrapper, statement: Statement) -> Result<(), Error> {
     let (sql, _placeholder_values) = statement.to_sql()?;
-
-    let result = run_db_operation(&sql, conn.batch_execute(&sql), to_pgsql_error).await;
     conn.statement_cache.clear();
 
-    result
+    run_db_operation(&sql, conn.batch_execute(&sql), to_pgsql_error).await
 }
 
 pub async fn pg_execute(
