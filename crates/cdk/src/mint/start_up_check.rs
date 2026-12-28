@@ -10,26 +10,17 @@ use cdk_common::database::DynMintTransaction;
 use cdk_common::mint::{MeltPaymentRequest, OperationKind, Saga};
 use cdk_common::payment::PaymentIdentifier;
 use cdk_common::util::unix_time;
-use cdk_common::{PublicKey, QuoteId, State};
+use cdk_common::QuoteId;
 
 use super::{Error, Mint};
 use crate::mint::melt::lease::MeltLease;
-use crate::mint::swap::swap_saga::compensation::{CompensatingAction, RemoveSwapSetup};
+use crate::mint::swap::swap_saga::compensation::{CompensationOutcome, RemoveSwapSetup};
 use crate::mint::tasks::OperationPermit;
 use crate::mint::{MeltQuote, MeltQuoteState};
 use crate::types::PaymentProcessorKey;
 
 /// Bound status lookups so an unresponsive backend cannot stall recovery.
 const PAYMENT_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Recovery decision for an incomplete swap saga found during startup.
-#[derive(Debug, PartialEq, Eq)]
-enum SwapSagaRecoveryAction {
-    /// Roll back the pre-finalization setup state with the normal swap compensation.
-    Compensate,
-    /// Leave the saga alone because it was cleaned up or requires manual repair.
-    SkipCompensation,
-}
 
 impl Mint {
     /// Returns the stable identifier a payment backend receives for this
@@ -283,6 +274,8 @@ impl Mint {
         let total_sagas = incomplete_sagas.len();
         tracing::info!("Found {} incomplete swap sagas to recover.", total_sagas);
 
+        let mut unresolved = Vec::new();
+
         for saga in incomplete_sagas {
             tracing::info!(
                 "Recovering saga {} in state '{}' (created: {}, updated: {})",
@@ -292,46 +285,23 @@ impl Mint {
                 saga.updated_at
             );
 
-            // Look up input_ys and blinded_secrets from the proof and blind_signature tables
-            let input_ys = self
-                .localstore
-                .get_proof_ys_by_operation_id(&saga.operation_id)
-                .await?;
-            let blinded_secrets = self
-                .localstore
-                .get_blinded_secrets_by_operation_id(&saga.operation_id)
-                .await?;
-
-            match self
-                .cleanup_finalized_swap_saga(&saga, &input_ys, &blinded_secrets)
-                .await?
-            {
-                SwapSagaRecoveryAction::SkipCompensation => continue,
-                SwapSagaRecoveryAction::Compensate => {}
-            }
-
-            // Use the same compensation logic as in-process failures
-            // Saga deletion is included in the compensation transaction
-            let compensation = RemoveSwapSetup {
-                blinded_secrets,
-                input_ys,
-                operation_id: saga.operation_id,
-            };
-
-            // Execute compensation (includes saga deletion)
-            if let Err(e) = compensation
-                .execute(&self.localstore, &self.pubsub_manager)
-                .await
-            {
+            if let Err(err) = self.recover_swap_saga(&saga).await {
                 tracing::error!(
-                    "Failed to compensate saga {}: {}. Continuing...",
+                    "Failed to recover saga {}: {}. Continuing...",
                     saga.operation_id,
-                    e
+                    err
                 );
+                unresolved.push(saga.operation_id);
                 continue;
             }
 
             tracing::info!("Successfully recovered saga {}", saga.operation_id);
+        }
+
+        if !unresolved.is_empty() {
+            return Err(Error::Custom(format!(
+                "swap saga recovery left these sagas for a later pass: {unresolved:?}"
+            )));
         }
 
         tracing::info!(
@@ -342,77 +312,67 @@ impl Mint {
         Ok(())
     }
 
-    async fn cleanup_finalized_swap_saga(
-        &self,
-        saga: &Saga,
-        input_ys: &[PublicKey],
-        blinded_secrets: &[PublicKey],
-    ) -> Result<SwapSagaRecoveryAction, Error> {
-        if input_ys.is_empty() || blinded_secrets.is_empty() {
-            return Ok(SwapSagaRecoveryAction::Compensate);
-        }
-
-        let proof_states = self.localstore.get_proofs_states(input_ys).await?;
-        let inputs_spent = proof_states
-            .iter()
-            .all(|state| matches!(state, Some(State::Spent)));
-
-        if !inputs_spent {
-            return Ok(SwapSagaRecoveryAction::Compensate);
-        }
-
-        let output_signatures = self
+    /// Resolves one incomplete swap saga: roll its setup back when it is still
+    /// rolled-backable, then delete the record either way.
+    ///
+    /// The artifacts come from the proof and blind signature tables by operation
+    /// id, so a saga whose rollback already ran yields nothing to remove and
+    /// only loses its record.
+    ///
+    /// # Errors
+    ///
+    /// Reports a swap whose inputs are spent while its outputs are not all
+    /// signed, which keeps its record as the evidence for a repair.
+    async fn recover_swap_saga(&self, saga: &Saga) -> Result<(), Error> {
+        let input_ys = self
             .localstore
-            .get_blind_signatures(blinded_secrets)
+            .get_proof_ys_by_operation_id(&saga.operation_id)
             .await?;
-        let outputs_signed = output_signatures.iter().all(Option::is_some);
+        let blinded_secrets = self
+            .localstore
+            .get_blinded_secrets_by_operation_id(&saga.operation_id)
+            .await?;
 
-        if !outputs_signed {
-            tracing::error!(
-                "Swap saga {} has spent inputs but missing output signatures; manual intervention required",
+        let compensation = RemoveSwapSetup {
+            blinded_secrets,
+            input_ys,
+            operation_id: saga.operation_id,
+        };
+
+        match compensation
+            .compensate(&self.localstore, &self.pubsub_manager)
+            .await?
+        {
+            CompensationOutcome::RolledBack { released_ys } => tracing::info!(
+                "Rolled back swap saga {}, releasing {} inputs",
+                saga.operation_id,
+                released_ys.len()
+            ),
+            CompensationOutcome::NothingToRemove => tracing::info!(
+                "Swap saga {} was already rolled back; removing the record it left",
                 saga.operation_id
+            ),
+            CompensationOutcome::AlreadyFinalized => tracing::info!(
+                "Swap saga {} already finalized; removing the record it left",
+                saga.operation_id
+            ),
+            CompensationOutcome::InconsistentFinalization => {
+                return Err(Error::Custom(format!(
+                    "swap saga {} has spent inputs but missing output signatures; manual intervention required",
+                    saga.operation_id
+                )))
+            }
+        }
+
+        if let Err(err) = compensation.cleanup(&self.localstore).await {
+            tracing::warn!(
+                "Swap saga {} is resolved, and a later recovery pass removes the record it kept: {}",
+                saga.operation_id,
+                err
             );
-            return Ok(SwapSagaRecoveryAction::SkipCompensation);
         }
 
-        tracing::info!(
-            "Swap saga {} already finalized; deleting orphaned saga record",
-            saga.operation_id
-        );
-
-        match self.localstore.begin_transaction().await {
-            Ok(mut tx) => {
-                if let Err(err) = tx.delete_saga(&saga.operation_id).await {
-                    tracing::warn!(
-                        "Failed to delete finalized orphaned swap saga {}: {}",
-                        saga.operation_id,
-                        err
-                    );
-                    if let Err(rollback_err) = tx.rollback().await {
-                        tracing::warn!(
-                            "Failed to roll back finalized orphaned swap saga cleanup {}: {}",
-                            saga.operation_id,
-                            rollback_err
-                        );
-                    }
-                } else if let Err(err) = tx.commit().await {
-                    tracing::warn!(
-                        "Failed to commit finalized orphaned swap saga cleanup {}: {}",
-                        saga.operation_id,
-                        err
-                    );
-                }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    "Failed to start finalized orphaned swap saga cleanup {}: {}",
-                    saga.operation_id,
-                    err
-                );
-            }
-        }
-
-        Ok(SwapSagaRecoveryAction::SkipCompensation)
+        Ok(())
     }
 
     /// Recover from incomplete melt sagas
@@ -1224,7 +1184,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spent_swap_inputs_with_unsigned_outputs_skip_compensation() {
+    async fn spent_swap_inputs_with_unsigned_outputs_keep_their_saga() {
         let mint = create_test_mint().await.unwrap();
         let db = mint.localstore();
 
@@ -1283,12 +1243,17 @@ mod tests {
             saga
         };
 
-        let action = mint
-            .cleanup_finalized_swap_saga(&saga, &input_ys, &blinded_secrets)
+        let error = mint
+            .recover_swap_saga(&saga)
             .await
-            .unwrap();
+            .expect_err("spent inputs with unsigned outputs need a repair, not a rollback");
+        assert!(
+            error.to_string().contains("missing output signatures"),
+            "{error}"
+        );
 
-        assert_eq!(action, SwapSagaRecoveryAction::SkipCompensation);
+        let signatures = db.get_blind_signatures(&blinded_secrets).await.unwrap();
+        assert!(signatures.iter().all(Option::is_none), "{signatures:?}");
 
         let saga_after = {
             let mut tx = db.begin_transaction().await.unwrap();
