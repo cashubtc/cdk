@@ -239,7 +239,7 @@ pub(crate) fn p2bk_slot(kind: Kind, index: usize) -> Result<u8, Error> {
             slots: slot.saturating_add(1),
         })
     };
-    if slot >= crate::nuts::nut10::MAX_LOCKING_SLOTS {
+    if slot >= crate::nuts::nut11::MAX_LOCKING_SLOTS {
         return Err(invalid_slot());
     }
     u8::try_from(slot).map_err(|_| invalid_slot())

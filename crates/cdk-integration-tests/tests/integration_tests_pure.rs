@@ -21,7 +21,7 @@ use bip39::Mnemonic;
 use cashu::amount::SplitTarget;
 use cashu::dhke::construct_proofs;
 use cashu::mint_url::MintUrl;
-use cashu::nuts::nut10::Conditions;
+use cashu::nuts::nut11::Conditions;
 use cashu::nuts::SigFlag;
 use cashu::{
     BlindedMessage, CurrencyUnit, Id, KeySet, KeySetInfo, MeltRequest, NotificationPayload,
