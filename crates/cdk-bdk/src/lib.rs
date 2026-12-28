@@ -665,14 +665,35 @@ impl MintPayment for CdkBdk {
         let amount_sat = Self::payment_amount_to_sat(unit, &onchain_options.amount)?;
         self.validate_send_amount(&onchain_options.address, amount_sat)?;
 
+        let recipient_script = bdk_wallet::bitcoin::Address::from_str(&onchain_options.address)
+            .map_err(|e| Error::Wallet(e.to_string()))?
+            .require_network(self.network)
+            .map_err(|e| Error::Wallet(e.to_string()))?
+            .script_pubkey();
+
+        // Fetch all configured tier fee rates before sampling the wallet so
+        // UTXOs cannot go stale during async network lookups, then collect a
+        // single bounded UTXO snapshot reused across all tiers.
+        let mut tier_fee_rates = Vec::with_capacity(self.batch_config.fee_options.len());
+        for tier in &self.batch_config.fee_options {
+            let sat_per_vb = self.resolve_quote_fee_rate_sat_per_vb(*tier).await;
+            tier_fee_rates.push((*tier, sat_per_vb));
+        }
+
+        let utxo_snapshot = self.collect_quote_utxo_snapshot().await?;
+
         // Estimate fee_reserve for each configured tier so the mint presents
         // only the operator-enabled options. The configured order owns the
         // `fee_index` values and resolves them back to tiers during payment.
-        let mut fee_options = Vec::with_capacity(self.batch_config.fee_options.len());
-        for (idx, tier) in self.batch_config.fee_options.iter().enumerate() {
-            let fee_estimate = self
-                .estimate_onchain_fee_reserve(&onchain_options.address, amount_sat, *tier)
-                .await?;
+        let mut fee_options = Vec::with_capacity(tier_fee_rates.len());
+        for (idx, (tier, sat_per_vb)) in tier_fee_rates.into_iter().enumerate() {
+            let fee_estimate = self.estimate_onchain_fee_reserve_with_snapshot(
+                recipient_script.as_script(),
+                amount_sat,
+                tier,
+                sat_per_vb,
+                &utxo_snapshot,
+            )?;
             let fee_reserve = Amount::new(fee_estimate.fee_reserve_sat, CurrencyUnit::Sat)
                 .convert_to(unit)
                 .map_err(Error::AmountConversion)?;
@@ -1472,13 +1493,18 @@ mod tests {
         assert_eq!(page.items[1].derivation_index, 0);
     }
 
-    async fn fund_backend_wallet_transactions(backend: &CdkBdk, amounts_sat: &[u64]) -> Vec<Txid> {
+    async fn fund_backend_wallet_unconfirmed_transactions(
+        backend: &CdkBdk,
+        keychain: KeychainKind,
+        amounts_sat: &[u64],
+    ) -> Vec<Txid> {
         let mut wallet_with_db = backend.wallet_with_db.lock().await;
         let funding_script = wallet_with_db
             .wallet
-            .reveal_next_address(KeychainKind::External)
+            .reveal_next_address(keychain)
             .address
             .script_pubkey();
+        let existing_count = wallet_with_db.wallet.tx_graph().full_txs().count();
         let funding_transactions = amounts_sat
             .iter()
             .enumerate()
@@ -1488,7 +1514,8 @@ mod tests {
                 input: vec![TxIn {
                     previous_output: OutPoint::new(
                         Txid::all_zeros(),
-                        u32::try_from(index).expect("test transaction index fits in u32"),
+                        u32::try_from(existing_count + index)
+                            .expect("test transaction index fits in u32"),
                     ),
                     script_sig: Default::default(),
                     sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
@@ -1513,14 +1540,67 @@ mod tests {
         txids
     }
 
-    async fn fund_backend_wallet(backend: &CdkBdk, amount_sat: u64) {
+    async fn fund_backend_wallet_transactions(backend: &CdkBdk, amounts_sat: &[u64]) -> Vec<Txid> {
+        fund_backend_wallet_unconfirmed_transactions(backend, KeychainKind::External, amounts_sat)
+            .await
+    }
+
+    async fn fund_backend_wallet_unconfirmed(backend: &CdkBdk, amount_sat: u64) {
         fund_backend_wallet_transactions(backend, &[amount_sat]).await;
+    }
+
+    async fn fund_backend_wallet_confirmed_on_keychain(
+        backend: &CdkBdk,
+        keychain: KeychainKind,
+        amount_sat: u64,
+    ) -> Txid {
+        let mut wallet_with_db = backend.wallet_with_db.lock().await;
+        let funding_script = wallet_with_db
+            .wallet
+            .reveal_next_address(keychain)
+            .address
+            .script_pubkey();
+        let tip = wallet_with_db.wallet.latest_checkpoint().block_id();
+        let next_height = tip.height + 1;
+        let funding_tx = Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([0x11; 32]), next_height),
+                script_sig: Default::default(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: bdk_wallet::bitcoin::Amount::from_sat(amount_sat),
+                script_pubkey: funding_script,
+            }],
+        };
+        let txid = funding_tx.compute_txid();
+        let mut block = bdk_wallet::bitcoin::constants::genesis_block(Network::Regtest);
+        block.header.prev_blockhash = tip.hash;
+        block.header.nonce = next_height;
+        block.txdata = vec![funding_tx];
+        block.header.merkle_root = block.compute_merkle_root().expect("merkle root");
+        wallet_with_db
+            .wallet
+            .apply_block_connected_to(&block, next_height, tip)
+            .expect("apply confirmed funding block");
+        wallet_with_db
+            .persist()
+            .expect("persist confirmed funded wallet");
+
+        txid
+    }
+
+    async fn fund_backend_wallet(backend: &CdkBdk, amount_sat: u64) -> Txid {
+        fund_backend_wallet_confirmed_on_keychain(backend, KeychainKind::External, amount_sat).await
     }
 
     #[tokio::test]
     async fn wallet_info_reports_unconfirmed_funding() {
         let (backend, _tmp) = build_test_instance_with_tempdir(1).await;
-        fund_backend_wallet(&backend, 42_000).await;
+        fund_backend_wallet_unconfirmed(&backend, 42_000).await;
 
         let balance = backend.wallet_balance().await;
         assert_eq!(balance.untrusted_pending_sat, 42_000);
@@ -1575,7 +1655,7 @@ mod tests {
     #[tokio::test]
     async fn wallet_info_pairs_unconfirmed_incoming_output_with_quote_id() {
         let (backend, _tmp) = build_test_instance_with_tempdir(1).await;
-        fund_backend_wallet(&backend, 42_000).await;
+        fund_backend_wallet_unconfirmed(&backend, 42_000).await;
         let address = backend
             .wallet_addresses(0, 20)
             .await
@@ -2190,6 +2270,772 @@ mod tests {
         }
     }
 
+    const TEST_RECIPIENT_ADDR: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+
+    async fn create_test_send_intent(
+        backend: &CdkBdk,
+        address: &str,
+        amount_sat: u64,
+        max_fee_sat: u64,
+    ) -> crate::send::payment_intent::SendIntent<crate::send::payment_intent::state::Pending> {
+        crate::send::payment_intent::SendIntent::new(
+            &backend.storage,
+            QuoteId::UUID(Uuid::new_v4()).to_string(),
+            address.to_string(),
+            amount_sat,
+            max_fee_sat,
+            PaymentTier::Immediate,
+            PaymentMetadata::default(),
+        )
+        .await
+        .expect("create send intent")
+    }
+
+    async fn expect_single_broadcast_batch_tx(backend: &CdkBdk) -> Transaction {
+        use crate::send::batch_transaction::record::SendBatchState;
+
+        let batches = backend
+            .storage
+            .get_all_send_batches()
+            .await
+            .expect("list send batches");
+        assert_eq!(batches.len(), 1, "expected exactly one broadcast batch");
+        let SendBatchState::Broadcast { tx_bytes, .. } = &batches[0].state else {
+            panic!("expected Broadcast batch state");
+        };
+        bdk_wallet::bitcoin::consensus::deserialize(tx_bytes).expect("deserialize batch tx")
+    }
+
+    fn append_unconfirmed_spend(
+        wallet: &mut bdk_wallet::Wallet,
+        prev_outpoint: OutPoint,
+        keychain: KeychainKind,
+        value_sat: u64,
+        version: transaction::Version,
+        seen_at: u64,
+    ) -> OutPoint {
+        let script_pubkey = wallet.reveal_next_address(keychain).address.script_pubkey();
+        let tx = Transaction {
+            version,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: prev_outpoint,
+                script_sig: Default::default(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: bdk_wallet::bitcoin::Amount::from_sat(value_sat),
+                script_pubkey,
+            }],
+        };
+        let txid = tx.compute_txid();
+        wallet.apply_unconfirmed_txs([(tx, seen_at)]);
+        OutPoint::new(txid, 0)
+    }
+
+    async fn create_self_authored_change_chain(
+        backend: &CdkBdk,
+        confirmed_amount_sat: u64,
+        steps: usize,
+        step_spend_sat: u64,
+    ) -> OutPoint {
+        let confirmed_txid = fund_backend_wallet(backend, confirmed_amount_sat).await;
+        let mut prev_outpoint = OutPoint::new(confirmed_txid, 0);
+        let mut remaining_sat = confirmed_amount_sat;
+        let mut wallet_with_db = backend.wallet_with_db.lock().await;
+
+        for step in 1..=steps {
+            remaining_sat -= step_spend_sat;
+            prev_outpoint = append_unconfirmed_spend(
+                &mut wallet_with_db.wallet,
+                prev_outpoint,
+                KeychainKind::Internal,
+                remaining_sat,
+                transaction::Version::TWO,
+                step as u64,
+            );
+        }
+        wallet_with_db.persist().expect("persist change chain");
+        prev_outpoint
+    }
+
+    #[tokio::test]
+    async fn test_get_payment_quote_ignores_unconfirmed_untrusted_utxos() {
+        let (backend, _tmp) = build_test_instance_with_tempdir(5).await;
+        fund_backend_wallet_unconfirmed_transactions(&backend, KeychainKind::External, &[250_000])
+            .await;
+        fund_backend_wallet_unconfirmed_transactions(&backend, KeychainKind::Internal, &[350_000])
+            .await;
+
+        let (_quote_id, options) = onchain_options_for(10_000);
+        let err = backend
+            .get_payment_quote(&CurrencyUnit::Sat, options)
+            .await
+            .expect_err("untrusted unconfirmed outputs must not be spendable for quotes");
+
+        let cdk_common::payment::Error::Onchain(inner) = err else {
+            panic!("expected onchain error");
+        };
+        let backend_err = inner
+            .downcast_ref::<Error>()
+            .expect("expected cdk-bdk backend error");
+        assert!(matches!(backend_err, Error::NoSpendableUtxos));
+    }
+
+    #[tokio::test]
+    async fn test_get_payment_quote_samples_confirmed_utxos_past_unconfirmed_entries() {
+        let (backend, _tmp) = build_test_instance_with_tempdir(5).await;
+        let unconfirmed_amounts =
+            vec![10_000; backend.batch_config.fee_estimation.quote_max_input_count + 5];
+        fund_backend_wallet_unconfirmed_transactions(
+            &backend,
+            KeychainKind::External,
+            &unconfirmed_amounts,
+        )
+        .await;
+        fund_backend_wallet(&backend, 100_000).await;
+
+        let (_quote_id, options) = onchain_options_for(10_000);
+        backend
+            .get_payment_quote(&CurrencyUnit::Sat, options)
+            .await
+            .expect("confirmed output must remain selectable for fee estimation");
+    }
+
+    #[tokio::test]
+    async fn test_build_sign_broadcast_batch_excludes_untrusted_unconfirmed_utxos() {
+        let (backend, _tmp) = build_test_instance_with_tempdir(5).await;
+        let confirmed_txid = fund_backend_wallet(&backend, 50_000).await;
+        let untrusted_external_txid = fund_backend_wallet_unconfirmed_transactions(
+            &backend,
+            KeychainKind::External,
+            &[500_000],
+        )
+        .await[0];
+        let untrusted_internal_txid = fund_backend_wallet_unconfirmed_transactions(
+            &backend,
+            KeychainKind::Internal,
+            &[600_000],
+        )
+        .await[0];
+
+        // Verify all three outputs are visible in BDK's unspent set before
+        // batch construction so the test exercises CDK's spendability filter.
+        {
+            let wallet_with_db = backend.wallet_with_db.lock().await;
+            let unspent_txids: Vec<Txid> = wallet_with_db
+                .wallet
+                .list_unspent()
+                .map(|utxo| utxo.outpoint.txid)
+                .collect();
+            assert!(unspent_txids.contains(&confirmed_txid));
+            assert!(unspent_txids.contains(&untrusted_external_txid));
+            assert!(unspent_txids.contains(&untrusted_internal_txid));
+        }
+
+        let intent = create_test_send_intent(&backend, TEST_RECIPIENT_ADDR, 20_000, 10_000).await;
+
+        // Broadcast fails against the unreachable test Esplora URL after the
+        // signed batch transaction has been persisted.
+        let _ = backend.build_sign_broadcast_batch(vec![intent]).await;
+
+        let tx = expect_single_broadcast_batch_tx(&backend).await;
+        assert!(!tx.input.is_empty());
+        assert!(tx
+            .input
+            .iter()
+            .all(|input| input.previous_output.txid == confirmed_txid));
+        assert!(tx.input.iter().all(|input| {
+            input.previous_output.txid != untrusted_external_txid
+                && input.previous_output.txid != untrusted_internal_txid
+        }));
+    }
+
+    #[tokio::test]
+    async fn test_build_sign_broadcast_batch_rejects_wallet_with_only_untrusted_unconfirmed_utxos()
+    {
+        use crate::send::payment_intent::record::SendIntentState;
+
+        let (backend, _tmp) = build_test_instance_with_tempdir(5).await;
+        fund_backend_wallet_unconfirmed_transactions(&backend, KeychainKind::External, &[500_000])
+            .await;
+
+        let intent = create_test_send_intent(&backend, TEST_RECIPIENT_ADDR, 20_000, 10_000).await;
+        let intent_id = intent.intent_id;
+
+        let err = backend
+            .build_sign_broadcast_batch(vec![intent])
+            .await
+            .expect_err("batch must fail when no trusted spendable UTXOs exist");
+        assert!(matches!(err, Error::Wallet(_)));
+        assert!(backend
+            .storage
+            .get_all_send_batches()
+            .await
+            .expect("list send batches")
+            .is_empty());
+
+        let stored = backend
+            .storage
+            .get_send_intent(&intent_id)
+            .await
+            .expect("load intent")
+            .expect("intent exists");
+        assert!(matches!(stored.state, SendIntentState::Failed { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_wallet_authored_unconfirmed_change_is_spendable_up_to_ancestor_limit() {
+        use crate::send::MAX_UNCONFIRMED_ANCESTORS;
+
+        let (backend, _tmp) = build_test_instance_with_tempdir(5).await;
+        let confirmed_txid = fund_backend_wallet(&backend, 500_000).await;
+
+        let mut prev_outpoint = OutPoint::new(confirmed_txid, 0);
+        let mut remaining_sat = 500_000_u64;
+
+        for step in 1..=MAX_UNCONFIRMED_ANCESTORS + 1 {
+            remaining_sat -= 10_000;
+            let mut wallet_with_db = backend.wallet_with_db.lock().await;
+            prev_outpoint = append_unconfirmed_spend(
+                &mut wallet_with_db.wallet,
+                prev_outpoint,
+                KeychainKind::Internal,
+                remaining_sat,
+                transaction::Version::TWO,
+                step as u64,
+            );
+            wallet_with_db.persist().expect("persist change tx");
+
+            let utxo = wallet_with_db
+                .wallet
+                .list_unspent()
+                .find(|candidate| candidate.outpoint == prev_outpoint)
+                .expect("change output should be unspent");
+            assert_eq!(
+                crate::send::is_trusted_spendable_utxo(&wallet_with_db.wallet, &utxo),
+                step <= MAX_UNCONFIRMED_ANCESTORS,
+                "unexpected trust result at ancestor depth {step}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_multi_branch_ancestor_union_enforces_limit_in_quote_and_batch() {
+        use crate::send::payment_intent::record::SendIntentState;
+        use crate::send::MAX_UNCONFIRMED_ANCESTORS;
+
+        let (backend, _tmp) = build_test_instance_with_tempdir(5).await;
+        let branch_depth = (MAX_UNCONFIRMED_ANCESTORS / 2) + 1;
+        // Two independent branches each below MAX_UNCONFIRMED_ANCESTORS (11 <= 20),
+        // but combining both produces 22 > 20 distinct unconfirmed ancestors.
+        // Each branch ends with 50_000 - 11*1_000 = 39_000 sats.
+        create_self_authored_change_chain(&backend, 50_000, branch_depth, 1_000).await;
+        create_self_authored_change_chain(&backend, 50_000, branch_depth, 1_000).await;
+
+        // A 60_000 sat withdrawal requires both branches (> 39_000 sats each)
+        // and must be rejected by both fee estimation and batch construction.
+        let (_quote_id, options) = onchain_options_for(60_000);
+        assert!(
+            backend
+                .get_payment_quote(&CurrencyUnit::Sat, options)
+                .await
+                .is_err(),
+            "quote must reject multi-branch selection exceeding combined ancestor limit"
+        );
+
+        let intent = create_test_send_intent(&backend, TEST_RECIPIENT_ADDR, 60_000, 10_000).await;
+        let intent_id = intent.intent_id;
+
+        assert!(
+            backend
+                .build_sign_broadcast_batch(vec![intent])
+                .await
+                .is_err(),
+            "batch construction must reject multi-branch selection exceeding combined ancestor limit"
+        );
+        assert!(backend
+            .storage
+            .get_all_send_batches()
+            .await
+            .expect("list batches")
+            .is_empty());
+        let stored = backend
+            .storage
+            .get_send_intent(&intent_id)
+            .await
+            .expect("load intent")
+            .expect("intent exists");
+        assert!(matches!(stored.state, SendIntentState::Failed { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_get_payment_quote_prioritizes_confirmed_utxos_over_unconfirmed_change() {
+        let make_config = || BatchConfig {
+            fee_estimation: FeeEstimationConfig {
+                quote_max_input_count: 1,
+                ..FeeEstimationConfig::default()
+            },
+            ..BatchConfig::default()
+        };
+
+        // Reference wallet containing only the large pending output (200_000 sats)
+        // proves that the pending output alone funds the 50_000-sat withdrawal
+        // with a change output (higher fee).
+        let (pending_only, _tmp_pending) =
+            build_test_instance_with_config(5, Some(make_config()), 60)
+                .await
+                .expect("build pending-only CdkBdk instance");
+        create_self_authored_change_chain(&pending_only, 210_000, 1, 10_000).await;
+        let (_quote_id, pending_options) = onchain_options_for(50_000);
+        let pending_only_quote = pending_only
+            .get_payment_quote(&CurrencyUnit::Sat, pending_options)
+            .await
+            .expect("200_000-sat pending output must fund 50_000-sat quote on its own");
+
+        // Primary wallet: place the 200_000-sat unconfirmed internal output
+        // (index 0) ahead of a 50_250-sat confirmed internal output (index 1).
+        // The confirmed output yields a changeless tx with strictly lower fee.
+        let (backend, _tmp) = build_test_instance_with_config(5, Some(make_config()), 60)
+            .await
+            .expect("build CdkBdk test instance");
+        let pending_op = create_self_authored_change_chain(&backend, 210_000, 1, 10_000).await;
+        let confirmed_txid =
+            fund_backend_wallet_confirmed_on_keychain(&backend, KeychainKind::Internal, 50_250)
+                .await;
+
+        {
+            let wallet_with_db = backend.wallet_with_db.lock().await;
+            let unspent: Vec<_> = wallet_with_db.wallet.list_unspent().collect();
+            assert_eq!(unspent.len(), 2);
+            assert_eq!(unspent[0].outpoint, pending_op);
+            assert!(!unspent[0].chain_position.is_confirmed());
+            assert_eq!(unspent[1].outpoint.txid, confirmed_txid);
+            assert!(unspent[1].chain_position.is_confirmed());
+        }
+
+        let (_quote_id, options) = onchain_options_for(50_000);
+        let quote = backend
+            .get_payment_quote(&CurrencyUnit::Sat, options)
+            .await
+            .expect("confirmed UTXO must be selected within the 1-input sample cap");
+        assert!(
+            quote.fee < pending_only_quote.fee,
+            "1-input quote must select the changeless confirmed UTXO ({:?}) rather than the pending change output ({:?})",
+            quote.fee,
+            pending_only_quote.fee
+        );
+    }
+
+    #[tokio::test]
+    async fn test_shallow_eligible_pending_fallback_in_quote_and_batch() {
+        use crate::send::MAX_UNCONFIRMED_ANCESTORS;
+
+        let (backend, _tmp) = build_test_instance_with_tempdir(5).await;
+        let branch_depth = (MAX_UNCONFIRMED_ANCESTORS / 2) + 1;
+        // Two independent 11-ancestor outputs of 20_000 sats each (40_000 total)
+        // plus one shallow 1-ancestor 100_000-sat output.
+        let deep_a = create_self_authored_change_chain(&backend, 31_000, branch_depth, 1_000).await;
+        let deep_b = create_self_authored_change_chain(&backend, 31_000, branch_depth, 1_000).await;
+        let shallow = create_self_authored_change_chain(&backend, 110_000, 1, 10_000).await;
+
+        let (_quote_id, options) = onchain_options_for(30_000);
+        backend
+            .get_payment_quote(&CurrencyUnit::Sat, options)
+            .await
+            .expect("quote must find an ancestor-valid selection via the shallow eligible output");
+
+        // When the shallow fallback exceeds the intent fee budget, the returned
+        // error and stored failure reason must report the fee budget failure
+        // rather than the later confirmed-only insufficient-funds error.
+        let over_budget_intent =
+            create_test_send_intent(&backend, TEST_RECIPIENT_ADDR, 39_600, 1).await;
+        let over_budget_id = over_budget_intent.intent_id;
+        let err = backend
+            .build_sign_broadcast_batch(vec![over_budget_intent])
+            .await
+            .expect_err("over-budget shallow fallback must fail");
+        assert!(
+            matches!(err, Error::BatchFeeTooHigh { .. }),
+            "expected BatchFeeTooHigh, got {err:?}"
+        );
+        let stored = backend
+            .storage
+            .get_send_intent(&over_budget_id)
+            .await
+            .expect("load failed intent")
+            .expect("intent exists");
+        assert!(matches!(
+            stored.state,
+            crate::send::payment_intent::record::SendIntentState::Failed { ref reason, .. }
+                if reason.to_lowercase().contains("fee")
+        ));
+
+        // 39_600 sats forms a deterministic BnB exact match with deep_a + deep_b
+        // (22 > 20 ancestors), exercising batch fallback onto `shallow`.
+        let intent = create_test_send_intent(&backend, TEST_RECIPIENT_ADDR, 39_600, 10_000).await;
+        let _ = backend.build_sign_broadcast_batch(vec![intent]).await;
+
+        let tx = expect_single_broadcast_batch_tx(&backend).await;
+        let selected: Vec<OutPoint> = tx.input.iter().map(|i| i.previous_output).collect();
+        assert!(
+            selected.contains(&shallow),
+            "fallback batch must spend the shallow eligible output"
+        );
+        assert!(
+            !(selected.contains(&deep_a) && selected.contains(&deep_b)),
+            "fallback batch must not combine both deep branches"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_confirmed_only_retry_when_largest_inputs_exceed_ancestor_limit() {
+        let (backend, _tmp) = build_test_instance_with_tempdir(5).await;
+        // Both the exact match and largest-first pick two independent 20k
+        // outputs with 22 ancestors. Three smaller confirmed coins suffice.
+        for _ in 0..2 {
+            create_self_authored_change_chain(&backend, 31_000, 11, 1_000).await;
+        }
+        let mut confirmed = Vec::new();
+        for _ in 0..3 {
+            confirmed.push(fund_backend_wallet(&backend, 15_000).await);
+        }
+        let intent = create_test_send_intent(&backend, TEST_RECIPIENT_ADDR, 39_600, 1_000).await;
+        let _ = backend.build_sign_broadcast_batch(vec![intent]).await;
+        let tx = expect_single_broadcast_batch_tx(&backend).await;
+        assert_eq!(tx.input.len(), 3);
+        assert!(tx
+            .input
+            .iter()
+            .all(|input| confirmed.contains(&input.previous_output.txid)));
+    }
+
+    #[tokio::test]
+    async fn test_batch_discarded_psbt_releases_change_index() {
+        use crate::send::MAX_UNCONFIRMED_ANCESTORS;
+
+        for pay_next_internal in [false, true] {
+            let (backend, _tmp) = build_test_instance_with_tempdir(5).await;
+            let branch_depth = (MAX_UNCONFIRMED_ANCESTORS / 2) + 1;
+            create_self_authored_change_chain(&backend, 50_000, branch_depth, 1_000).await;
+            create_self_authored_change_chain(&backend, 50_000, branch_depth, 1_000).await;
+
+            let (revealed_before, target_addr) = {
+                let wallet_with_db = backend.wallet_with_db.lock().await;
+                let revealed = wallet_with_db
+                    .wallet
+                    .derivation_index(KeychainKind::Internal)
+                    .expect("revealed internal index before batch");
+                let addr = if pay_next_internal {
+                    wallet_with_db
+                        .wallet
+                        .peek_address(KeychainKind::Internal, revealed + 1)
+                        .address
+                        .to_string()
+                } else {
+                    TEST_RECIPIENT_ADDR.to_string()
+                };
+                (revealed, addr)
+            };
+
+            let rejected_intent =
+                create_test_send_intent(&backend, &target_addr, 60_000, 10_000).await;
+            assert!(
+                backend
+                    .build_sign_broadcast_batch(vec![rejected_intent])
+                    .await
+                    .is_err(),
+                "over-limit multi-branch batch without valid fallback must fail"
+            );
+
+            {
+                let wallet_with_db = backend.wallet_with_db.lock().await;
+                assert!(
+                    !wallet_with_db
+                        .wallet
+                        .spk_index()
+                        .is_used(KeychainKind::Internal, revealed_before + 1),
+                    "discarded PSBT change index must be unmarked unused (pay_next_internal={pay_next_internal})"
+                );
+            }
+
+            // Subsequent batch with confirmed funds must reuse `revealed_before + 1`.
+            fund_backend_wallet(&backend, 100_000).await;
+            let accepted_intent =
+                create_test_send_intent(&backend, TEST_RECIPIENT_ADDR, 20_000, 10_000).await;
+            let _ = backend
+                .build_sign_broadcast_batch(vec![accepted_intent])
+                .await;
+            let _ = expect_single_broadcast_batch_tx(&backend).await;
+
+            let revealed_after = {
+                let wallet_with_db = backend.wallet_with_db.lock().await;
+                wallet_with_db
+                    .wallet
+                    .derivation_index(KeychainKind::Internal)
+                    .expect("revealed internal index after batch")
+            };
+            assert_eq!(revealed_after, revealed_before + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_unconfirmed_v3_internal_change_is_excluded_consistently() {
+        let (backend, _tmp) = build_test_instance_with_tempdir(5).await;
+        let confirmed_txid = fund_backend_wallet(&backend, 150_000).await;
+
+        {
+            let mut wallet_with_db = backend.wallet_with_db.lock().await;
+            append_unconfirmed_spend(
+                &mut wallet_with_db.wallet,
+                OutPoint::new(confirmed_txid, 0),
+                KeychainKind::Internal,
+                140_000,
+                transaction::Version(3),
+                1,
+            );
+            wallet_with_db.persist().expect("persist v3 change tx");
+        }
+
+        let balance = backend.wallet_balance().await;
+        assert_eq!(balance.trusted_pending_sat, 0);
+        assert_eq!(balance.untrusted_pending_sat, 140_000);
+
+        let (_quote_id, options) = onchain_options_for(50_000);
+        assert!(
+            backend
+                .get_payment_quote(&CurrencyUnit::Sat, options)
+                .await
+                .is_err(),
+            "quote must reject wallet with only unconfirmed v3 internal change"
+        );
+
+        let intent = create_test_send_intent(&backend, TEST_RECIPIENT_ADDR, 50_000, 10_000).await;
+        assert!(
+            backend
+                .build_sign_broadcast_batch(vec![intent])
+                .await
+                .is_err(),
+            "batch must also reject unconfirmed v3 internal change"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_largest_first_retry_uses_cheaper_eligible_change() {
+        use crate::send::MAX_UNCONFIRMED_ANCESTORS;
+
+        let (backend, _tmp) = build_test_instance_with_tempdir(5).await;
+        let branch_depth = (MAX_UNCONFIRMED_ANCESTORS / 2) + 1;
+
+        // 14 small confirmed outputs (3_000 sats each = 42_000 total; spending
+        // all 14 costs ~2_049 sats at 2 sat/vB, exceeding max_fee = 1_000).
+        for _ in 0..14 {
+            fund_backend_wallet(&backend, 3_000).await;
+        }
+        create_self_authored_change_chain(&backend, 31_000, branch_depth, 1_000).await;
+        create_self_authored_change_chain(&backend, 31_000, branch_depth, 1_000).await;
+        let shallow = create_self_authored_change_chain(&backend, 110_000, 1, 10_000).await;
+
+        let intent = create_test_send_intent(&backend, TEST_RECIPIENT_ADDR, 39_600, 1_000).await;
+        let _ = backend.build_sign_broadcast_batch(vec![intent]).await;
+        let tx = expect_single_broadcast_batch_tx(&backend).await;
+        assert!(tx.input.iter().any(|i| i.previous_output == shallow));
+    }
+
+    #[tokio::test]
+    async fn test_batch_over_budget_initial_selection_falls_back_to_cheaper_confirmed_utxo() {
+        let batch_config = BatchConfig {
+            fee_estimation: FeeEstimationConfig {
+                quote_max_input_count: 1,
+                ..FeeEstimationConfig::default()
+            },
+            ..BatchConfig::default()
+        };
+        let (backend, _tmp) = build_test_instance_with_config(5, Some(batch_config), 60)
+            .await
+            .expect("build CdkBdk test instance");
+
+        // 1 large confirmed UTXO + 14 small eligible 1-ancestor change outputs
+        // (total 42_000 sats). For a 39_970-sat payment at 2 sat/vB, BnB picks
+        // the 14 small change outputs (fee ~2_030 > max_fee 1_000) even though
+        // the single confirmed UTXO fits well within the 1_000-sat fee budget.
+        let confirmed_txid = fund_backend_wallet(&backend, 100_000).await;
+        for _ in 0..14 {
+            create_self_authored_change_chain(&backend, 4_000, 1, 1_000).await;
+        }
+
+        let (_quote_id, options) = onchain_options_for(39_970);
+        let quote = backend
+            .get_payment_quote(&CurrencyUnit::Sat, options)
+            .await
+            .expect("quote should succeed using the confirmed UTXO");
+        assert!(quote.fee.value() <= 1_000);
+
+        let intent = create_test_send_intent(&backend, TEST_RECIPIENT_ADDR, 39_970, 1_000).await;
+        let _ = backend.build_sign_broadcast_batch(vec![intent]).await;
+        let tx = expect_single_broadcast_batch_tx(&backend).await;
+        assert_eq!(tx.input.len(), 1);
+        assert_eq!(tx.input[0].previous_output.txid, confirmed_txid);
+    }
+
+    #[tokio::test]
+    async fn test_immature_coinbase_output_is_excluded_from_quotes_until_mature() {
+        let (backend, _tmp) = build_test_instance_with_tempdir(5).await;
+
+        let apply_block =
+            |wallet: &mut bdk_wallet::PersistedWallet<bdk_wallet::rusqlite::Connection>,
+             txs: Vec<Transaction>| {
+                let tip = wallet.latest_checkpoint().block_id();
+                let next_height = tip.height + 1;
+                let mut block = bdk_wallet::bitcoin::constants::genesis_block(Network::Regtest);
+                block.header.prev_blockhash = tip.hash;
+                block.header.nonce = next_height;
+                block.txdata = txs;
+                if let Some(root) = block.compute_merkle_root() {
+                    block.header.merkle_root = root;
+                }
+                wallet
+                    .apply_block_connected_to(&block, next_height, tip)
+                    .expect("apply block");
+            };
+
+        let coinbase_txid = {
+            let mut wallet_with_db = backend.wallet_with_db.lock().await;
+            let script_pubkey = wallet_with_db
+                .wallet
+                .reveal_next_address(KeychainKind::External)
+                .address
+                .script_pubkey();
+            let coinbase_tx = Transaction {
+                version: transaction::Version::TWO,
+                lock_time: absolute::LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: OutPoint::null(),
+                    script_sig: Default::default(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                }],
+                output: vec![TxOut {
+                    value: bdk_wallet::bitcoin::Amount::from_sat(100_000),
+                    script_pubkey,
+                }],
+            };
+            assert!(coinbase_tx.is_coinbase());
+            let txid = coinbase_tx.compute_txid();
+            apply_block(&mut wallet_with_db.wallet, vec![coinbase_tx]);
+            wallet_with_db.persist().expect("persist coinbase block");
+            txid
+        };
+
+        // Immature at 1 and 99 confirmations -> excluded by balance and quotes.
+        let balance = backend.wallet_balance().await;
+        assert_eq!(balance.immature_sat, 100_000);
+        assert_eq!(balance.trusted_spendable_sat, 0);
+        for extra_blocks in [0_u32, 98] {
+            if extra_blocks > 0 {
+                let mut wallet_with_db = backend.wallet_with_db.lock().await;
+                for _ in 0..extra_blocks {
+                    apply_block(&mut wallet_with_db.wallet, Vec::new());
+                }
+                wallet_with_db.persist().expect("persist blocks");
+            }
+            let (_quote_id, options) = onchain_options_for(10_000);
+            let cdk_common::payment::Error::Onchain(inner) = backend
+                .get_payment_quote(&CurrencyUnit::Sat, options)
+                .await
+                .expect_err("immature coinbase output must not be eligible for quotes")
+            else {
+                panic!("expected onchain error");
+            };
+            assert!(matches!(
+                inner.downcast_ref::<Error>(),
+                Some(Error::NoSpendableUtxos)
+            ));
+        }
+
+        // Mature at 100 confirmations -> quote and batch succeed.
+        {
+            let mut wallet_with_db = backend.wallet_with_db.lock().await;
+            apply_block(&mut wallet_with_db.wallet, Vec::new());
+            wallet_with_db.persist().expect("persist 100th conf");
+        }
+        let (_quote_id, options) = onchain_options_for(10_000);
+        backend
+            .get_payment_quote(&CurrencyUnit::Sat, options)
+            .await
+            .expect("mature coinbase output at 100 confirmations must be eligible");
+
+        let intent = create_test_send_intent(&backend, TEST_RECIPIENT_ADDR, 10_000, 10_000).await;
+        let _ = backend.build_sign_broadcast_batch(vec![intent]).await;
+        let tx = expect_single_broadcast_batch_tx(&backend).await;
+        assert_eq!(tx.input.len(), 1);
+        assert_eq!(tx.input[0].previous_output.txid, coinbase_txid);
+    }
+
+    #[tokio::test]
+    async fn test_get_payment_quote_falls_back_to_eligible_pending_when_confirmed_sample_insufficient(
+    ) {
+        let batch_config = BatchConfig {
+            fee_estimation: FeeEstimationConfig {
+                quote_max_input_count: 1,
+                ..FeeEstimationConfig::default()
+            },
+            ..BatchConfig::default()
+        };
+        let (backend, _tmp) = build_test_instance_with_config(5, Some(batch_config), 60)
+            .await
+            .expect("build CdkBdk test instance");
+
+        // Two small confirmed outputs fill the 1-input confirmed cap, while
+        // a larger eligible unconfirmed change output funds the payment.
+        fund_backend_wallet(&backend, 5_000).await;
+        fund_backend_wallet(&backend, 5_000).await;
+        create_self_authored_change_chain(&backend, 120_000, 1, 10_000).await;
+
+        let (_quote_id, options) = onchain_options_for(50_000);
+        backend
+            .get_payment_quote(&CurrencyUnit::Sat, options)
+            .await
+            .expect(
+                "quote must retry with eligible pending outputs when confirmed sample cannot fund",
+            );
+    }
+
+    #[tokio::test]
+    async fn test_wallet_balance_aligns_trusted_spendable_with_outgoing_policy() {
+        use crate::send::MAX_UNCONFIRMED_ANCESTORS;
+
+        let (backend, _tmp) = build_test_instance_with_tempdir(5).await;
+
+        // 1. Ineligible pending internal output (missing wallet-owned inputs) -> untrusted_pending.
+        fund_backend_wallet_unconfirmed_transactions(&backend, KeychainKind::Internal, &[30_000])
+            .await;
+
+        // 2. Pending wallet change exceeding MAX_UNCONFIRMED_ANCESTORS -> untrusted_pending.
+        let steps = MAX_UNCONFIRMED_ANCESTORS + 1;
+        let over_limit_remaining = 500_000 - (steps as u64) * 10_000;
+        create_self_authored_change_chain(&backend, 500_000, steps, 10_000).await;
+
+        // 3. One confirmed UTXO + one eligible pending wallet change output.
+        let eligible_remaining = 100_000 - 10_000;
+        create_self_authored_change_chain(&backend, 100_000, 1, 10_000).await;
+        fund_backend_wallet(&backend, 75_000).await;
+
+        let balance = backend.wallet_balance().await;
+        assert_eq!(balance.confirmed_sat, 75_000);
+        assert_eq!(balance.trusted_pending_sat, eligible_remaining);
+        assert_eq!(balance.untrusted_pending_sat, 30_000 + over_limit_remaining);
+        assert_eq!(balance.trusted_spendable_sat, 75_000 + eligible_remaining);
+        assert_eq!(
+            balance.total_sat,
+            balance.confirmed_sat
+                + balance.trusted_pending_sat
+                + balance.untrusted_pending_sat
+                + balance.immature_sat
+        );
+    }
+
     #[tokio::test]
     async fn test_get_payment_quote_rejects_empty_wallet() {
         let backend = build_test_instance(5).await;
@@ -2208,6 +3054,194 @@ mod tests {
             .downcast_ref::<Error>()
             .expect("expected cdk-bdk backend error");
         assert!(matches!(backend_err, Error::NoSpendableUtxos));
+    }
+
+    #[tokio::test]
+    async fn test_quote_utxo_snapshot_bounds_collection_and_handles_edge_cases() {
+        // 1. Multi-tier quote with bounded confirmed sample (3 tiers, 10 confirmed UTXOs, cap=3).
+        let batch_config = BatchConfig {
+            fee_options: vec![
+                PaymentTier::Immediate,
+                PaymentTier::Standard,
+                PaymentTier::Economy,
+            ],
+            fee_estimation: FeeEstimationConfig {
+                quote_max_input_count: 3,
+                ..FeeEstimationConfig::default()
+            },
+            ..BatchConfig::default()
+        };
+        let (backend, _tmp) = build_test_instance_with_config(5, Some(batch_config), 60)
+            .await
+            .expect("build CdkBdk test instance");
+        for _ in 0..10 {
+            fund_backend_wallet(&backend, 50_000).await;
+        }
+        let snapshot = backend
+            .collect_quote_utxo_snapshot()
+            .await
+            .expect("collect quote snapshot");
+        assert_eq!(snapshot.confirmed.len(), 3);
+
+        let (_quote_id, options) = onchain_options_for(20_000);
+        let quote = backend
+            .get_payment_quote(&CurrencyUnit::Sat, options)
+            .await
+            .expect("multi-tier quote succeeds using shared snapshot");
+        assert_eq!(quote.fee_options.as_ref().map(Vec::len), Some(3));
+
+        // 2. An ineligible internal output preceding eligible change must not
+        //    crowd out the eligible change when `quote_max_input_count = 1`.
+        let cap1_config = BatchConfig {
+            fee_estimation: FeeEstimationConfig {
+                quote_max_input_count: 1,
+                ..FeeEstimationConfig::default()
+            },
+            ..BatchConfig::default()
+        };
+        let (pending_backend, _tmp_p) = build_test_instance_with_config(5, Some(cap1_config), 60)
+            .await
+            .expect("build cap-1 backend");
+        fund_backend_wallet_unconfirmed_transactions(
+            &pending_backend,
+            KeychainKind::Internal,
+            &[80_000],
+        )
+        .await;
+        create_self_authored_change_chain(&pending_backend, 90_000, 1, 10_000).await;
+        let (_quote_id, options) = onchain_options_for(20_000);
+        pending_backend
+            .get_payment_quote(&CurrencyUnit::Sat, options)
+            .await
+            .expect("ineligible internal output must not crowd out eligible change");
+
+        // 3. Extreme `quote_max_input_count` values must not overflow buffer capacity.
+        let max_config = BatchConfig {
+            fee_estimation: FeeEstimationConfig {
+                quote_max_input_count: usize::MAX,
+                ..FeeEstimationConfig::default()
+            },
+            ..BatchConfig::default()
+        };
+        let (max_backend, _tmp_m) = build_test_instance_with_config(5, Some(max_config), 60)
+            .await
+            .expect("build usize::MAX cap backend");
+        fund_backend_wallet(&max_backend, 50_000).await;
+        let (_quote_id, options) = onchain_options_for(10_000);
+        max_backend
+            .get_payment_quote(&CurrencyUnit::Sat, options)
+            .await
+            .expect("usize::MAX quote_max_input_count must not overflow capacity");
+    }
+
+    #[tokio::test]
+    async fn test_shared_ancestor_multi_input_selection_within_deduplicated_limit() {
+        use crate::send::MAX_UNCONFIRMED_ANCESTORS;
+
+        // Build a shared unconfirmed trunk of 10 txs ending in a tx with TWO
+        // internal change outputs (25_000 sats each), then extend each branch
+        // by 5 more unconfirmed txs -> each leaf has 15 ancestors (naive sum
+        // 30 > 20), but their deduplicated union is 10 + 5 + 5 = 20 <= 20.
+        let (backend, _tmp) = build_test_instance_with_tempdir(5).await;
+        let trunk_leaf = create_self_authored_change_chain(&backend, 120_000, 9, 1_000).await;
+
+        let (mut branch_a, mut branch_b) = {
+            let mut wallet_with_db = backend.wallet_with_db.lock().await;
+            let script_a = wallet_with_db
+                .wallet
+                .reveal_next_address(KeychainKind::Internal)
+                .address
+                .script_pubkey();
+            let script_b = wallet_with_db
+                .wallet
+                .reveal_next_address(KeychainKind::Internal)
+                .address
+                .script_pubkey();
+            let split_tx = Transaction {
+                version: transaction::Version::TWO,
+                lock_time: absolute::LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: trunk_leaf,
+                    script_sig: Default::default(),
+                    sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                    witness: Witness::new(),
+                }],
+                output: vec![
+                    TxOut {
+                        value: bdk_wallet::bitcoin::Amount::from_sat(50_000),
+                        script_pubkey: script_a,
+                    },
+                    TxOut {
+                        value: bdk_wallet::bitcoin::Amount::from_sat(50_000),
+                        script_pubkey: script_b,
+                    },
+                ],
+            };
+            let split_txid = split_tx.compute_txid();
+            wallet_with_db
+                .wallet
+                .apply_unconfirmed_txs([(split_tx, 1_700_000_050)]);
+            wallet_with_db.persist().expect("persist split tx");
+            (OutPoint::new(split_txid, 0), OutPoint::new(split_txid, 1))
+        };
+
+        let mut val_a = 50_000_u64;
+        let mut val_b = 50_000_u64;
+        {
+            let mut wallet_with_db = backend.wallet_with_db.lock().await;
+            for step in 1..=5_u64 {
+                val_a -= 1_000;
+                val_b -= 1_000;
+                branch_a = append_unconfirmed_spend(
+                    &mut wallet_with_db.wallet,
+                    branch_a,
+                    KeychainKind::Internal,
+                    val_a,
+                    transaction::Version::TWO,
+                    100 + step,
+                );
+                branch_b = append_unconfirmed_spend(
+                    &mut wallet_with_db.wallet,
+                    branch_b,
+                    KeychainKind::Internal,
+                    val_b,
+                    transaction::Version::TWO,
+                    200 + step,
+                );
+            }
+            wallet_with_db.persist().expect("persist branches");
+
+            let mut index = crate::send::TrustedUtxoIndex::from_wallet(&wallet_with_db.wallet);
+            let ancestors_a = index
+                .unconfirmed_ancestors_for_tx(&wallet_with_db.wallet, branch_a.txid)
+                .unwrap()
+                .clone();
+            let ancestors_b = index
+                .unconfirmed_ancestors_for_tx(&wallet_with_db.wallet, branch_b.txid)
+                .unwrap()
+                .clone();
+            assert_eq!(ancestors_a.len(), 15);
+            assert_eq!(ancestors_b.len(), 15);
+            assert!(ancestors_a.len() + ancestors_b.len() > MAX_UNCONFIRMED_ANCESTORS);
+            assert_eq!(
+                ancestors_a.union(&ancestors_b).count(),
+                MAX_UNCONFIRMED_ANCESTORS
+            );
+        }
+
+        // 70_000 sats requires BOTH 45_000-sat leaves and must succeed in both
+        // quote and batch construction because their deduplicated union is 20.
+        let (_quote_id, options) = onchain_options_for(70_000);
+        backend
+            .get_payment_quote(&CurrencyUnit::Sat, options)
+            .await
+            .expect("quote must accept shared-ancestor leaves within deduplicated limit");
+
+        let intent = create_test_send_intent(&backend, TEST_RECIPIENT_ADDR, 70_000, 10_000).await;
+        let _ = backend.build_sign_broadcast_batch(vec![intent]).await;
+        let tx = expect_single_broadcast_batch_tx(&backend).await;
+        let inputs: Vec<OutPoint> = tx.input.iter().map(|i| i.previous_output).collect();
+        assert!(inputs.contains(&branch_a) && inputs.contains(&branch_b));
     }
 
     #[tokio::test]
