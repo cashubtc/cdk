@@ -42,7 +42,7 @@ mod tests;
 ///   adds output blinded messages, and persists saga state for crash recovery
 /// - **Signing (sign_outputs)**: Non-transactional cryptographic operation
 /// - **TX2 (finalize)**: Atomically adds signatures to outputs, marks inputs as spent,
-///   and deletes saga state (best-effort, will be cleaned up on recovery if this fails)
+///   records the completed operation, and deletes saga state
 ///
 /// Saga state persistence is atomic with swap state changes, ensuring consistency
 /// for crash recovery scenarios.
@@ -348,22 +348,25 @@ impl SwapSaga<'_, Signed> {
     /// Within a single database transaction:
     /// 1. Adds the blind signatures to the output blinded messages
     /// 2. Updates input proof states from Pending to Spent
-    /// 3. Deletes saga state (best-effort, won't fail swap if this fails)
-    /// 4. Publishes proof state changes via pubsub
-    /// 5. Clears all registered compensations (swap successfully completed)
+    /// 3. Records the completed operation
+    /// 4. Deletes saga state
+    ///
+    /// Then, outside that transaction:
+    /// 5. Publishes proof state changes via pubsub
+    /// 6. Clears all registered compensations (swap successfully completed)
     ///
     /// # Failure Handling
     ///
     /// If finalization fails, all registered compensations are executed to roll back
     /// the setup transaction, removing both input proofs and output blinded messages.
-    /// The signatures are not persisted, so they are lost.
+    /// The signatures are not persisted, so they are lost. A refused saga deletion
+    /// takes that path too, because a backend that aborts a transaction on its first
+    /// failed statement saves none of the earlier steps either.
     ///
     /// # Success
     ///
     /// On success, compensations are cleared and the swap is complete. The client
-    /// can now use the returned signatures to construct valid proofs. If saga state
-    /// deletion fails, a warning is logged but the swap still succeeds (orphaned
-    /// saga state will be cleaned up on next recovery).
+    /// can now use the returned signatures to construct valid proofs.
     ///
     /// # Errors
     ///
@@ -441,15 +444,10 @@ impl SwapSaga<'_, Signed> {
             return Err(err.into());
         }
 
-        // Delete saga - swap completed successfully (best-effort, atomic with TX2)
-        // Don't fail the swap if saga deletion fails - orphaned saga will be
-        // cleaned up on next recovery
-        if let Err(e) = tx.delete_saga(&self.operation_id).await {
-            tracing::warn!(
-                "Failed to delete saga in finalize (will be cleaned up on recovery): {}",
-                e
-            );
-            // Don't rollback - swap succeeded, orphaned saga is harmless
+        if let Err(err) = tx.delete_saga(&self.operation_id).await {
+            tx.rollback().await?;
+            self.compensate_all().await?;
+            return Err(err.into());
         }
 
         tx.commit().await?;

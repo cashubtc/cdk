@@ -91,17 +91,20 @@ pub(crate) fn take_fail_for(operation: &str) -> bool {
 /// }
 /// ```
 pub async fn create_test_mint() -> Result<Arc<Mint>, Error> {
-    create_test_mint_with_signatory(|signatory| signatory).await
+    let db = Arc::new(cdk_sqlite::mint::memory::empty().await?);
+    create_test_mint_with(db, |signatory| signatory).await
 }
 
-/// Like [`create_test_mint`], but passes the mint's signatory through `wrap`
-/// before building, so a test can intercept signatory calls.
-pub async fn create_test_mint_with_signatory<F>(wrap: F) -> Result<Arc<Mint>, Error>
+/// Like [`create_test_mint`], but takes the database it builds on, and passes the
+/// mint's signatory through `wrap` before building, so a test can supply a store
+/// it can reach from a second connection or intercept signatory calls.
+pub async fn create_test_mint_with<F>(
+    db: Arc<cdk_sqlite::MintSqliteDatabase>,
+    wrap: F,
+) -> Result<Arc<Mint>, Error>
 where
     F: FnOnce(Arc<dyn Signatory + Send + Sync>) -> Arc<dyn Signatory + Send + Sync>,
 {
-    let db = Arc::new(cdk_sqlite::mint::memory::empty().await?);
-
     let mut mint_builder = MintBuilder::new(db.clone());
 
     let fee_reserve = FeeReserve {

@@ -1,7 +1,9 @@
 //! Unit tests for the swap saga implementation
 //!
-//! These tests verify the swap saga pattern using in-memory mints and databases,
-//! without requiring external dependencies like payment backends.
+//! These tests verify the swap saga pattern using test mints and databases,
+//! without requiring external dependencies like payment backends. Most run on an
+//! in-memory store; a test that has to make the store refuse a write opens a file
+//! instead, because a second connection cannot reach an in-memory database.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,8 +18,8 @@ use super::SwapSaga;
 use crate::mint::swap::Mint;
 use crate::mint::{Admission, MintInput, Verification};
 use crate::test_helpers::mint::{
-    clear_fail_for, create_test_blinded_messages, create_test_mint,
-    create_test_mint_with_signatory, set_fail_for,
+    clear_fail_for, create_test_blinded_messages, create_test_mint, create_test_mint_with,
+    set_fail_for,
 };
 
 /// Helper to create a verification result for testing
@@ -3127,76 +3129,102 @@ async fn test_recovery_with_missing_blinded_messages() {
     );
 }
 
-/// Tests that saga deletion failure is handled gracefully during finalize.
+/// Tests that a swap whose saga deletion the database refuses releases its
+/// inputs.
 ///
 /// # What This Tests
-/// - Swap completes successfully through finalize
-/// - Even if saga deletion fails internally, swap succeeds
-/// - Best-effort saga deletion doesn't fail the swap
-///
-/// # Note
-/// This test verifies the design decision that saga deletion is best-effort.
-/// Currently we cannot easily inject deletion failures, so this test documents
-/// the expected behavior and verifies normal deletion.
+/// - The deletion is part of the finalize transaction, so a backend that aborts
+///   a transaction on its first failed statement leaves no signature and no
+///   spent input behind
+/// - The compensation commits the release of the proofs and the blinded
+///   messages before it tries the same deletion, so the refusal cannot hold the
+///   inputs pending
+/// - Startup recovery deletes the record the compensation kept, even though the
+///   release left it no proofs and no blinded messages to remove
 ///
 /// # Success Criteria
-/// - Swap completes successfully
-/// - Saga is deleted (in normal case)
-/// - If deletion fails (not testable yet), swap still succeeds
+/// - The swap fails, and its inputs and outputs are gone instead of pending
+/// - The saga record outlives the compensation
+/// - A restart that can delete removes the record, and the same swap then
+///   succeeds
 #[tokio::test]
-async fn test_saga_deletion_failure_handling() {
-    let mint = create_test_mint().await.unwrap();
-    let db = mint.localstore();
+async fn test_a_refused_saga_deletion_releases_the_swap_inputs() {
+    let path = std::env::temp_dir().join(format!("cdk-swap-saga-{}.sqlite", uuid::Uuid::new_v4()));
+    let db = Arc::new(
+        cdk_sqlite::MintSqliteDatabase::new(cdk_sqlite::SqliteConfig::file(&path).unwrap())
+            .await
+            .unwrap(),
+    );
+    let mint = create_test_mint_with(db, |signatory| signatory)
+        .await
+        .unwrap();
 
     let amount = Amount::from(100);
-    let (input_proofs, verification) = create_swap_inputs(&mint, amount).await;
-    let (output_blinded_messages, _) = create_test_blinded_messages(&mint, amount).await.unwrap();
-
-    let pubsub = mint.pubsub_manager();
-    let saga = SwapSaga::new(&mint, db.clone(), pubsub);
-
-    let saga = saga
-        .setup_swap(&input_proofs, &output_blinded_messages, None, verification)
-        .await
-        .expect("Setup should succeed");
-
-    let operation_id = *saga.state_data.operation.id();
+    let (input_proofs, _) = create_swap_inputs(&mint, amount).await;
+    let (outputs, _) = create_test_blinded_messages(&mint, amount).await.unwrap();
     let ys = input_proofs.ys().unwrap();
+    let blinded_secrets: Vec<_> = outputs.iter().map(|output| output.blinded_secret).collect();
+    let request = SwapRequest::new(input_proofs, outputs.clone());
 
-    let saga = saga.sign_outputs().await.expect("Signing should succeed");
+    // Minting the inputs ran a swap of its own, so install the trigger only now.
+    let connection = sqlite_thin::Connection::open(&path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER refuse_saga_delete BEFORE DELETE ON saga_state
+             BEGIN SELECT RAISE(ROLLBACK, 'saga delete refused'); END;",
+        )
+        .unwrap();
 
-    // In normal operation, deletion succeeds
-    let response = saga.finalize().await.expect("Finalize should succeed");
+    mint.process_swap_request(request.clone())
+        .await
+        .expect_err("a refused saga deletion must fail the swap");
 
-    // Verify swap succeeded
-    assert_eq!(
-        response.signatures.len(),
-        output_blinded_messages.len(),
-        "Should have signatures for all outputs"
-    );
-
-    let states = db.get_proofs_states(&ys).await.unwrap();
+    let states = mint.localstore().get_proofs_states(&ys).await.unwrap();
     assert!(
-        states.iter().all(|s| s == &Some(State::Spent)),
-        "Proofs should be SPENT"
+        states.iter().all(Option::is_none),
+        "the compensation must remove the inputs: {states:?}"
+    );
+    let signatures = mint
+        .localstore()
+        .get_blind_signatures(&blinded_secrets)
+        .await
+        .unwrap();
+    assert!(
+        signatures.iter().all(Option::is_none),
+        "the finalize transaction rolled back: {signatures:?}"
+    );
+    let sagas = mint
+        .localstore()
+        .get_incomplete_sagas(cdk_common::mint::OperationKind::Swap)
+        .await
+        .unwrap();
+    assert_eq!(sagas.len(), 1, "the refused deletion left its record");
+
+    connection
+        .execute_batch("DROP TRIGGER refuse_saga_delete")
+        .unwrap();
+    mint.stop().await.unwrap();
+    mint.start().await.unwrap();
+
+    let sagas = mint
+        .localstore()
+        .get_incomplete_sagas(cdk_common::mint::OperationKind::Swap)
+        .await
+        .unwrap();
+    assert!(
+        sagas.is_empty(),
+        "recovery removes a record whose proofs the release already took"
     );
 
-    // Verify saga is deleted
-    let saga = {
-        let mut tx = db.begin_transaction().await.unwrap();
-        let result = tx.get_saga(&operation_id).await.unwrap();
-        tx.commit().await.unwrap();
-        result
-    };
-    assert!(saga.is_none(), "Saga should be deleted");
+    let response = mint
+        .process_swap_request(request)
+        .await
+        .expect("the released inputs must fund the swap again");
+    assert_eq!(response.signatures.len(), outputs.len());
 
-    // TODO: Add test failure injection for delete_saga to verify that:
-    // 1. Swap still succeeds even if deletion fails
-    // 2. Orphaned saga remains
-    // 3. Recovery can clean it up later
-    //
-    // This would require adding a TEST_FAIL_DELETE_SAGA env var check in the
-    // database implementation's delete_saga method.
+    mint.stop().await.unwrap();
+    drop(connection);
+    std::fs::remove_file(&path).unwrap();
 }
 
 /// Tests that a rolled back swap tells proof state subscribers the inputs are
@@ -3421,7 +3449,8 @@ async fn test_swap_completes_when_caller_is_dropped() {
 /// A started test mint whose next `blind_sign` call can be held open.
 async fn create_gated_mint() -> (Arc<Mint>, Arc<BlindSignGate>) {
     let gate_slot = Arc::new(std::sync::Mutex::new(None));
-    let mint = create_test_mint_with_signatory(|inner| {
+    let db = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+    let mint = create_test_mint_with(db, |inner| {
         let gate = Arc::new(BlindSignGate {
             inner,
             gate: tokio::sync::Mutex::new(None),
