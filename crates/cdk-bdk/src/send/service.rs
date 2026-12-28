@@ -268,7 +268,35 @@ impl CdkBdk {
         &self,
         tx: Transaction,
     ) -> Result<BroadcastOutcome, BroadcastFailure> {
-        self.chain_source.broadcast(tx).await
+        self.chain_source
+            .broadcast_with_options(
+                tx,
+                None,
+                None,
+                #[cfg(feature = "electrum")]
+                Some(std::sync::Arc::clone(&self.electrum_broadcast_client)),
+                None,
+            )
+            .await
+    }
+
+    async fn broadcast_transaction_with_budget(
+        &self,
+        tx: Transaction,
+        deadline: std::time::Instant,
+        cancel_token: tokio_util::sync::CancellationToken,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<BroadcastOutcome, BroadcastFailure> {
+        self.chain_source
+            .broadcast_with_options(
+                tx,
+                Some(deadline),
+                Some(cancel_token),
+                #[cfg(feature = "electrum")]
+                Some(std::sync::Arc::clone(&self.electrum_broadcast_client)),
+                Some(permit),
+            )
+            .await
     }
 
     pub(crate) fn log_broadcast_failure(
@@ -777,104 +805,484 @@ impl CdkBdk {
         Ok(())
     }
 
-    /// Re-broadcast any `Broadcast`-state batch whose transaction the BDK
-    /// wallet does not currently know about.
+    async fn repair_broadcast_batch_intents(
+        &self,
+        batch_id: Uuid,
+        tx: &Transaction,
+        assignments: &[BatchOutputAssignment],
+    ) -> bool {
+        let computed_txid = tx.compute_txid();
+        let computed_txid_str = computed_txid.to_string();
+
+        for assignment in assignments {
+            let record = match self.storage.get_send_intent(&assignment.intent_id).await {
+                Ok(Some(record)) => record,
+                Ok(None) => continue,
+                Err(err) => {
+                    tracing::warn!(
+                        %batch_id,
+                        intent_id = %assignment.intent_id,
+                        error = %err,
+                        "Skipping rebroadcast: failed to load batch member intent"
+                    );
+                    return false;
+                }
+            };
+
+            if let SendIntentAny::Batched(intent) = payment_intent::from_record(&record) {
+                if intent.state.batch_id != batch_id {
+                    tracing::warn!(
+                        %batch_id,
+                        intent_id = %intent.intent_id,
+                        intent_batch_id = %intent.state.batch_id,
+                        "Skipping rebroadcast: batched intent references a different batch"
+                    );
+                    return false;
+                }
+
+                let outpoint = OutPoint::new(computed_txid, assignment.vout).to_string();
+                if let Err(err) = intent
+                    .mark_broadcast(
+                        &self.storage,
+                        computed_txid_str.clone(),
+                        outpoint,
+                        assignment.fee_contribution_sat,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        %batch_id,
+                        intent_id = %assignment.intent_id,
+                        error = %err,
+                        "Skipping rebroadcast: failed to repair Batched intent to AwaitingConfirmation"
+                    );
+                    return false;
+                }
+            }
+        }
+
+        true
+    }
+
+    /// Re-broadcast any `Broadcast`-state batch whose transaction is not yet
+    /// confirmed in the BDK wallet.
     ///
-    /// `Broadcast` state is persisted before the network send (see the
-    /// hot path in `build_sign_broadcast_batch`), so a transient Esplora
-    /// failure at the moment of broadcast can leave a batch durably in
-    /// that state with its tx never having reached the network. The
-    /// one-shot in `recover_send_saga` only covers process restarts;
-    /// this helper closes the steady-state gap by retrying on every
-    /// sync-reconciliation tick.
+    /// `Broadcast` state is persisted and applied to the local BDK wallet graph
+    /// before the network send (see `build_sign_broadcast_batch` and
+    /// `recover_send_saga`), so a transient broadcast failure can leave a batch
+    /// durably in `Broadcast` while already present locally as an unconfirmed
+    /// transaction. Retrying unconfirmed `Broadcast` batches on reconciliation
+    /// ticks closes this gap across all chain backends (Bitcoin Core returns
+    /// success for transactions already in its mempool, while Esplora and
+    /// Electrum may return backend-dependent already-known errors mapped to
+    /// [`BroadcastOutcome::AlreadyKnown`]).
     ///
-    /// Staleness signal: `wallet.get_tx(txid).is_none()`. If the wallet
-    /// sees the tx (confirmed or unconfirmed in mempool), we leave it
-    /// alone. Per-batch failures are logged and swallowed; the next
+    /// Work per tick is bounded by count and wall-clock budget, rotates across
+    /// locally tracked candidates to avoid starvation, and respects
+    /// `cancel_token` during network I/O so stalled endpoints cannot delay sync
+    /// or shutdown. Per-batch failures are logged and swallowed; the next
     /// reconciliation tick retries naturally.
     #[tracing::instrument(skip_all)]
-    pub(crate) async fn rebroadcast_stuck_batches(&self) -> Result<(), Error> {
-        let batches = self.storage.get_all_send_batches().await?;
+    pub(crate) async fn rebroadcast_stuck_batches(
+        &self,
+        cancel_token: &tokio_util::sync::CancellationToken,
+    ) -> Result<(), Error> {
+        const MAX_REBROADCASTS_PER_TICK: usize = 4;
+        const MAX_REBROADCAST_DURATION_PER_TICK: std::time::Duration =
+            std::time::Duration::from_secs(15);
 
-        // Collect candidates while holding the wallet lock (needed for
-        // `get_tx`), then drop the lock before any network I/O so the
-        // sync loop is never blocked on Esplora latency.
-        let candidates: Vec<(Uuid, String, Transaction)> = {
-            let wallet_with_db = self.wallet_with_db.lock().await;
-            batches
-                .into_iter()
-                .filter_map(|rec| {
-                    let crate::send::batch_transaction::record::SendBatchState::Broadcast {
-                        txid,
-                        tx_bytes,
-                        ..
-                    } = rec.state
-                    else {
-                        return None;
-                    };
+        self.rebroadcast_stuck_batches_with_budget(
+            cancel_token,
+            MAX_REBROADCASTS_PER_TICK,
+            MAX_REBROADCAST_DURATION_PER_TICK,
+        )
+        .await
+    }
 
-                    let parsed_txid = match bdk_wallet::bitcoin::Txid::from_str(&txid) {
-                        Ok(t) => t,
-                        Err(e) => {
-                            tracing::warn!(
-                                batch_id = %rec.batch_id,
-                                txid = %txid,
-                                "Skipping rebroadcast: failed to parse persisted txid: {e}"
-                            );
-                            return None;
-                        }
-                    };
+    /// Repair any persisted `Broadcast` batches whose transaction is already
+    /// confirmed in BDK's wallet but still have `Batched` member intents (for
+    /// example after a transient intent-repair error during startup recovery).
+    ///
+    /// Runs before confirmation finalization so confirmed batches transition
+    /// their intents to `AwaitingConfirmation` and finalize without being
+    /// submitted to the network again.
+    pub(crate) async fn repair_confirmed_broadcast_batches(
+        &self,
+        cancel_token: &tokio_util::sync::CancellationToken,
+    ) -> Result<(), Error> {
+        const MAX_CONFIRMED_REPAIR_DURATION: std::time::Duration =
+            std::time::Duration::from_secs(5);
+        if cancel_token.is_cancelled() {
+            return Ok(());
+        }
 
-                    if wallet_with_db.wallet.get_tx(parsed_txid).is_some() {
-                        // Wallet knows the tx (confirmed or in mempool);
-                        // no rebroadcast needed.
-                        return None;
-                    }
-
-                    match bdk_wallet::bitcoin::consensus::deserialize::<Transaction>(&tx_bytes) {
-                        Ok(tx) => Some((rec.batch_id, txid, tx)),
-                        Err(e) => {
-                            tracing::warn!(
-                                batch_id = %rec.batch_id,
-                                txid = %txid,
-                                "Skipping rebroadcast: failed to deserialize persisted tx: {e}"
-                            );
-                            None
-                        }
-                    }
-                })
-                .collect()
+        let deadline = tokio::time::Instant::now() + MAX_CONFIRMED_REPAIR_DURATION;
+        let batches = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Ok(()),
+            res = tokio::time::timeout_at(deadline, self.storage.get_all_send_batches()) => {
+                match res {
+                    Ok(batches) => batches?,
+                    Err(_) => return Ok(()),
+                }
+            }
         };
 
-        for (batch_id, txid, tx) in candidates {
-            tracing::info!(%batch_id, %txid, "Rebroadcasting stuck batch");
-            match self.broadcast_transaction_internal(tx.clone()).await {
-                Ok(BroadcastOutcome::Accepted) => {
-                    tracing::info!(%batch_id, %txid, "Rebroadcast accepted");
-                    // Apply the now-broadcast tx to BDK's tx graph so the
-                    // next batch cycle doesn't reselect its inputs.
-                    let apply_time = crate::util::unix_now();
-                    let mut wallet_with_db = self.wallet_with_db.lock().await;
-                    wallet_with_db
-                        .wallet
-                        .apply_unconfirmed_txs([(tx, apply_time)]);
-                    if let Err(e) = wallet_with_db.persist() {
+        let confirmed = {
+            let wallet_with_db = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => return Ok(()),
+                guard = tokio::time::timeout_at(deadline, self.wallet_with_db.lock()) => {
+                    match guard {
+                        Ok(guard) => guard,
+                        Err(_) => return Ok(()),
+                    }
+                }
+            };
+            let tx_confirmed: std::collections::HashMap<bdk_wallet::bitcoin::Txid, bool> =
+                wallet_with_db
+                    .wallet
+                    .transactions()
+                    .map(|tx| (tx.tx_node.txid, tx.chain_position.is_confirmed()))
+                    .collect();
+
+            let mut confirmed = Vec::new();
+            for rec in batches {
+                let crate::send::batch_transaction::record::SendBatchState::Broadcast {
+                    txid,
+                    tx_bytes,
+                    assignments,
+                    ..
+                } = rec.state
+                else {
+                    continue;
+                };
+                let Ok(parsed_txid) = bdk_wallet::bitcoin::Txid::from_str(&txid) else {
+                    continue;
+                };
+                if !tx_confirmed.get(&parsed_txid).copied().unwrap_or(false) {
+                    continue;
+                }
+                let Ok(tx) = bdk_wallet::bitcoin::consensus::deserialize::<Transaction>(&tx_bytes)
+                else {
+                    continue;
+                };
+                confirmed.push((rec.batch_id, tx, assignments));
+            }
+            confirmed
+        };
+
+        self.repair_confirmed_batches_until(confirmed, cancel_token, deadline)
+            .await;
+
+        Ok(())
+    }
+
+    async fn repair_confirmed_batches_until(
+        &self,
+        confirmed: Vec<(Uuid, Transaction, Vec<BatchOutputAssignment>)>,
+        cancel_token: &tokio_util::sync::CancellationToken,
+        deadline: tokio::time::Instant,
+    ) {
+        for (batch_id, tx, assignments) in confirmed {
+            if cancel_token.is_cancelled() || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => break,
+                res = tokio::time::timeout_at(
+                    deadline,
+                    self.repair_broadcast_batch_intents(batch_id, &tx, &assignments),
+                ) => {
+                    if res.is_err() {
+                        tracing::debug!(%batch_id, "Stopping confirmed-batch repair due to tick budget");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn rebroadcast_stuck_batches_with_budget(
+        &self,
+        cancel_token: &tokio_util::sync::CancellationToken,
+        max_per_tick: usize,
+        max_duration: std::time::Duration,
+    ) -> Result<(), Error> {
+        use std::sync::atomic::Ordering;
+
+        if cancel_token.is_cancelled() || max_per_tick == 0 || max_duration.is_zero() {
+            return Ok(());
+        }
+
+        // Start the shared absolute deadline at the very beginning of the pass
+        // so storage reads, wallet-lock waits, intent repair, and broadcast I/O
+        // are all bounded by `max_duration`.
+        let deadline = tokio::time::Instant::now() + max_duration;
+        let std_deadline = std::time::Instant::now() + max_duration;
+
+        let batches = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Ok(()),
+            res = tokio::time::timeout_at(deadline, self.storage.get_all_send_batches()) => {
+                match res {
+                    Ok(batches) => batches?,
+                    Err(_) => {
+                        tracing::debug!("Stopping rebroadcast pass: batch scan exceeded tick budget");
+                        return Ok(());
+                    }
+                }
+            }
+        };
+
+        // Partition Broadcast batches into confirmed (repair intents only,
+        // never submit) and unconfirmed candidates while holding the wallet
+        // lock, bounded by the shared deadline.
+        let (confirmed_to_repair, mut candidates) = {
+            let wallet_with_db = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => return Ok(()),
+                guard = tokio::time::timeout_at(deadline, self.wallet_with_db.lock()) => {
+                    match guard {
+                        Ok(guard) => guard,
+                        Err(_) => {
+                            tracing::debug!("Stopping rebroadcast pass: wallet lock wait exceeded tick budget");
+                            return Ok(());
+                        }
+                    }
+                }
+            };
+            let tx_positions: std::collections::HashMap<bdk_wallet::bitcoin::Txid, bool> =
+                wallet_with_db
+                    .wallet
+                    .transactions()
+                    .map(|tx| (tx.tx_node.txid, tx.chain_position.is_confirmed()))
+                    .collect();
+            let mut confirmed_to_repair = Vec::new();
+            let mut candidates = Vec::new();
+
+            for rec in batches {
+                let crate::send::batch_transaction::record::SendBatchState::Broadcast {
+                    txid,
+                    tx_bytes,
+                    assignments,
+                    ..
+                } = rec.state
+                else {
+                    continue;
+                };
+
+                let parsed_txid = match bdk_wallet::bitcoin::Txid::from_str(&txid) {
+                    Ok(t) => t,
+                    Err(e) => {
                         tracing::warn!(
-                            %batch_id,
-                            "Could not persist BDK wallet after applying rebroadcast tx: {}",
-                            e
+                            batch_id = %rec.batch_id,
+                            txid = %txid,
+                            "Skipping rebroadcast: failed to parse persisted txid: {e}"
                         );
+                        continue;
+                    }
+                };
+
+                let wallet_pos = tx_positions.get(&parsed_txid).copied();
+                let tx = match bdk_wallet::bitcoin::consensus::deserialize::<Transaction>(&tx_bytes)
+                {
+                    Ok(tx) => tx,
+                    Err(e) => {
+                        tracing::warn!(
+                            batch_id = %rec.batch_id,
+                            txid = %txid,
+                            "Skipping rebroadcast: failed to deserialize persisted tx: {e}"
+                        );
+                        continue;
+                    }
+                };
+
+                if wallet_pos == Some(true) {
+                    confirmed_to_repair.push((rec.batch_id, tx, assignments));
+                    continue;
+                }
+
+                let tracked_locally = wallet_pos.is_some();
+                candidates.push((rec.batch_id, txid, tx, assignments, tracked_locally));
+            }
+
+            (confirmed_to_repair, candidates)
+        };
+
+        // Repair confirmed batches without broadcasting them so any member
+        // intents left in `Batched` after a transient recovery error can be
+        // finalized by `check_send_saga_confirmations`.
+        self.repair_confirmed_batches_until(confirmed_to_repair, cancel_token, deadline)
+            .await;
+
+        if candidates.is_empty() {
+            return Ok(());
+        }
+
+        // Order untracked batches ahead of locally tracked batches by default,
+        // and rotate across the combined list by the exact number of candidates
+        // reached on previous ticks so neither group starves under sustained
+        // backlog or partial tick budgets.
+        candidates
+            .sort_by_key(|(batch_id, _, _, _, tracked_locally)| (*tracked_locally, *batch_id));
+        let start = self.rebroadcast_cursor.load(Ordering::Relaxed) % candidates.len();
+        candidates.rotate_left(start);
+
+        let mut reached = 0usize;
+
+        for (batch_id, txid, tx, assignments, tracked_locally) in
+            candidates.into_iter().take(max_per_tick)
+        {
+            if cancel_token.is_cancelled() {
+                tracing::debug!(%batch_id, %txid, "Stopping rebroadcast pass due to cancellation");
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                tracing::debug!(%batch_id, %txid, "Stopping rebroadcast pass due to tick budget");
+                break;
+            }
+
+            // Ensure no earlier timed-out/cancelled blocking broadcast worker
+            // is still running before starting a new submission.
+            let Ok(permit) = std::sync::Arc::clone(&self.rebroadcast_in_flight).try_acquire_owned()
+            else {
+                tracing::debug!(
+                    %batch_id,
+                    %txid,
+                    "Skipping rebroadcast tick while previous broadcast worker is still draining"
+                );
+                break;
+            };
+
+            let repair_ok = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => {
+                    tracing::debug!(%batch_id, %txid, "Stopping rebroadcast pass during repair due to cancellation");
+                    drop(permit);
+                    break;
+                }
+                res = tokio::time::timeout_at(
+                    deadline,
+                    self.repair_broadcast_batch_intents(batch_id, &tx, &assignments),
+                ) => {
+                    match res {
+                        Ok(ok) => ok,
+                        Err(_) => {
+                            // Advance past this slow-repair candidate so later
+                            // candidates are not starved on subsequent ticks.
+                            reached += 1;
+                            tracing::debug!(%batch_id, %txid, "Stopping rebroadcast pass: intent repair exceeded tick budget");
+                            drop(permit);
+                            break;
+                        }
+                    }
+                }
+            };
+            if !repair_ok {
+                reached += 1;
+                drop(permit);
+                continue;
+            }
+
+            if cancel_token.is_cancelled() {
+                tracing::debug!(%batch_id, %txid, "Stopping rebroadcast pass due to cancellation");
+                drop(permit);
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                // Advance past the candidate whose repair consumed the tick
+                // budget so later candidates still get turns on future ticks.
+                reached += 1;
+                tracing::debug!(%batch_id, %txid, "Stopping rebroadcast pass due to tick budget");
+                drop(permit);
+                break;
+            }
+
+            reached += 1;
+            tracing::debug!(%batch_id, %txid, "Rebroadcasting unconfirmed batch");
+            let broadcast_result = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => {
+                    tracing::debug!(%batch_id, %txid, "Rebroadcast cancelled during shutdown");
+                    break;
+                }
+                timed = tokio::time::timeout_at(
+                    deadline,
+                    self.broadcast_transaction_with_budget(
+                        tx.clone(),
+                        std_deadline,
+                        cancel_token.clone(),
+                        permit,
+                    ),
+                ) => {
+                    match timed {
+                        Ok(result) => result,
+                        Err(_) => {
+                            tracing::debug!(
+                                %batch_id,
+                                %txid,
+                                "Rebroadcast exceeded per-tick budget; deferring remaining retries"
+                            );
+                            break;
+                        }
+                    }
+                }
+            };
+
+            match broadcast_result {
+                Ok(outcome) => {
+                    match outcome {
+                        BroadcastOutcome::Accepted if !tracked_locally => {
+                            tracing::info!(%batch_id, %txid, "Rebroadcast accepted");
+                        }
+                        BroadcastOutcome::Accepted => {
+                            tracing::debug!(%batch_id, %txid, "Rebroadcast accepted");
+                        }
+                        BroadcastOutcome::AlreadyKnown => {
+                            tracing::debug!(%batch_id, %txid, "Rebroadcast tx already known");
+                        }
+                    }
+                    // Ensure the broadcast tx is tracked in BDK's tx graph so
+                    // later batch cycles do not reselect its inputs, without
+                    // overrunning the tick budget on a contended wallet lock.
+                    let parsed_txid = tx.compute_txid();
+                    let apply_time = crate::util::unix_now();
+                    let maybe_wallet = tokio::select! {
+                        biased;
+                        _ = cancel_token.cancelled() => None,
+                        guard = tokio::time::timeout_at(deadline, self.wallet_with_db.lock()) => {
+                            guard.ok()
+                        }
+                    };
+                    let Some(mut wallet_with_db) = maybe_wallet else {
+                        break;
+                    };
+                    if wallet_with_db.wallet.get_tx(parsed_txid).is_none() {
+                        wallet_with_db
+                            .wallet
+                            .apply_unconfirmed_txs([(tx, apply_time)]);
+                        if let Err(e) = wallet_with_db.persist() {
+                            tracing::warn!(
+                                %batch_id,
+                                "Could not persist BDK wallet after applying rebroadcast tx: {}",
+                                e
+                            );
+                        }
                     }
                     drop(wallet_with_db);
-                }
-                Ok(BroadcastOutcome::AlreadyKnown) => {
-                    tracing::info!(%batch_id, %txid, "Rebroadcast tx already known");
                 }
                 Err(failure) => {
                     self.log_broadcast_failure("Rebroadcast failed", batch_id, &txid, &failure);
                     // Swallow: next reconciliation tick will retry.
                 }
             }
+        }
+
+        if reached > 0 {
+            self.rebroadcast_cursor
+                .fetch_add(reached, Ordering::Relaxed);
         }
 
         Ok(())
@@ -1226,55 +1634,49 @@ mod tests {
         use std::time::Duration;
 
         use bdk_wallet::bitcoin::consensus;
+        use bdk_wallet::chain::ChainPosition;
         use bdk_wallet::keys::bip39::Mnemonic;
         use cdk_common::common::FeeReserve;
-        use cdk_common::{Amount, CurrencyUnit};
+        use cdk_common::{Amount, CurrencyUnit, QuoteId};
+        use tokio::sync::Mutex as TokioMutex;
+        use tokio_util::sync::CancellationToken;
         use uuid::Uuid;
 
         use super::{BtcAmount, LockTime, Network, ScriptBuf, TxOut, Version};
         use crate::send::batch_transaction::record::{
             BatchOutputAssignment, SendBatchRecord, SendBatchState,
         };
+        use crate::send::payment_intent::record::{SendIntentRecord, SendIntentState};
+        use crate::send::payment_intent::SendIntent;
+        use crate::types::{PaymentMetadata, PaymentTier};
         use crate::{CdkBdk, ChainSource, EsploraConfig};
 
         const TEST_TXID: &str = "0000000000000000000000000000000000000000000000000000000000000001";
 
-        /// Build a `CdkBdk` test instance with a bogus Esplora URL and an
-        /// empty BDK wallet. Because the wallet is empty, `get_tx` returns
-        /// `None` for any txid, which is exactly the staleness signal the
-        /// rebroadcast path is keyed on. The bogus URL means any call to
-        /// `broadcast_transaction_internal` fails quickly without touching
-        /// the network; `rebroadcast_stuck_batches` swallows that failure
-        /// and still returns `Ok(())`.
-        async fn build_test_instance() -> CdkBdk {
+        async fn build_test_instance_with_source_and_kv(
+            chain_source: ChainSource,
+            kv: Arc<
+                dyn cdk_common::database::KVStore<Err = cdk_common::database::Error> + Send + Sync,
+            >,
+        ) -> (CdkBdk, tempfile::TempDir) {
             let tmp = tempfile::tempdir().expect("tempdir");
-            let path = tmp.keep();
             let mnemonic = Mnemonic::from_str(
                 "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
             )
             .expect("mnemonic");
-
-            let kv = cdk_sqlite::mint::memory::empty()
-                .await
-                .expect("in-memory kv store");
-
-            let chain_source = ChainSource::Esplora(EsploraConfig {
-                url: "http://127.0.0.1:1".to_string(),
-                parallel_requests: 1,
-            });
 
             let fee_reserve = FeeReserve {
                 min_fee_reserve: Amount::new(1, CurrencyUnit::Sat).into(),
                 percent_fee_reserve: 0.02,
             };
 
-            CdkBdk::new(
+            let backend = CdkBdk::new(
                 mnemonic,
                 Network::Regtest,
                 chain_source,
-                path.to_string_lossy().into_owned(),
+                tmp.path().to_string_lossy().into_owned(),
                 fee_reserve,
-                Arc::new(kv),
+                kv,
                 None,
                 1,
                 0,
@@ -1283,7 +1685,25 @@ mod tests {
                 Some(5),
                 None,
             )
-            .expect("build CdkBdk test instance")
+            .expect("build CdkBdk test instance");
+
+            (backend, tmp)
+        }
+
+        async fn build_test_instance_with_esplora(url: String) -> (CdkBdk, tempfile::TempDir) {
+            let kv = cdk_sqlite::mint::memory::empty()
+                .await
+                .expect("in-memory kv store");
+            let chain_source = ChainSource::Esplora(EsploraConfig {
+                url,
+                parallel_requests: 1,
+            });
+            build_test_instance_with_source_and_kv(chain_source, Arc::new(kv)).await
+        }
+
+        /// Build a `CdkBdk` test instance with an unreachable Esplora URL.
+        async fn build_test_instance() -> (CdkBdk, tempfile::TempDir) {
+            build_test_instance_with_esplora("http://127.0.0.1:1".to_string()).await
         }
 
         /// Serialize a minimal valid transaction so `consensus::deserialize`
@@ -1301,51 +1721,266 @@ mod tests {
             consensus::serialize(&tx)
         }
 
+        async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<(String, String)> {
+            use tokio::io::AsyncReadExt;
+
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 1024];
+            let header_end = loop {
+                match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return None,
+                    Ok(n) => {
+                        raw.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    }
+                }
+            };
+            let header_str = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+            let request_line = header_str.lines().next().unwrap_or_default().to_string();
+            let content_length: usize = header_str
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while raw.len() < header_end + content_length {
+                match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return None,
+                    Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let body =
+                String::from_utf8_lossy(&raw[header_end..header_end + content_length]).into_owned();
+            Some((request_line, body))
+        }
+
+        async fn spawn_mock_esplora_server(
+            status_line: &'static str,
+            response_body: String,
+            response_delay: Option<Duration>,
+        ) -> (
+            String,
+            Arc<TokioMutex<Vec<(String, String)>>>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            use tokio::io::AsyncWriteExt;
+            use tokio::net::TcpListener;
+
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock esplora listener");
+            let addr = listener.local_addr().expect("listener local addr");
+            let recorded: Arc<TokioMutex<Vec<(String, String)>>> =
+                Arc::new(TokioMutex::new(Vec::new()));
+            let recorded_clone = Arc::clone(&recorded);
+
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let rec = Arc::clone(&recorded_clone);
+                    let body_resp = response_body.clone();
+                    tokio::spawn(async move {
+                        let Some((request_line, body)) = read_http_request(&mut stream).await
+                        else {
+                            return;
+                        };
+                        rec.lock().await.push((request_line, body));
+                        if let Some(delay) = response_delay {
+                            tokio::time::sleep(delay).await;
+                        }
+                        let response = format!(
+                            "HTTP/1.1 {status_line}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body_resp.len(),
+                            body_resp
+                        );
+                        let _ = stream.write_all(response.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+
+            (format!("http://{addr}"), recorded, handle)
+        }
+
+        async fn spawn_mock_esplora_broadcast_server(
+            status_line: &'static str,
+            response_body: String,
+        ) -> (
+            String,
+            Arc<TokioMutex<Vec<(String, String)>>>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            spawn_mock_esplora_server(status_line, response_body, None).await
+        }
+
+        #[cfg(feature = "electrum")]
+        async fn spawn_mock_electrum_server(
+            responder: impl Fn(usize, serde_json::Value) -> serde_json::Value + Send + Sync + 'static,
+        ) -> (
+            std::net::SocketAddr,
+            Arc<std::sync::atomic::AtomicUsize>,
+            Arc<std::sync::atomic::AtomicUsize>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            use tokio::net::TcpListener;
+
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock electrum");
+            let addr = listener.local_addr().expect("electrum addr");
+            let connections = Arc::new(AtomicUsize::new(0));
+            let broadcasts = Arc::new(AtomicUsize::new(0));
+            let connections_clone = Arc::clone(&connections);
+            let broadcasts_clone = Arc::clone(&broadcasts);
+            let responder = Arc::new(responder);
+
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    connections_clone.fetch_add(1, Ordering::SeqCst);
+                    let broadcasts_inner = Arc::clone(&broadcasts_clone);
+                    let responder_inner = Arc::clone(&responder);
+                    tokio::spawn(async move {
+                        let (reader, mut writer) = stream.into_split();
+                        let mut lines = BufReader::new(reader).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            let Ok(req) = serde_json::from_str::<serde_json::Value>(&line) else {
+                                break;
+                            };
+                            let id = req.get("id").cloned().unwrap_or(serde_json::json!(0));
+                            let method = req
+                                .get("method")
+                                .and_then(|m| m.as_str())
+                                .unwrap_or_default();
+                            let resp = match method {
+                                "server.version" => serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": ["mock-electrum", "1.4"]
+                                }),
+                                "blockchain.transaction.broadcast" => {
+                                    let count = broadcasts_inner.fetch_add(1, Ordering::SeqCst);
+                                    responder_inner(count, id)
+                                }
+                                _ => serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": null
+                                }),
+                            };
+                            let mut payload = serde_json::to_string(&resp).expect("serialize resp");
+                            payload.push('\n');
+                            if writer.write_all(payload.as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+
+            (addr, connections, broadcasts, server)
+        }
+
+        async fn store_broadcast_batch(
+            backend: &CdkBdk,
+            batch_id: Uuid,
+            tx: &super::Transaction,
+            intent_id: Option<Uuid>,
+        ) {
+            let assignments = intent_id
+                .map(|id| {
+                    vec![BatchOutputAssignment {
+                        intent_id: id,
+                        vout: 0,
+                        fee_contribution_sat: 500,
+                    }]
+                })
+                .unwrap_or_default();
+            backend
+                .storage
+                .store_send_batch(&SendBatchRecord {
+                    batch_id,
+                    state: SendBatchState::Broadcast {
+                        txid: tx.compute_txid().to_string(),
+                        tx_bytes: consensus::serialize(tx),
+                        assignments,
+                        fee_sat: 500,
+                    },
+                })
+                .await
+                .expect("store broadcast batch");
+        }
+
+        async fn track_unconfirmed_tx(backend: &CdkBdk, tx: &super::Transaction, seen_at: u64) {
+            let mut wallet_with_db = backend.wallet_with_db.lock().await;
+            wallet_with_db
+                .wallet
+                .apply_unconfirmed_txs([(tx.clone(), seen_at)]);
+            wallet_with_db.persist().expect("persist unconfirmed tx");
+        }
+
+        async fn confirm_tx_in_wallet(backend: &CdkBdk, tx: &super::Transaction) {
+            let mut wallet_with_db = backend.wallet_with_db.lock().await;
+            let tip = wallet_with_db.wallet.latest_checkpoint().block_id();
+            let next_height = tip.height + 1;
+            let mut block = bdk_wallet::bitcoin::constants::genesis_block(Network::Regtest);
+            block.header.prev_blockhash = tip.hash;
+            block.header.nonce = next_height;
+            block.txdata = vec![tx.clone()];
+            block.header.merkle_root = block.compute_merkle_root().expect("merkle root");
+            wallet_with_db
+                .wallet
+                .apply_block_connected_to(&block, next_height, tip)
+                .expect("confirm batch tx");
+            wallet_with_db.persist().expect("persist confirmed batch");
+        }
+
         /// No persisted batches → nothing to do; must return Ok.
         #[tokio::test]
         async fn rebroadcast_noop_when_storage_empty() {
-            let backend = build_test_instance().await;
-            tokio::time::timeout(Duration::from_secs(5), backend.rebroadcast_stuck_batches())
-                .await
-                .expect("rebroadcast timed out")
-                .expect("rebroadcast should not error");
+            let (backend, _tmp) = build_test_instance().await;
+            let cancel = CancellationToken::new();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                backend.rebroadcast_stuck_batches(&cancel),
+            )
+            .await
+            .expect("rebroadcast timed out")
+            .expect("rebroadcast should not error");
         }
 
         /// A `Broadcast`-state batch whose tx the wallet does not know
         /// about is a stuck batch. The method must attempt to rebroadcast,
-        /// fail (unreachable URL), log, and still return Ok. The batch
-        /// record must remain in `Broadcast` state for the next retry.
+        /// fail (unreachable URL), log, and still return Ok while keeping
+        /// the batch in `Broadcast` state for the next retry.
         #[tokio::test]
         async fn rebroadcast_stuck_batch_survives_transport_failure() {
-            let backend = build_test_instance().await;
+            let (backend, _tmp) = build_test_instance().await;
             let batch_id = Uuid::new_v4();
-            let intent_id = Uuid::new_v4();
+            let tx: super::Transaction = consensus::deserialize(&valid_tx_bytes()).expect("tx");
+            store_broadcast_batch(&backend, batch_id, &tx, Some(Uuid::new_v4())).await;
 
-            let batch = SendBatchRecord {
-                batch_id,
-                state: SendBatchState::Broadcast {
-                    txid: TEST_TXID.to_string(),
-                    tx_bytes: valid_tx_bytes(),
-                    assignments: vec![BatchOutputAssignment {
-                        intent_id,
-                        vout: 0,
-                        fee_contribution_sat: 500,
-                    }],
-                    fee_sat: 500,
-                },
-            };
-            backend
-                .storage
-                .store_send_batch(&batch)
-                .await
-                .expect("store batch");
+            let cancel = CancellationToken::new();
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                backend.rebroadcast_stuck_batches(&cancel),
+            )
+            .await
+            .expect("rebroadcast timed out")
+            .expect("rebroadcast should swallow transport errors");
 
-            tokio::time::timeout(Duration::from_secs(10), backend.rebroadcast_stuck_batches())
-                .await
-                .expect("rebroadcast timed out")
-                .expect("rebroadcast should swallow transport errors");
-
-            // Batch must still be in Broadcast state for the next retry.
             let after = backend
                 .storage
                 .get_send_batch(&batch_id)
@@ -1359,113 +1994,1080 @@ mod tests {
             );
         }
 
-        /// `Built`-state batches are not yet broadcast candidates. The
-        /// rebroadcast helper must ignore them entirely. We rely on the
-        /// method completing quickly without error; the garbage tx_bytes
-        /// would trigger a deserialize warning if the filter were wrong.
+        /// `Built` and `Signed` batches are ignored, and a `Broadcast` batch
+        /// with an unparsable txid is skipped without aborting the pass.
         #[tokio::test]
-        async fn rebroadcast_ignores_built_batch() {
-            let backend = build_test_instance().await;
-            let batch_id = Uuid::new_v4();
+        async fn rebroadcast_ignores_non_broadcast_and_malformed_batches() {
+            let (backend, _tmp) = build_test_instance().await;
+            let built_id = Uuid::new_v4();
+            let signed_id = Uuid::new_v4();
+            let malformed_id = Uuid::new_v4();
 
-            let batch = SendBatchRecord {
-                batch_id,
-                state: SendBatchState::Built {
-                    psbt_bytes: vec![0xff],
-                    intent_ids: vec![Uuid::new_v4()],
-                },
-            };
             backend
                 .storage
-                .store_send_batch(&batch)
+                .store_send_batch(&SendBatchRecord {
+                    batch_id: built_id,
+                    state: SendBatchState::Built {
+                        psbt_bytes: vec![0xff],
+                        intent_ids: vec![Uuid::new_v4()],
+                    },
+                })
                 .await
-                .expect("store batch");
-
-            tokio::time::timeout(Duration::from_secs(5), backend.rebroadcast_stuck_batches())
-                .await
-                .expect("rebroadcast timed out")
-                .expect("rebroadcast should not error");
-
-            // Built batches must be left untouched.
-            let after = backend
+                .expect("store built batch");
+            backend
                 .storage
-                .get_send_batch(&batch_id)
+                .store_send_batch(&SendBatchRecord {
+                    batch_id: signed_id,
+                    state: SendBatchState::Signed {
+                        tx_bytes: vec![0xff],
+                        assignments: vec![BatchOutputAssignment {
+                            intent_id: Uuid::new_v4(),
+                            vout: 0,
+                            fee_contribution_sat: 500,
+                        }],
+                        fee_sat: 500,
+                    },
+                })
                 .await
-                .expect("fetch batch")
-                .expect("batch still present");
-            assert!(matches!(after.state, SendBatchState::Built { .. }));
+                .expect("store signed batch");
+            backend
+                .storage
+                .store_send_batch(&SendBatchRecord {
+                    batch_id: malformed_id,
+                    state: SendBatchState::Broadcast {
+                        txid: "not-a-valid-txid".to_string(),
+                        tx_bytes: valid_tx_bytes(),
+                        assignments: vec![BatchOutputAssignment {
+                            intent_id: Uuid::new_v4(),
+                            vout: 0,
+                            fee_contribution_sat: 500,
+                        }],
+                        fee_sat: 500,
+                    },
+                })
+                .await
+                .expect("store malformed batch");
+
+            let cancel = CancellationToken::new();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                backend.rebroadcast_stuck_batches(&cancel),
+            )
+            .await
+            .expect("rebroadcast timed out")
+            .expect("rebroadcast should ignore non-broadcast and malformed batches");
+
+            let built = backend
+                .storage
+                .get_send_batch(&built_id)
+                .await
+                .expect("fetch built")
+                .expect("built still present");
+            assert!(matches!(built.state, SendBatchState::Built { .. }));
+            let signed = backend
+                .storage
+                .get_send_batch(&signed_id)
+                .await
+                .expect("fetch signed")
+                .expect("signed still present");
+            assert!(matches!(signed.state, SendBatchState::Signed { .. }));
         }
 
-        /// `Signed`-state batches are handled by recovery, not by the
-        /// steady-state rebroadcast loop. The helper must ignore them.
-        #[tokio::test]
-        async fn rebroadcast_ignores_signed_batch() {
-            let backend = build_test_instance().await;
-            let batch_id = Uuid::new_v4();
+        async fn build_wallet_relevant_send_tx(backend: &CdkBdk) -> super::Transaction {
+            use bdk_wallet::bitcoin::hashes::Hash as _;
+            use bdk_wallet::bitcoin::{OutPoint, Sequence, TxIn, Txid, Witness};
+            use bdk_wallet::KeychainKind;
 
-            let batch = SendBatchRecord {
-                batch_id,
-                state: SendBatchState::Signed {
-                    tx_bytes: vec![0xff],
-                    assignments: vec![BatchOutputAssignment {
-                        intent_id: Uuid::new_v4(),
-                        vout: 0,
-                        fee_contribution_sat: 500,
-                    }],
-                    fee_sat: 500,
-                },
+            let mut wallet_with_db = backend.wallet_with_db.lock().await;
+            let funding_script = wallet_with_db
+                .wallet
+                .reveal_next_address(KeychainKind::External)
+                .address
+                .script_pubkey();
+            let tip = wallet_with_db.wallet.latest_checkpoint().block_id();
+            let next_height = tip.height + 1;
+            let funding_tx = super::Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: OutPoint::new(Txid::all_zeros(), next_height),
+                    script_sig: Default::default(),
+                    sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                    witness: Witness::new(),
+                }],
+                output: vec![TxOut {
+                    value: BtcAmount::from_sat(30_000),
+                    script_pubkey: funding_script,
+                }],
             };
-            backend
-                .storage
-                .store_send_batch(&batch)
-                .await
-                .expect("store batch");
+            let funding_outpoint = OutPoint::new(funding_tx.compute_txid(), 0);
+            let mut funding_block = bdk_wallet::bitcoin::constants::genesis_block(Network::Regtest);
+            funding_block.header.prev_blockhash = tip.hash;
+            funding_block.header.nonce = next_height;
+            funding_block.txdata = vec![funding_tx];
+            funding_block.header.merkle_root = funding_block
+                .compute_merkle_root()
+                .expect("funding merkle root");
+            wallet_with_db
+                .wallet
+                .apply_block_connected_to(&funding_block, next_height, tip)
+                .expect("apply funding block");
+            wallet_with_db.persist().expect("persist funding block");
 
-            tokio::time::timeout(Duration::from_secs(5), backend.rebroadcast_stuck_batches())
-                .await
-                .expect("rebroadcast timed out")
-                .expect("rebroadcast should not error");
-
-            let after = backend
-                .storage
-                .get_send_batch(&batch_id)
-                .await
-                .expect("fetch batch")
-                .expect("batch still present");
-            assert!(matches!(after.state, SendBatchState::Signed { .. }));
+            super::Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: funding_outpoint,
+                    script_sig: Default::default(),
+                    sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                    witness: Witness::new(),
+                }],
+                output: vec![TxOut {
+                    value: BtcAmount::from_sat(25_000),
+                    script_pubkey: ScriptBuf::new(),
+                }],
+            }
         }
 
-        /// A persisted txid that fails to parse must not abort the loop
-        /// or propagate an error. Other batches on the same tick would
-        /// still be processed; here we just verify no error is returned.
+        /// A `Broadcast` batch that was already applied locally as unconfirmed
+        /// (e.g. after a failed initial broadcast) must still be rebroadcast on
+        /// reconciliation ticks until confirmed.
         #[tokio::test]
-        async fn rebroadcast_skips_unparsable_txid() {
-            let backend = build_test_instance().await;
-            let batch_id = Uuid::new_v4();
+        async fn rebroadcast_retries_locally_applied_unconfirmed_batch() {
+            let (url, recorded, server) =
+                spawn_mock_esplora_broadcast_server("200 OK", TEST_TXID.to_string()).await;
+            let (backend, _tmp) = build_test_instance_with_esplora(url).await;
+            let tx = build_wallet_relevant_send_tx(&backend).await;
+            let txid = tx.compute_txid();
+            let expected_hex = consensus::encode::serialize_hex(&tx);
 
-            let batch = SendBatchRecord {
-                batch_id,
-                state: SendBatchState::Broadcast {
-                    txid: "not-a-valid-txid".to_string(),
-                    tx_bytes: valid_tx_bytes(),
-                    assignments: vec![BatchOutputAssignment {
-                        intent_id: Uuid::new_v4(),
-                        vout: 0,
-                        fee_contribution_sat: 500,
-                    }],
-                    fee_sat: 500,
-                },
-            };
+            track_unconfirmed_tx(&backend, &tx, crate::util::unix_now()).await;
+            {
+                let wallet_with_db = backend.wallet_with_db.lock().await;
+                let wallet_tx = wallet_with_db
+                    .wallet
+                    .get_tx(txid)
+                    .expect("tx present in wallet");
+                assert!(matches!(
+                    wallet_tx.chain_position,
+                    ChainPosition::Unconfirmed { .. }
+                ));
+            }
+            store_broadcast_batch(&backend, Uuid::new_v4(), &tx, Some(Uuid::new_v4())).await;
+
+            let cancel = CancellationToken::new();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                backend.rebroadcast_stuck_batches(&cancel),
+            )
+            .await
+            .expect("rebroadcast timed out")
+            .expect("rebroadcast should succeed");
+
+            let requests = recorded.lock().await;
+            assert_eq!(requests.len(), 1);
+            assert!(
+                requests[0].0.starts_with("POST /tx "),
+                "expected POST /tx, got {}",
+                requests[0].0
+            );
+            assert_eq!(requests[0].1, expected_hex);
+            server.abort();
+        }
+
+        /// When the backend reports a batch tx as already known while it is
+        /// missing from the local BDK wallet graph, rebroadcast must apply it
+        /// locally so its inputs stay reserved.
+        #[tokio::test]
+        async fn rebroadcast_already_known_repairs_missing_wallet_tx() {
+            let (url, recorded, server) = spawn_mock_esplora_broadcast_server(
+                "400 Bad Request",
+                "sendrawtransaction RPC error: Transaction already in mempool".to_string(),
+            )
+            .await;
+            let (backend, _tmp) = build_test_instance_with_esplora(url).await;
+            let tx = build_wallet_relevant_send_tx(&backend).await;
+            let txid = tx.compute_txid();
+            let expected_hex = consensus::encode::serialize_hex(&tx);
+
+            store_broadcast_batch(&backend, Uuid::new_v4(), &tx, Some(Uuid::new_v4())).await;
+
+            let cancel = CancellationToken::new();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                backend.rebroadcast_stuck_batches(&cancel),
+            )
+            .await
+            .expect("rebroadcast timed out")
+            .expect("rebroadcast should succeed");
+
+            let requests = recorded.lock().await;
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].0.starts_with("POST /tx "));
+            assert_eq!(requests[0].1, expected_hex);
+            drop(requests);
+
+            let wallet_with_db = backend.wallet_with_db.lock().await;
+            assert!(
+                wallet_with_db.wallet.get_tx(txid).is_some(),
+                "already-known rebroadcast must apply missing tx to BDK wallet"
+            );
+            server.abort();
+        }
+
+        /// Rebroadcast repairs matching `Batched` member intents to
+        /// `AwaitingConfirmation` before submitting, and skips submission when
+        /// repair fails (e.g., intent references a different batch).
+        #[tokio::test]
+        async fn rebroadcast_repairs_matching_batched_intent_and_skips_mismatched() {
+            let (url, recorded, server) =
+                spawn_mock_esplora_broadcast_server("200 OK", TEST_TXID.to_string()).await;
+            let (backend, _tmp) = build_test_instance_with_esplora(url).await;
+
+            let ok_tx = build_wallet_relevant_send_tx(&backend).await;
+            let ok_txid = ok_tx.compute_txid();
+            let ok_batch_id = Uuid::new_v4();
+            let ok_intent_id = Uuid::new_v4();
+
+            let bad_tx = build_wallet_relevant_send_tx(&backend).await;
+            let bad_batch_id = Uuid::new_v4();
+            let bad_intent_id = Uuid::new_v4();
+
+            for (intent_id, quote_id, stored_batch_id) in [
+                (ok_intent_id, "quote-batched-repair", ok_batch_id),
+                (bad_intent_id, "quote-mismatched-batch", Uuid::new_v4()),
+            ] {
+                backend
+                    .storage
+                    .create_send_intent_if_absent(&SendIntentRecord {
+                        intent_id,
+                        quote_id: quote_id.to_string(),
+                        address: "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080".to_string(),
+                        amount_sat: 25_000,
+                        max_fee_amount_sat: 1_000,
+                        tier: PaymentTier::Immediate,
+                        metadata: PaymentMetadata::default(),
+                        state: SendIntentState::Batched {
+                            batch_id: stored_batch_id,
+                            created_at: 1_700_000_000,
+                        },
+                    })
+                    .await
+                    .expect("store batched intent");
+            }
+            store_broadcast_batch(&backend, ok_batch_id, &ok_tx, Some(ok_intent_id)).await;
+            store_broadcast_batch(&backend, bad_batch_id, &bad_tx, Some(bad_intent_id)).await;
+
+            let cancel = CancellationToken::new();
             backend
-                .storage
-                .store_send_batch(&batch)
+                .rebroadcast_stuck_batches(&cancel)
                 .await
-                .expect("store batch");
+                .expect("rebroadcast should repair valid batch and skip mismatched batch");
 
-            tokio::time::timeout(Duration::from_secs(5), backend.rebroadcast_stuck_batches())
+            let repaired = backend
+                .storage
+                .get_send_intent(&ok_intent_id)
                 .await
-                .expect("rebroadcast timed out")
-                .expect("rebroadcast should skip malformed txid gracefully");
+                .expect("load intent")
+                .expect("intent exists");
+            assert!(matches!(
+                repaired.state,
+                SendIntentState::AwaitingConfirmation {
+                    batch_id: stored_batch_id,
+                    txid: ref stored_txid,
+                    outpoint: ref stored_outpoint,
+                    ..
+                } if stored_batch_id == ok_batch_id
+                    && stored_txid == &ok_txid.to_string()
+                    && stored_outpoint == &format!("{ok_txid}:0")
+            ));
+
+            let requests = recorded.lock().await;
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].1, consensus::encode::serialize_hex(&ok_tx));
+            server.abort();
+        }
+
+        /// Rebroadcast must return promptly on cancellation, enforce the
+        /// per-tick budget without cancellation, and respect the deadline when
+        /// the wallet lock is contended.
+        #[tokio::test]
+        async fn rebroadcast_respects_cancellation_and_tick_deadline() {
+            use tokio::net::TcpListener;
+
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind stalled listener");
+            let addr = listener.local_addr().expect("listener addr");
+            let (received_tx, received_rx) = tokio::sync::oneshot::channel::<String>();
+            let received_tx = Arc::new(TokioMutex::new(Some(received_tx)));
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let tx_slot = Arc::clone(&received_tx);
+                    tokio::spawn(async move {
+                        if let Some((request_line, _)) = read_http_request(&mut stream).await {
+                            if let Some(tx) = tx_slot.lock().await.take() {
+                                let _ = tx.send(request_line);
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    });
+                }
+            });
+
+            let (backend, _tmp) = build_test_instance_with_esplora(format!("http://{addr}")).await;
+            let tx = build_wallet_relevant_send_tx(&backend).await;
+            store_broadcast_batch(&backend, Uuid::new_v4(), &tx, Some(Uuid::new_v4())).await;
+
+            // 1. Cancellation aborts a stalled broadcast promptly after request receipt.
+            let cancel = CancellationToken::new();
+            let cancel_trigger = cancel.clone();
+            let waiter = tokio::spawn(async move {
+                let request_line = received_rx.await.expect("server must receive full request");
+                assert!(request_line.starts_with("POST /tx "));
+                cancel_trigger.cancel();
+            });
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                backend.rebroadcast_stuck_batches(&cancel),
+            )
+            .await
+            .expect("rebroadcast must exit promptly on cancellation")
+            .expect("cancelled rebroadcast should return Ok");
+            waiter.await.expect("request signal task");
+
+            // 2. Without cancellation, the per-tick budget bounds a stalled broadcast.
+            let active = CancellationToken::new();
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                backend.rebroadcast_stuck_batches_with_budget(
+                    &active,
+                    4,
+                    Duration::from_millis(150),
+                ),
+            )
+            .await
+            .expect("tick budget must bound stalled broadcast without cancellation")
+            .expect("budget-bounded rebroadcast should return Ok");
+
+            // 3. A contended wallet lock is also bounded by the tick deadline.
+            let _held_wallet_lock = backend.wallet_with_db.lock().await;
+            let start = std::time::Instant::now();
+            backend
+                .rebroadcast_stuck_batches_with_budget(&active, 4, Duration::from_millis(60))
+                .await
+                .expect("contended wallet lock must return Ok at deadline");
+            assert!(
+                start.elapsed() < Duration::from_millis(300),
+                "rebroadcast pass must return by deadline while wallet lock is held (took {:?})",
+                start.elapsed()
+            );
+            server.abort();
+        }
+
+        /// Cursor rotation must reach both untracked and locally-tracked
+        /// batches without starvation even when partial tick budgets cut ticks
+        /// short of `max_per_tick`.
+        #[tokio::test]
+        async fn rebroadcast_rotates_without_starvation_under_budget() {
+            use std::collections::HashSet;
+
+            // 75ms per response under a 170ms tick budget fits ~2 of 4 slots per tick.
+            let (url, recorded, server) = spawn_mock_esplora_server(
+                "500 Internal Server Error",
+                "down".to_string(),
+                Some(Duration::from_millis(75)),
+            )
+            .await;
+            let (backend, _tmp) = build_test_instance_with_esplora(url).await;
+
+            let mut expected = HashSet::new();
+            for _ in 0..4 {
+                let tx = build_wallet_relevant_send_tx(&backend).await;
+                expected.insert(consensus::encode::serialize_hex(&tx));
+                store_broadcast_batch(&backend, Uuid::new_v4(), &tx, Some(Uuid::new_v4())).await;
+            }
+            for idx in 0..2_u64 {
+                let tx = build_wallet_relevant_send_tx(&backend).await;
+                expected.insert(consensus::encode::serialize_hex(&tx));
+                track_unconfirmed_tx(&backend, &tx, crate::util::unix_now() + idx).await;
+                store_broadcast_batch(&backend, Uuid::new_v4(), &tx, Some(Uuid::new_v4())).await;
+            }
+
+            let cancel = CancellationToken::new();
+            for _ in 0..8 {
+                backend
+                    .rebroadcast_stuck_batches_with_budget(&cancel, 4, Duration::from_millis(170))
+                    .await
+                    .expect("budget-bounded tick");
+                let seen: HashSet<String> = recorded
+                    .lock()
+                    .await
+                    .iter()
+                    .map(|(_, body)| body.clone())
+                    .collect();
+                if seen == expected {
+                    break;
+                }
+            }
+
+            let seen: HashSet<String> = recorded
+                .lock()
+                .await
+                .iter()
+                .map(|(_, body)| body.clone())
+                .collect();
+            assert_eq!(
+                seen, expected,
+                "all untracked and tracked batches must be reached across partial-budget ticks"
+            );
+            server.abort();
+        }
+
+        /// Blocking Electrum and Bitcoin RPC broadcast workers must enforce the
+        /// tick deadline in the transport itself without internal retries.
+        #[cfg(all(feature = "electrum", feature = "bitcoin-rpc"))]
+        #[tokio::test]
+        async fn blocking_broadcast_workers_enforce_tick_deadline_without_retry() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            use tokio::net::TcpListener;
+
+            // 1. Electrum stalled server
+            let electrum_listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind stalled electrum");
+            let electrum_addr = electrum_listener.local_addr().expect("electrum addr");
+            let electrum_accepts = Arc::new(AtomicUsize::new(0));
+            let electrum_accepts_clone = Arc::clone(&electrum_accepts);
+            let electrum_server = tokio::spawn(async move {
+                loop {
+                    let Ok((_stream, _)) = electrum_listener.accept().await else {
+                        break;
+                    };
+                    electrum_accepts_clone.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+            });
+
+            let kv_electrum = cdk_sqlite::mint::memory::empty()
+                .await
+                .expect("in-memory kv");
+            let (electrum_backend, _tmp_e) = build_test_instance_with_source_and_kv(
+                ChainSource::Electrum(crate::ElectrumConfig {
+                    url: format!("tcp://{electrum_addr}"),
+                    batch_size: 10,
+                }),
+                Arc::new(kv_electrum),
+            )
+            .await;
+            let tx_e = build_wallet_relevant_send_tx(&electrum_backend).await;
+            store_broadcast_batch(
+                &electrum_backend,
+                Uuid::new_v4(),
+                &tx_e,
+                Some(Uuid::new_v4()),
+            )
+            .await;
+
+            let cancel = CancellationToken::new();
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                electrum_backend.rebroadcast_stuck_batches_with_budget(
+                    &cancel,
+                    4,
+                    Duration::from_millis(200),
+                ),
+            )
+            .await
+            .expect("electrum rebroadcast waiter must exit at deadline")
+            .expect("electrum rebroadcast returns Ok");
+
+            let permit = tokio::time::timeout(
+                Duration::from_secs(2),
+                Arc::clone(&electrum_backend.rebroadcast_in_flight).acquire_owned(),
+            )
+            .await
+            .expect("electrum blocking worker must exit at deadline and release permit")
+            .expect("semaphore open");
+            drop(permit);
+            assert_eq!(
+                electrum_accepts.load(Ordering::SeqCst),
+                1,
+                "zero-retry electrum broadcast client must not reconnect or retry after timeout"
+            );
+            electrum_server.abort();
+
+            // 2. Bitcoin RPC stalled server (direct transport timeout + expired deadline check)
+            let rpc_listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind stalled rpc");
+            let rpc_addr = rpc_listener.local_addr().expect("rpc addr");
+            let rpc_accepts = Arc::new(AtomicUsize::new(0));
+            let rpc_accepts_clone = Arc::clone(&rpc_accepts);
+            let rpc_server = tokio::spawn(async move {
+                loop {
+                    let Ok((_stream, _)) = rpc_listener.accept().await else {
+                        break;
+                    };
+                    rpc_accepts_clone.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+            });
+
+            let rpc_config = crate::BitcoinRpcConfig {
+                host: rpc_addr.ip().to_string(),
+                port: rpc_addr.port(),
+                user: "user".to_string(),
+                password: "pass".to_string(),
+                wallet_rescan_from_height: None,
+            };
+            let rpc_start = std::time::Instant::now();
+            let err = crate::chain::bitcoin_rpc::broadcast_bitcoin_rpc_with_options(
+                &rpc_config,
+                tx_e.clone(),
+                Some(rpc_start + Duration::from_secs(1)),
+                None,
+                None,
+            )
+            .await
+            .expect_err("stalled RPC broadcast must fail at deadline");
+            assert_eq!(err.kind, crate::chain::BroadcastErrorKind::Transient);
+            assert!(
+                rpc_start.elapsed() < Duration::from_secs(3),
+                "single-attempt RPC worker must exit promptly at deadline (took {:?})",
+                rpc_start.elapsed()
+            );
+            assert_eq!(
+                rpc_accepts.load(Ordering::SeqCst),
+                1,
+                "single-attempt RPC transport must never reconnect or retry after timeout"
+            );
+
+            // Expired deadline must not connect at all.
+            let expired_err = crate::chain::bitcoin_rpc::broadcast_bitcoin_rpc_with_options(
+                &rpc_config,
+                tx_e,
+                Some(std::time::Instant::now() - Duration::from_millis(10)),
+                None,
+                None,
+            )
+            .await
+            .expect_err("expired deadline must fail without submitting");
+            assert_eq!(
+                expired_err.kind,
+                crate::chain::BroadcastErrorKind::Transient
+            );
+            assert_eq!(rpc_accepts.load(Ordering::SeqCst), 1);
+            rpc_server.abort();
+        }
+
+        /// Healthy Electrum connections returning either accepted responses or
+        /// protocol rejections (e.g. `mempool min fee` or unrecognized JSON-RPC
+        /// errors) must be cached and reused across ticks without reconnecting.
+        #[cfg(feature = "electrum")]
+        #[tokio::test]
+        async fn electrum_retries_reuse_connection_across_success_and_protocol_rejections() {
+            use std::sync::atomic::Ordering;
+
+            for return_rejections in [false, true] {
+                let (addr, connections, broadcasts, server) =
+                    spawn_mock_electrum_server(move |count, id| {
+                        if return_rejections {
+                            let msg = if count < 2 {
+                                "mempool min fee not met"
+                            } else {
+                                "unrecognized server policy message"
+                            };
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": 1, "message": msg }
+                            })
+                        } else {
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": TEST_TXID
+                            })
+                        }
+                    })
+                    .await;
+
+                let kv = cdk_sqlite::mint::memory::empty()
+                    .await
+                    .expect("in-memory kv");
+                let (backend, _tmp) = build_test_instance_with_source_and_kv(
+                    ChainSource::Electrum(crate::ElectrumConfig {
+                        url: format!("tcp://{addr}"),
+                        batch_size: 10,
+                    }),
+                    Arc::new(kv),
+                )
+                .await;
+
+                let tx = build_wallet_relevant_send_tx(&backend).await;
+                track_unconfirmed_tx(&backend, &tx, crate::util::unix_now()).await;
+                store_broadcast_batch(&backend, Uuid::new_v4(), &tx, Some(Uuid::new_v4())).await;
+
+                let cancel = CancellationToken::new();
+                // A short-budget tick (< max_timeout) must NOT cache a
+                // short-timeout Electrum client that would poison later ticks.
+                backend
+                    .rebroadcast_stuck_batches_with_budget(&cancel, 4, Duration::from_millis(500))
+                    .await
+                    .expect("short-budget electrum tick");
+                assert!(
+                    backend
+                        .electrum_broadcast_client
+                        .lock()
+                        .expect("cache lock")
+                        .is_none(),
+                    "short-budget Electrum client must not be cached for later full-budget ticks"
+                );
+                let connections_after_short = connections.load(Ordering::SeqCst);
+
+                for _ in 0..3 {
+                    backend
+                        .rebroadcast_stuck_batches(&cancel)
+                        .await
+                        .expect("electrum rebroadcast tick");
+                }
+
+                assert_eq!(broadcasts.load(Ordering::SeqCst), 4);
+                assert_eq!(
+                    connections.load(Ordering::SeqCst),
+                    connections_after_short + 1,
+                    "full-budget Electrum retries (return_rejections={return_rejections}) must reuse one cached connection"
+                );
+                server.abort();
+            }
+        }
+
+        /// If startup recovery failed to repair a `Batched` intent and the
+        /// transaction confirms before the next reconciliation, reconciliation
+        /// must repair and finalize the intent without rebroadcasting the
+        /// confirmed transaction.
+        #[tokio::test]
+        async fn reconciliation_repairs_and_finalizes_confirmed_batch_without_rebroadcasting() {
+            let (url, recorded, server) =
+                spawn_mock_esplora_broadcast_server("200 OK", TEST_TXID.to_string()).await;
+            let (backend, _tmp) = build_test_instance_with_esplora(url).await;
+            let tx = build_wallet_relevant_send_tx(&backend).await;
+            let batch_id = Uuid::new_v4();
+            let quote_id = QuoteId::UUID(Uuid::new_v4());
+
+            let pending = SendIntent::new(
+                &backend.storage,
+                quote_id.to_string(),
+                "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080".to_string(),
+                10_000,
+                1_000,
+                PaymentTier::Immediate,
+                PaymentMetadata::default(),
+            )
+            .await
+            .expect("create intent");
+            let batched = pending
+                .assign_to_batch(&backend.storage, batch_id)
+                .await
+                .expect("assign intent to batch");
+            let intent_id = batched.intent_id;
+
+            store_broadcast_batch(&backend, batch_id, &tx, Some(intent_id)).await;
+            confirm_tx_in_wallet(&backend, &tx).await;
+
+            let mut events = backend.payment_sender.subscribe();
+            let cancel = CancellationToken::new();
+            backend.run_reconciliation(&cancel).await;
+
+            assert!(
+                backend
+                    .storage
+                    .get_send_intent(&intent_id)
+                    .await
+                    .expect("load active intent")
+                    .is_none(),
+                "confirmed batch intent must be repaired and finalized"
+            );
+            assert!(
+                backend
+                    .storage
+                    .get_finalized_intent(&intent_id)
+                    .await
+                    .expect("load finalized tombstone")
+                    .is_some(),
+                "finalized tombstone must be written after confirmed-batch repair"
+            );
+            let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+                .await
+                .expect("settled event emitted")
+                .expect("event channel open");
+            assert!(matches!(
+                event,
+                cdk_common::payment::Event::PaymentSuccessful { quote_id: qid, .. } if qid == quote_id
+            ));
+            assert!(
+                recorded.lock().await.is_empty(),
+                "confirmed batch must not be rebroadcast after repair"
+            );
+            server.abort();
+        }
+
+        type KvMap =
+            Arc<std::sync::Mutex<std::collections::HashMap<(String, String, String), Vec<u8>>>>;
+
+        type PauseHook = (
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        );
+
+        /// In-memory read-committed KVStore that can pause a single
+        /// `SEND_INTENT_NAMESPACE` read inside a transaction to test CAS races.
+        struct PausingKvStore {
+            data: KvMap,
+            pause_once: Arc<std::sync::Mutex<Option<PauseHook>>>,
+        }
+
+        impl PausingKvStore {
+            fn new() -> Self {
+                Self {
+                    data: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                    pause_once: Arc::new(std::sync::Mutex::new(None)),
+                }
+            }
+
+            fn arm_pause(
+                &self,
+            ) -> (
+                tokio::sync::oneshot::Receiver<()>,
+                tokio::sync::oneshot::Sender<()>,
+            ) {
+                let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+                let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+                *self.pause_once.lock().expect("lock pause hook") = Some((entered_tx, resume_rx));
+                (entered_rx, resume_tx)
+            }
+        }
+
+        enum KvOp {
+            Put((String, String, String), Vec<u8>),
+            PutIfAbsent((String, String, String), Vec<u8>),
+            Cas((String, String, String), Vec<u8>, Vec<u8>),
+            Remove((String, String, String)),
+        }
+
+        struct PausingKvTx {
+            store: KvMap,
+            pause_once: Arc<std::sync::Mutex<Option<PauseHook>>>,
+            ops: Vec<KvOp>,
+        }
+
+        #[async_trait::async_trait]
+        impl cdk_common::database::DbTransactionFinalizer for PausingKvTx {
+            type Err = cdk_common::database::Error;
+            async fn commit(self: Box<Self>) -> Result<(), Self::Err> {
+                let mut data = self.store.lock().expect("lock kv");
+                for op in self.ops {
+                    match op {
+                        KvOp::Put(k, v) => {
+                            data.insert(k, v);
+                        }
+                        KvOp::PutIfAbsent(k, v) => {
+                            data.entry(k).or_insert(v);
+                        }
+                        KvOp::Cas(k, expected, replacement) => {
+                            if data.get(&k).map(Vec::as_slice) == Some(expected.as_slice()) {
+                                data.insert(k, replacement);
+                            }
+                        }
+                        KvOp::Remove(k) => {
+                            data.remove(&k);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            async fn rollback(self: Box<Self>) -> Result<(), Self::Err> {
+                Ok(())
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl cdk_common::database::KVStoreTransaction<cdk_common::database::Error> for PausingKvTx {
+            async fn kv_read(
+                &mut self,
+                p: &str,
+                s: &str,
+                k: &str,
+            ) -> Result<Option<Vec<u8>>, cdk_common::database::Error> {
+                let val = self
+                    .store
+                    .lock()
+                    .expect("lock kv")
+                    .get(&(p.to_string(), s.to_string(), k.to_string()))
+                    .cloned();
+                if val.is_some() && s == crate::storage::SEND_INTENT_NAMESPACE {
+                    let hook = self.pause_once.lock().expect("lock pause hook").take();
+                    if let Some((entered_tx, resume_rx)) = hook {
+                        let _ = entered_tx.send(());
+                        let _ = resume_rx.await;
+                    }
+                }
+                Ok(val)
+            }
+            async fn kv_write(
+                &mut self,
+                p: &str,
+                s: &str,
+                k: &str,
+                v: &[u8],
+            ) -> Result<(), cdk_common::database::Error> {
+                self.ops.push(KvOp::Put(
+                    (p.to_string(), s.to_string(), k.to_string()),
+                    v.to_vec(),
+                ));
+                Ok(())
+            }
+            async fn kv_write_if_absent(
+                &mut self,
+                p: &str,
+                s: &str,
+                k: &str,
+                v: &[u8],
+            ) -> Result<bool, cdk_common::database::Error> {
+                let key = (p.to_string(), s.to_string(), k.to_string());
+                let absent = !self.store.lock().expect("lock kv").contains_key(&key);
+                if absent {
+                    self.ops.push(KvOp::PutIfAbsent(key, v.to_vec()));
+                }
+                Ok(absent)
+            }
+            async fn kv_remove(
+                &mut self,
+                p: &str,
+                s: &str,
+                k: &str,
+            ) -> Result<(), cdk_common::database::Error> {
+                self.ops
+                    .push(KvOp::Remove((p.to_string(), s.to_string(), k.to_string())));
+                Ok(())
+            }
+            async fn kv_write_if_equals(
+                &mut self,
+                p: &str,
+                s: &str,
+                k: &str,
+                expected: &[u8],
+                replacement: &[u8],
+            ) -> Result<bool, cdk_common::database::Error> {
+                let key = (p.to_string(), s.to_string(), k.to_string());
+                let matches = self
+                    .store
+                    .lock()
+                    .expect("lock kv")
+                    .get(&key)
+                    .map(Vec::as_slice)
+                    == Some(expected);
+                if matches {
+                    self.ops
+                        .push(KvOp::Cas(key, expected.to_vec(), replacement.to_vec()));
+                }
+                Ok(matches)
+            }
+            async fn kv_list(
+                &mut self,
+                p: &str,
+                s: &str,
+            ) -> Result<Vec<String>, cdk_common::database::Error> {
+                Ok(self
+                    .store
+                    .lock()
+                    .expect("lock kv")
+                    .keys()
+                    .filter(|(kp, ks, _)| kp == p && ks == s)
+                    .map(|(_, _, k)| k.clone())
+                    .collect())
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl cdk_common::database::KVStoreDatabase for PausingKvStore {
+            type Err = cdk_common::database::Error;
+            async fn kv_read(
+                &self,
+                p: &str,
+                s: &str,
+                k: &str,
+            ) -> Result<Option<Vec<u8>>, Self::Err> {
+                Ok(self
+                    .data
+                    .lock()
+                    .expect("lock kv")
+                    .get(&(p.to_string(), s.to_string(), k.to_string()))
+                    .cloned())
+            }
+            async fn kv_list(&self, p: &str, s: &str) -> Result<Vec<String>, Self::Err> {
+                Ok(self
+                    .data
+                    .lock()
+                    .expect("lock kv")
+                    .keys()
+                    .filter(|(kp, ks, _)| kp == p && ks == s)
+                    .map(|(_, _, k)| k.clone())
+                    .collect())
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl cdk_common::database::KVStore for PausingKvStore {
+            async fn begin_transaction(
+                &self,
+            ) -> Result<
+                Box<dyn cdk_common::database::KVStoreTransaction<Self::Err> + Send + Sync>,
+                cdk_common::database::Error,
+            > {
+                Ok(Box::new(PausingKvTx {
+                    store: Arc::clone(&self.data),
+                    pause_once: Arc::clone(&self.pause_once),
+                    ops: Vec::new(),
+                }))
+            }
+        }
+
+        /// True concurrent interleaving: CAS rejects a stale `mark_broadcast`
+        /// after concurrent finalization without recreating the active row or
+        /// outpoint index, while matching concurrent/sequential repair succeeds
+        /// idempotently.
+        #[tokio::test]
+        async fn mark_broadcast_does_not_recreate_finalized_intent_after_concurrent_repair() {
+            let kv = Arc::new(PausingKvStore::new());
+            let storage = Arc::new(crate::storage::BdkStorage::new(Arc::clone(&kv)
+                as Arc<
+                    dyn cdk_common::database::KVStore<Err = cdk_common::database::Error>
+                        + Send
+                        + Sync,
+                >));
+            let batch_id = Uuid::new_v4();
+            let repaired_outpoint = format!("{TEST_TXID}:0");
+            let stale_outpoint = format!("{TEST_TXID}:1");
+
+            let new_batched = |quote: &str| {
+                let storage = Arc::clone(&storage);
+                let quote = quote.to_string();
+                async move {
+                    SendIntent::new(
+                        &storage,
+                        quote,
+                        "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080".to_string(),
+                        25_000,
+                        1_000,
+                        PaymentTier::Immediate,
+                        PaymentMetadata::default(),
+                    )
+                    .await
+                    .expect("create pending intent")
+                    .assign_to_batch(&storage, batch_id)
+                    .await
+                    .expect("assign to batch")
+                }
+            };
+
+            // 1. Stale writer paused mid-transaction must fail after concurrent finalization.
+            let initial_batched = new_batched("quote-concurrent-repair").await;
+            let intent_id = initial_batched.intent_id;
+            let (paused_rx, resume_tx) = kv.arm_pause();
+
+            let stale_storage = Arc::clone(&storage);
+            let stale_batched = initial_batched.clone();
+            let stale_outpoint_arg = stale_outpoint.clone();
+            let stale_writer = tokio::spawn(async move {
+                stale_batched
+                    .mark_broadcast(
+                        &stale_storage,
+                        TEST_TXID.to_string(),
+                        stale_outpoint_arg,
+                        500,
+                    )
+                    .await
+            });
+
+            paused_rx.await.expect("stale writer paused");
+            let repaired = initial_batched
+                .mark_broadcast(
+                    &storage,
+                    TEST_TXID.to_string(),
+                    repaired_outpoint.clone(),
+                    500,
+                )
+                .await
+                .expect("reconciliation repair");
+            repaired.finalize(&storage).await.expect("finalize");
+
+            let _ = resume_tx.send(());
+            let err = stale_writer
+                .await
+                .expect("stale writer task")
+                .expect_err("stale mark_broadcast CAS must reject after concurrent finalization");
+            assert!(matches!(err, crate::error::Error::Wallet(_)));
+            assert!(storage.get_send_intent(&intent_id).await.unwrap().is_none());
+            assert!(storage
+                .get_quote_id_by_send_outpoint(&stale_outpoint)
+                .await
+                .unwrap()
+                .is_none());
+            assert_eq!(
+                storage
+                    .get_quote_id_by_send_outpoint(&repaired_outpoint)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("quote-concurrent-repair")
+            );
+            assert!(storage
+                .get_finalized_intent(&intent_id)
+                .await
+                .unwrap()
+                .is_some());
+
+            // 2. Concurrent & sequential matching repairs succeed idempotently.
+            let batched_idem = new_batched("quote-idempotent-repair").await;
+            let (paused_idem_rx, resume_idem_tx) = kv.arm_pause();
+            let idem_storage = Arc::clone(&storage);
+            let idem_batched = batched_idem.clone();
+            let idem_outpoint = repaired_outpoint.clone();
+            let hot_path_writer = tokio::spawn(async move {
+                idem_batched
+                    .mark_broadcast(&idem_storage, TEST_TXID.to_string(), idem_outpoint, 500)
+                    .await
+            });
+
+            paused_idem_rx.await.expect("hot-path writer paused");
+            batched_idem
+                .clone()
+                .mark_broadcast(
+                    &storage,
+                    TEST_TXID.to_string(),
+                    repaired_outpoint.clone(),
+                    500,
+                )
+                .await
+                .expect("reconciliation repair");
+            let _ = resume_idem_tx.send(());
+            let awaiting = hot_path_writer
+                .await
+                .expect("hot-path writer task")
+                .expect("matching concurrent repair must succeed idempotently");
+            assert_eq!(awaiting.state.outpoint, repaired_outpoint);
+
+            batched_idem
+                .mark_broadcast(&storage, TEST_TXID.to_string(), repaired_outpoint, 500)
+                .await
+                .expect("sequential mark_broadcast with matching fields must be idempotent");
         }
     }
 }
