@@ -12,15 +12,92 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::nut00::Witness;
+use super::nut01::PublicKey;
 use super::nut10::Secret;
-use super::nut11::valid_signatures;
-use super::{Conditions, Proof};
-use crate::nut10::get_pubkeys_and_required_sigs;
-use crate::nut11::extract_signatures_from_witness;
+use super::nut11::conditions::{
+    check_duplicate_pubkeys, refund_path_from_conditions, Conditions, RefundPath,
+};
+use super::nut11::{extract_signatures_from_witness, valid_signatures};
+use super::Proof;
 use crate::util::{hex, unix_time};
 use crate::SpendingConditions;
 
 pub mod serde_htlc_witness;
+
+/// Spending requirements for HTLC verification
+///
+/// Returned by [`get_htlc_requirements`] to indicate what conditions must be
+/// met to spend an HTLC-locked proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HTLCRequirements {
+    /// Public keys that can provide valid signatures (receiver path)
+    pub pubkeys: Vec<PublicKey>,
+    /// Minimum number of signatures required from the receiver pubkeys
+    pub required_sigs: u64,
+    /// Refund path (available after locktime)
+    /// Per NUT-14: receiver path is ALWAYS available, refund path is available after locktime
+    pub refund_path: Option<RefundPath>,
+}
+
+/// Enforce the HTLC construction rules over a condition set.
+pub(crate) fn validate_htlc(conditions: Option<&Conditions>) -> Result<(), super::nut11::Error> {
+    let Some(conditions) = conditions else {
+        return Ok(());
+    };
+
+    if let Some(pubkeys) = conditions.pubkeys.as_deref() {
+        check_duplicate_pubkeys(pubkeys)?;
+    }
+    if let Some(refund_keys) = conditions.refund_keys.as_deref() {
+        check_duplicate_pubkeys(refund_keys)?;
+    }
+
+    conditions.validate(0)
+}
+
+/// Get the relevant public keys and required signature count for HTLC verification.
+///
+/// Per NUT-14:
+/// - Receiver path (preimage + pubkeys): ALWAYS available
+/// - Sender/Refund path (refund keys, no preimage): available AFTER locktime
+pub(crate) fn get_htlc_requirements(
+    secret: &Secret,
+    current_time: u64,
+) -> Result<HTLCRequirements, Error> {
+    debug_assert!(
+        secret.kind() == super::Kind::HTLC,
+        "get_htlc_requirements called with invalid kind - this is a bug"
+    );
+
+    let conditions: Conditions = secret
+        .secret_data()
+        .tags()
+        .cloned()
+        .unwrap_or_default()
+        .try_into()?;
+
+    // HTLC: receiver path (preimage + pubkeys) is ALWAYS available per NUT-14
+    let pubkeys = conditions.pubkeys.clone().unwrap_or_default();
+
+    if !pubkeys.is_empty() {
+        check_duplicate_pubkeys(&pubkeys)?;
+    }
+
+    let required_sigs = if pubkeys.is_empty() {
+        0
+    } else {
+        conditions.num_sigs.unwrap_or(1)
+    };
+
+    // Refund path is available after locktime
+    let refund_path = refund_path_from_conditions(&conditions, current_time)?;
+
+    Ok(HTLCRequirements {
+        pubkeys,
+        required_sigs,
+        refund_path,
+    })
+}
 
 /// NUT14 Errors
 #[derive(Debug, Error)]
@@ -145,10 +222,7 @@ impl Proof {
         // Get the spending requirements (includes both receiver and refund paths)
         let now = unix_time();
         let requirements =
-            super::nut10::get_pubkeys_and_required_sigs(&secret, now).map_err(|err| match err {
-                super::nut10::Error::NUT14(nut14_err) => nut14_err,
-                _ => Error::SpendConditionsNotMet,
-            })?;
+            get_htlc_requirements(&secret, now).map_err(|_| Error::SpendConditionsNotMet)?;
 
         // Extract a witness for the receiver or refund path.
         let htlc_witness = match &self.witness {
@@ -312,7 +386,7 @@ pub(crate) fn verify_sig_all_htlc(first_input: &Proof, msg_to_sign: String) -> R
     let current_time = crate::util::unix_time();
 
     // Get the spending requirements (includes both receiver and refund paths)
-    let requirements = get_pubkeys_and_required_sigs(&first_secret, current_time)
+    let requirements = get_htlc_requirements(&first_secret, current_time)
         .map_err(|_| Error::SpendConditionsNotMet)?;
 
     // Try to extract HTLC witness and check if preimage is valid
@@ -898,9 +972,8 @@ mod tests {
         let nut10_secret = Nut10Secret::new(Kind::HTLC, SecretData::new(hash_str, Some(tags)));
         // Since we patched deserialization itself (TryFrom<Secret>), let's verify that
         // extracting the conditions out of a constructed secret will error
-        let conditions_res = crate::nuts::nut10::Conditions::try_from(
-            nut10_secret.secret_data().tags().cloned().unwrap(),
-        );
+        let conditions_res =
+            Conditions::try_from(nut10_secret.secret_data().tags().cloned().unwrap());
         assert!(
             conditions_res.is_err(),
             "Conditions should fail to parse due to n_sigs=0"
@@ -927,9 +1000,8 @@ mod tests {
 
         let nut10_secret = Nut10Secret::new(Kind::HTLC, SecretData::new(hash_str, Some(tags)));
 
-        let conditions_res = crate::nuts::nut10::Conditions::try_from(
-            nut10_secret.secret_data().tags().cloned().unwrap(),
-        );
+        let conditions_res =
+            Conditions::try_from(nut10_secret.secret_data().tags().cloned().unwrap());
         assert!(
             conditions_res.is_err(),
             "Conditions should fail to parse due to n_sigs=0"
@@ -1039,7 +1111,7 @@ mod tests {
     #[test]
     fn test_htlc_locktime_and_refund_keys_logic() {
         use crate::nuts::nut01::PublicKey;
-        use crate::nuts::nut10::Conditions;
+        use crate::nuts::nut11::Conditions;
 
         let correct_preimage_bytes = [42u8; 32]; // 32-byte preimage
         let hash = Sha256Hash::hash(&correct_preimage_bytes);
@@ -1103,7 +1175,7 @@ mod tests {
 
     #[test]
     fn test_htlc_generated_empty_refund_keys_are_omitted() {
-        use crate::nuts::nut10::Conditions;
+        use crate::nuts::nut11::Conditions;
 
         let preimage_bytes = [42u8; 32];
         let hash = Sha256Hash::hash(&preimage_bytes);
@@ -1178,6 +1250,29 @@ mod tests {
         assert!(matches!(
             proof.verify_htlc(),
             Err(Error::SpendConditionsNotMet)
+        ));
+    }
+
+    /// The secret is built from raw parts rather than through
+    /// [`SpendingConditions`], which rejects the duplicate: a hostile token can
+    /// still carry both keys, and verification has to reject it.
+    #[test]
+    fn test_htlc_rejects_duplicate_receiver_pubkeys() {
+        let pubkey = SecretKey::generate().public_key();
+        let secret = Nut10Secret::new(
+            Kind::HTLC,
+            SecretData::new(
+                "5c23fc3aec9d985bd5fc88ca8bceaccc52cf892715dd94b42b84f1b43350751e",
+                Some(Conditions {
+                    pubkeys: Some(vec![pubkey, pubkey]),
+                    ..Default::default()
+                }),
+            ),
+        );
+
+        assert!(matches!(
+            get_htlc_requirements(&secret, 0),
+            Err(Error::NUT11(crate::nuts::nut11::Error::DuplicatePubkey))
         ));
     }
 }

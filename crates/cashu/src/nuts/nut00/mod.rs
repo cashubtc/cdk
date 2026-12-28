@@ -1195,11 +1195,11 @@ impl PreMintSecrets {
         amount: Amount,
         amount_split_target: &SplitTarget,
         receiver_pubkey: PublicKey,
-        conditions: Option<crate::nuts::nut10::Conditions>,
+        conditions: Option<crate::nuts::nut11::Conditions>,
         ephemeral_keys: &[crate::nuts::nut01::SecretKey],
         fee_and_amounts: &FeeAndAmounts,
     ) -> Result<Self, Error> {
-        use crate::nuts::nut10::spending_conditions::{check_locking_slots, validate_p2pk};
+        use crate::nuts::nut11::conditions::{check_locking_slots, validate_p2pk};
         use crate::nuts::nut28::{blind_public_key, ecdh_kdf};
 
         let amount_split = amount.split_targeted(amount_split_target, fee_and_amounts)?;
@@ -2329,9 +2329,7 @@ pub(super) mod tests {
         assert!(
             matches!(
                 err,
-                Error::NUT10(crate::nuts::nut10::Error::NUT11(
-                    crate::nuts::nut11::Error::DuplicatePubkey
-                ))
+                Error::NUT11(crate::nuts::nut11::Error::DuplicatePubkey)
             ),
             "Expected DuplicatePubkey, got: {err:?}"
         );
@@ -2433,9 +2431,7 @@ pub(super) mod tests {
             assert!(
                 matches!(
                     err,
-                    Error::NUT10(crate::nuts::nut10::Error::NUT11(
-                        crate::nuts::nut11::Error::TooManyPubkeys { slots: 12 }
-                    ))
+                    Error::NUT11(crate::nuts::nut11::Error::TooManyPubkeys { slots: 12 })
                 ),
                 "Expected TooManyPubkeys, got: {err:?}"
             );

@@ -1,4 +1,4 @@
-//! NUT-10: Spending Conditions tags
+//! NUT-11: Spending Conditions tags
 
 use std::fmt;
 use std::str::FromStr;
@@ -7,9 +7,8 @@ use serde::de::Error as DeserializerError;
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use super::{Error, SigFlag};
 use crate::nut01::PublicKey;
-use crate::nut10::Error;
-use crate::SigFlag;
 
 /// P2PK and HTLC Spending condition tags
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
@@ -113,7 +112,7 @@ where
         let tag_kind = tag.first().map(TagKind::from).ok_or(Error::KindNotFound)?;
 
         match tag_kind {
-            TagKind::SigFlag => Ok(Tag::SigFlag(SigFlag::from_str(
+            TagKind::SigFlag => Ok(Self::SigFlag(SigFlag::from_str(
                 tag.get(1).ok_or(Error::TagValueNotFound)?.as_ref(),
             )?)),
             TagKind::NSigs => {
@@ -123,11 +122,11 @@ where
                     .as_ref()
                     .parse()?;
                 if sigs == 0 {
-                    return Err(Error::NUT11(crate::nut11::Error::ZeroSignaturesRequired));
+                    return Err(Error::ZeroSignaturesRequired);
                 }
-                Ok(Tag::NSigs(sigs))
+                Ok(Self::NSigs(sigs))
             }
-            TagKind::Locktime => Ok(Tag::LockTime(
+            TagKind::Locktime => Ok(Self::LockTime(
                 tag.get(1)
                     .ok_or(Error::TagValueNotFound)?
                     .as_ref()
@@ -166,9 +165,9 @@ where
                     .as_ref()
                     .parse()?;
                 if sigs == 0 {
-                    return Err(Error::NUT11(crate::nut11::Error::ZeroSignaturesRequired));
+                    return Err(Error::ZeroSignaturesRequired);
                 }
-                Ok(Tag::NSigsRefund(sigs))
+                Ok(Self::NSigsRefund(sigs))
             }
             TagKind::Custom(name) => {
                 let tags = tag

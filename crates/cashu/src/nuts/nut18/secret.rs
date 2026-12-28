@@ -108,8 +108,7 @@ mod tests {
     fn test_request_rejects_duplicate_p2pk_key() {
         use std::str::FromStr;
 
-        use crate::nuts::nut10::Conditions;
-        use crate::nuts::nut11::Error as Nut11Error;
+        use crate::nuts::nut11::{Conditions, Error as Nut11Error};
         use crate::PublicKey;
 
         let key = PublicKey::from_str(
