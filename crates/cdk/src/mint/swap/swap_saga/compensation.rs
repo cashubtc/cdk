@@ -68,6 +68,11 @@ impl RemoveSwapSetup {
     /// transaction that the swap did not finalize and that these inputs are
     /// still this operation's.
     ///
+    /// Finalization locks blinded-signature rows before proof rows, so the
+    /// removal takes them in that same order. An unsigned-output filter keeps
+    /// the earlier deletion harmless on a swap that finalized, and the state
+    /// check still reads the proof rows under their lock.
+    ///
     /// # Errors
     ///
     /// Reports the inputs of one operation holding more than one state, which
@@ -106,6 +111,10 @@ impl RemoveSwapSetup {
             return Ok(CompensationOutcome::NothingToRemove);
         }
 
+        if !self.blinded_secrets.is_empty() {
+            tx.delete_blinded_messages(&self.blinded_secrets).await?;
+        }
+
         let state = tx.get_proofs(&owned_ys).await?.state;
 
         if state == State::Spent {
@@ -126,10 +135,6 @@ impl RemoveSwapSetup {
             owned_ys.len(),
             self.operation_id
         );
-
-        if !self.blinded_secrets.is_empty() {
-            tx.delete_blinded_messages(&self.blinded_secrets).await?;
-        }
 
         tx.remove_proofs(&owned_ys, None).await?;
 
