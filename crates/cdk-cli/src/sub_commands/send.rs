@@ -62,6 +62,13 @@ pub struct SendSubCommand {
     animate: bool,
 }
 
+impl SendSubCommand {
+    /// Whether this send command must remain offline.
+    pub fn is_offline(&self) -> bool {
+        self.offline
+    }
+}
+
 pub async fn send(
     wallet_repository: &WalletRepository,
     sub_command_args: &SendSubCommand,

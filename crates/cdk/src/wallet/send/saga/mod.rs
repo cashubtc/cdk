@@ -599,6 +599,8 @@ impl<'a> SendSaga<'a, Initial> {
     ///
     /// Refreshes keysets (if online), selects and reserves proofs for the
     /// requested amount, and splits proofs between direct send and swap.
+    /// Offline sends always use [`KeysetLoadPolicy::CacheOnly`] regardless of
+    /// the configured policy.
     ///
     /// Registers compensation to revert proof reservation on failure.
     #[instrument(skip_all)]
@@ -613,7 +615,11 @@ impl<'a> SendSaga<'a, Initial> {
             self.state_data.operation_id
         );
 
-        let keyset_policy = self.state_data.keyset_policy;
+        let keyset_policy = if opts.send_kind.is_offline() {
+            KeysetLoadPolicy::CacheOnly
+        } else {
+            self.state_data.keyset_policy
+        };
 
         let snapshot = self.wallet.load_keysets_with_active(keyset_policy).await?;
         let keyset_fees = snapshot.fees_and_amounts();
@@ -2676,5 +2682,316 @@ mod tests {
             .await
             .unwrap();
         assert!(reserved.is_empty());
+    }
+
+    fn network_call_counts(mock: &MockMintConnector) -> (usize, usize, usize, usize, usize) {
+        (
+            mock.mint_info_requests
+                .load(std::sync::atomic::Ordering::Relaxed),
+            mock.keyset_list_requests
+                .load(std::sync::atomic::Ordering::Relaxed),
+            mock.get_mint_keyset_requests().len(),
+            mock.captured_swap_requests().len(),
+            mock.check_state_requests().len(),
+        )
+    }
+
+    fn assert_no_network_calls(
+        mock: &MockMintConnector,
+        before: (usize, usize, usize, usize, usize),
+    ) {
+        assert_eq!(
+            network_call_counts(mock),
+            before,
+            "offline send must not make any network requests"
+        );
+    }
+
+    async fn seed_cached_keysets_in_db(
+        db: &Arc<dyn WalletDatabase<DatabaseError> + Send + Sync>,
+        keysets: &[crate::nuts::KeySet],
+    ) {
+        let mint_url = test_mint_url();
+        db.add_mint(mint_url.clone(), None).await.unwrap();
+        let infos: Vec<crate::nuts::KeySetInfo> = keysets
+            .iter()
+            .map(|ks| crate::nuts::KeySetInfo {
+                id: ks.id,
+                unit: ks.unit.clone(),
+                active: ks.active.unwrap_or(true),
+                input_fee_ppk: ks.input_fee_ppk,
+                final_expiry: ks.final_expiry,
+            })
+            .collect();
+        db.add_mint_keysets(mint_url, infos).await.unwrap();
+        for ks in keysets {
+            db.add_keys(ks.clone()).await.unwrap();
+        }
+    }
+
+    fn offline_opts(send_kind: SendKind) -> SendOptions {
+        SendOptions {
+            send_kind,
+            ..Default::default()
+        }
+    }
+
+    async fn setup_offline_wallet(
+        keysets: &[crate::nuts::KeySet],
+        proofs: Vec<ProofInfo>,
+    ) -> (
+        Arc<dyn WalletDatabase<DatabaseError> + Send + Sync>,
+        Arc<MockMintConnector>,
+        crate::Wallet,
+    ) {
+        let db = create_test_db().await;
+        if !keysets.is_empty() {
+            seed_cached_keysets_in_db(&db, keysets).await;
+        }
+        if !proofs.is_empty() {
+            db.update_proofs(proofs, vec![]).await.unwrap();
+        }
+        let mock = Arc::new(MockMintConnector::new());
+        mock.set_keysets_unavailable(true);
+        let wallet = create_test_wallet_with_mock(db.clone(), mock.clone()).await;
+        wallet.set_metadata_cache_ttl(Some(std::time::Duration::ZERO));
+        (db, mock, wallet)
+    }
+
+    /// `SendSaga::prepare` must enforce `CacheOnly` for offline sends even when
+    /// the caller leaves the default `CacheThenNetwork` policy or requests `Refresh`.
+    #[tokio::test]
+    async fn offline_send_saga_prepare_enforces_cache_only_without_caller_override() {
+        let keyset = test_keyset();
+        let (db, mock, wallet) =
+            setup_offline_wallet(&[], vec![test_proof_info(keyset.id, 64, test_mint_url())]).await;
+        let zero = network_call_counts(&mock);
+
+        // 1. Empty cache with default CacheThenNetwork policy: must fail locally with 0 network calls.
+        let err = SendSaga::new(&wallet)
+            .prepare(Amount::from(64), offline_opts(SendKind::OfflineExact))
+            .await
+            .expect_err("offline send with empty cache must fail locally");
+        assert!(matches!(err, crate::Error::UnknownKeySet));
+        assert_no_network_calls(&mock, zero);
+
+        // 2. Seed DB + expired TTL + unavailable network + Refresh policy: still 0 network calls.
+        seed_cached_keysets_in_db(&db, std::slice::from_ref(&keyset)).await;
+        let prepared = SendSaga::new(&wallet)
+            .with_keyset_policy(KeysetLoadPolicy::Refresh)
+            .prepare(Amount::from(64), offline_opts(SendKind::OfflineExact))
+            .await
+            .expect("offline send must ignore Refresh policy and read cached keysets");
+        let (token, _) = prepared.confirm(None).await.unwrap();
+        assert_eq!(token.value().unwrap(), Amount::from(64));
+        assert_no_network_calls(&mock, zero);
+    }
+
+    /// Even when every active keyset is expired (which triggers a refresh under
+    /// `CacheThenNetwork`), offline `SendSaga::prepare` must stay offline.
+    #[tokio::test]
+    async fn offline_send_never_refreshes_when_every_active_keyset_is_expired() {
+        let expired = make_expired_keyset();
+        let inactive = make_inactive_keyset();
+        let (_, mock, wallet) = setup_offline_wallet(
+            &[expired, inactive.clone()],
+            vec![test_proof_info(inactive.id, 64, test_mint_url())],
+        )
+        .await;
+        let zero = network_call_counts(&mock);
+
+        let prepared = SendSaga::new(&wallet)
+            .prepare(Amount::from(64), offline_opts(SendKind::OfflineExact))
+            .await
+            .expect("offline send must not refresh when active keyset is expired");
+        let (token, _) = prepared.confirm(None).await.unwrap();
+        assert_eq!(token.value().unwrap(), Amount::from(64));
+        assert_no_network_calls(&mock, zero);
+    }
+
+    /// Even with a usable active keyset when another keyset in DB is missing
+    /// public keys (so `has_missing_keys` is reached under `CacheThenNetwork`),
+    /// offline `SendSaga::prepare` must stay offline for both `OfflineExact`
+    /// and `OfflineTolerance`.
+    #[tokio::test]
+    async fn offline_send_never_refreshes_on_missing_keys_with_usable_active_keyset() {
+        let active = test_keyset();
+        let missing_keys_info = crate::nuts::KeySetInfo {
+            id: test_keyset_with_fee(500).id,
+            unit: CurrencyUnit::Sat,
+            active: false,
+            input_fee_ppk: 500,
+            final_expiry: None,
+        };
+        let (db, mock, wallet) = setup_offline_wallet(
+            std::slice::from_ref(&active),
+            vec![
+                test_proof_info(active.id, 64, test_mint_url()),
+                test_proof_info(active.id, 8, test_mint_url()),
+            ],
+        )
+        .await;
+        db.add_mint_keysets(test_mint_url(), vec![missing_keys_info])
+            .await
+            .unwrap();
+        let zero = network_call_counts(&mock);
+
+        let prepared_exact = SendSaga::new(&wallet)
+            .prepare(Amount::from(64), offline_opts(SendKind::OfflineExact))
+            .await
+            .expect("OfflineExact through SendSaga::new must not refresh on missing keys");
+        let (token, _) = prepared_exact.confirm(None).await.unwrap();
+        assert_eq!(token.value().unwrap(), Amount::from(64));
+        assert_no_network_calls(&mock, zero);
+
+        let prepared_tol = SendSaga::new(&wallet)
+            .prepare(
+                Amount::from(6),
+                offline_opts(SendKind::OfflineTolerance(Amount::from(2))),
+            )
+            .await
+            .expect("OfflineTolerance through SendSaga::new must not refresh on missing keys");
+        let (token, _) = prepared_tol.confirm(None).await.unwrap();
+        assert_eq!(token.value().unwrap(), Amount::from(8));
+        assert_no_network_calls(&mock, zero);
+    }
+
+    /// Full `Wallet::prepare_send` -> `confirm`/`cancel` offline matrix with
+    /// expired metadata TTL and unavailable network: OfflineExact, OfflineTolerance,
+    /// `include_fee`, memo/metadata, conditions, SignAndSend, and cancel all make
+    /// zero network requests.
+    #[tokio::test]
+    async fn wallet_offline_send_matrix_makes_zero_network_calls() {
+        let keyset = test_keyset_with_fee(1000);
+        let signing_key = SecretKey::generate();
+        let conditions = SpendingConditions::new_p2pk(signing_key.public_key(), None);
+        let mut locked_proof = test_proof(keyset.id, 32);
+        locked_proof.secret = crate::secret::Secret::try_from(conditions.clone()).unwrap();
+        let locked_info = ProofInfo::new(
+            locked_proof,
+            test_mint_url(),
+            State::Unspent,
+            CurrencyUnit::Sat,
+        )
+        .unwrap();
+
+        let (_, mock, wallet) = setup_offline_wallet(
+            std::slice::from_ref(&keyset),
+            vec![
+                test_proof_info(keyset.id, 16, test_mint_url()),
+                test_proof_info(keyset.id, 8, test_mint_url()),
+                test_proof_info(keyset.id, 4, test_mint_url()),
+                test_proof_info(keyset.id, 1, test_mint_url()),
+                locked_info,
+            ],
+        )
+        .await;
+        let zero = network_call_counts(&mock);
+
+        // 1. OfflineExact + metadata + memo + cancel
+        let mut metadata = HashMap::new();
+        metadata.insert("note".to_string(), "offline".to_string());
+        let prepared_cancel = wallet
+            .prepare_send(
+                Amount::from(16),
+                SendOptions {
+                    send_kind: SendKind::OfflineExact,
+                    include_fee: false,
+                    metadata: metadata.clone(),
+                    memo: Some(crate::wallet::SendMemo::for_token("cancel me")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("16-sat proof matches OfflineExact 16");
+        prepared_cancel.cancel().await.unwrap();
+        assert_no_network_calls(&mock, zero);
+
+        // 2. OfflineExact + confirm
+        let prepared_exact = wallet
+            .prepare_send(
+                Amount::from(16),
+                SendOptions {
+                    send_kind: SendKind::OfflineExact,
+                    include_fee: false,
+                    metadata,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let token = prepared_exact
+            .confirm(Some(crate::wallet::SendMemo::for_token("exact")))
+            .await
+            .unwrap();
+        assert_eq!(token.value().unwrap(), Amount::from(16));
+        assert_no_network_calls(&mock, zero);
+
+        // 3. OfflineTolerance within tolerance + include_fee (remaining: 8, 4, 1)
+        let prepared_tol = wallet
+            .prepare_send(
+                Amount::from(5),
+                SendOptions {
+                    send_kind: SendKind::OfflineTolerance(Amount::from(4)),
+                    include_fee: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("remaining proofs cover 5 + fee within tolerance 4");
+        let token = prepared_tol.confirm(None).await.unwrap();
+        assert!(token.value().unwrap() >= Amount::from(5));
+        assert_no_network_calls(&mock, zero);
+
+        // 4. OfflineTolerance exceeding tolerance fails locally (remaining: 4)
+        let err = wallet
+            .prepare_send(
+                Amount::from(2),
+                SendOptions {
+                    send_kind: SendKind::OfflineTolerance(Amount::from(1)),
+                    include_fee: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("cannot form 2..=3 from remaining {4} offline");
+        assert!(matches!(err, crate::Error::InsufficientFunds));
+        assert_no_network_calls(&mock, zero);
+
+        // 5. Conditions with no matching proofs fails locally (no forced swap)
+        let other_conditions =
+            SpendingConditions::new_p2pk(SecretKey::generate().public_key(), None);
+        let err = wallet
+            .prepare_send(
+                Amount::from(4),
+                SendOptions {
+                    send_kind: SendKind::OfflineExact,
+                    conditions: Some(other_conditions),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("offline send with unmatched conditions must not swap");
+        assert!(matches!(err, crate::Error::InsufficientFunds));
+        assert_no_network_calls(&mock, zero);
+
+        // 6. Matching P2PK proof with SignAndSend signs and confirms locally
+        let prepared_p2pk = wallet
+            .prepare_send(
+                Amount::from(32),
+                SendOptions {
+                    send_kind: SendKind::OfflineExact,
+                    conditions: Some(conditions),
+                    p2pk_locked_proof_send_mode:
+                        cdk_common::wallet::P2PKLockedProofSendMode::SignAndSend,
+                    p2pk_signing_keys: vec![signing_key],
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("offline SignAndSend should prepare locally");
+        let token = prepared_p2pk.confirm(None).await.unwrap();
+        assert_eq!(token.value().unwrap(), Amount::from(32));
+        assert_no_network_calls(&mock, zero);
     }
 }
