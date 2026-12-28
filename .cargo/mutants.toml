@@ -200,6 +200,9 @@ exclude_re = [
     # MeltMethodSettingsVisitor::expecting - just a diagnostic string for deserialization errors
     "crates/cashu/src/nuts/nut05.rs:.*MeltMethodSettingsVisitor.*expecting",
 
+    # RawOptionsMapVisitor::expecting - just a diagnostic string for deserialization errors
+    "crates/cashu/src/util/serde_helpers.rs:.*RawOptionsMapVisitor.*expecting",
+
     # Debug impls for the NUT-16 UR encoder/decoder are diagnostics-only
     # (progress/state reporting); the exact debug text is not a public contract.
     "crates/cashu/src/nuts/nut16.rs:.*impl fmt::Debug for TokenUrEncoder.*fmt",
