@@ -625,7 +625,7 @@ mod tests {
         let mock = Arc::new(MockMintConnector::new());
         mock.set_mint_keys_response(Ok(vec![active, inactive]));
         mock.set_keysets_unavailable(true);
-        mock._set_restore_response(Ok(RestoreResponse {
+        mock.set_restore_response(Ok(RestoreResponse {
             outputs: vec![],
             signatures: vec![],
         }));

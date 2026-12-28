@@ -116,6 +116,7 @@ mod tests {
                 counter_start: Some(0),
                 counter_end: Some(10),
                 blinded_messages: None,
+                conditional_outputs: None,
             }),
         )
     }

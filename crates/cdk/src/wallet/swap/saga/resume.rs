@@ -17,8 +17,7 @@ use cdk_common::wallet::{OperationData, SwapOperationData, SwapSagaState, Wallet
 use cdk_common::Amount;
 use tracing::instrument;
 
-use crate::dhke::hash_to_curve;
-use crate::nuts::{PreMintSecrets, State};
+use crate::nuts::State;
 use crate::wallet::recovery::{
     InputStatus, OutputRecoveryMode, OutputRecoveryResult, RecoveryAction, RecoveryHelpers,
     ReplayOutcome,
@@ -126,6 +125,7 @@ impl Wallet {
                     data.blinded_messages.as_deref(),
                     data.counter_start,
                     data.counter_end,
+                    data.conditional_outputs.as_deref(),
                     &reserved_proofs,
                 )
                 .await?
@@ -240,20 +240,17 @@ impl Wallet {
         }
 
         let keyset_id = blinded_messages[0].keyset_id;
-        let premint_secrets = PreMintSecrets::restore_batch(keyset_id, &self.seed, start, end)?;
-        let premints_by_blinded_secret: HashMap<_, _> = premint_secrets
-            .secrets
-            .iter()
-            .map(|premint| (premint.blinded_message.blinded_secret, premint))
-            .collect();
+        let recoverable =
+            self.recoverable_outputs(keyset_id, start, end, data.conditional_outputs.as_deref())?;
 
         let mut expected = HashMap::new();
 
         for output in blinded_messages {
-            let Some(premint) = premints_by_blinded_secret.get(&output.blinded_secret) else {
+            let Some(premint) = recoverable.get(&output.blinded_secret) else {
                 tracing::debug!(
-                    "Swap saga {} - stored outputs are not derived from counters {}..{}, \
-                     so the database cannot answer whether the swap went through",
+                    "Swap saga {} - the stored outputs are not covered by counters {}..{} or by \
+                     the recorded conditional outputs, so the database cannot answer whether the \
+                     swap went through",
                     saga_id,
                     start,
                     end
@@ -261,10 +258,8 @@ impl Wallet {
                 return Ok(false);
             };
 
-            let y = hash_to_curve(&premint.secret.to_bytes())?;
-
             if expected
-                .insert(y, (output.amount, output.keyset_id))
+                .insert(premint.y()?, (output.amount, output.keyset_id))
                 .is_some()
             {
                 return Err(Error::DuplicateOutputs);
@@ -351,6 +346,7 @@ impl Wallet {
                 data.blinded_messages.as_deref(),
                 data.counter_start,
                 data.counter_end,
+                data.conditional_outputs.as_deref(),
                 OutputRecoveryMode::Complete,
             )
             .await?;
@@ -400,12 +396,17 @@ mod tests {
     use bip39::Mnemonic;
     use cdk_common::nuts::{CheckStateResponse, CurrencyUnit, Proof, ProofState, State};
     use cdk_common::wallet::{
-        OperationData, ProofInfo, SwapOperationData, SwapSagaState, WalletSaga, WalletSagaState,
+        ConditionalOutput, OperationData, ProofInfo, SwapOperationData, SwapSagaState, WalletSaga,
+        WalletSagaState,
     };
     use cdk_common::Amount;
 
+    use crate::amount::{FeeAndAmounts, SplitTarget};
     use crate::cdk_database::WalletDatabase;
-    use crate::nuts::{PreMintSecrets, SecretKey as NutSecretKey};
+    use crate::nuts::{
+        BlindSignature, BlindedMessage, PreMint, PreMintSecrets, PublicKey, RestoreResponse,
+        SecretKey as NutSecretKey, SpendingConditions,
+    };
     use crate::wallet::recovery::RecoveryAction;
     use crate::wallet::test_utils::*;
 
@@ -438,6 +439,7 @@ mod tests {
                 counter_start: Some(0),
                 counter_end: Some(10),
                 blinded_messages: None,
+                conditional_outputs: None,
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -492,6 +494,7 @@ mod tests {
                 counter_start: Some(0),
                 counter_end: Some(10),
                 blinded_messages: None,
+                conditional_outputs: None,
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -560,6 +563,7 @@ mod tests {
                 counter_start: Some(0),
                 counter_end: Some(outputs),
                 blinded_messages: Some(blinded_messages),
+                conditional_outputs: None,
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -584,11 +588,12 @@ mod tests {
     /// outputs the saga asked for.
     async fn store_output_proof(
         db: &Arc<dyn WalletDatabase<cdk_common::database::Error> + Send + Sync>,
-        premint: &crate::nuts::PreMint,
+        premint: &PreMint,
         keyset_id: cdk_common::nuts::Id,
+        amount: u64,
     ) {
         let proof = Proof {
-            amount: Amount::from(50),
+            amount: Amount::from(amount),
             keyset_id,
             secret: premint.secret.clone(),
             c: NutSecretKey::generate().public_key(),
@@ -609,7 +614,7 @@ mod tests {
         let seed = Mnemonic::generate(12).unwrap().to_seed_normalized("");
         let (saga_id, _, premints) = swap_saga_with_replay_material(&db, &seed, 1, 2).await;
 
-        store_output_proof(&db, &premints.secrets[0], test_keyset_id()).await;
+        store_output_proof(&db, &premints.secrets[0], test_keyset_id(), 50).await;
 
         let mock_client = Arc::new(MockMintConnector::new());
         mock_client
@@ -639,7 +644,7 @@ mod tests {
         let seed = Mnemonic::generate(12).unwrap().to_seed_normalized("");
         let (saga_id, _, premints) = swap_saga_with_replay_material(&db, &seed, 1, 1).await;
 
-        store_output_proof(&db, &premints.secrets[0], make_inactive_keyset().id).await;
+        store_output_proof(&db, &premints.secrets[0], make_inactive_keyset().id, 50).await;
 
         let mock_client = Arc::new(MockMintConnector::new());
         let wallet = create_test_wallet_with_mock_seed(db.clone(), mock_client, seed).await;
@@ -868,6 +873,7 @@ mod tests {
                 counter_start: Some(0),
                 counter_end: Some(10),
                 blinded_messages: None,
+                conditional_outputs: None,
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -913,6 +919,7 @@ mod tests {
                 counter_start: Some(0),
                 counter_end: Some(10),
                 blinded_messages: None,
+                conditional_outputs: None,
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -994,6 +1001,7 @@ mod tests {
                 counter_start: Some(counter_start),
                 counter_end: Some(counter_end),
                 blinded_messages: Some(blinded_messages),
+                conditional_outputs: None,
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -1066,6 +1074,7 @@ mod tests {
                 counter_start: Some(0),
                 counter_end: Some(2),
                 blinded_messages: Some(premint_secrets.blinded_messages()),
+                conditional_outputs: None,
             }),
         );
         db.add_saga(saga).await.unwrap();
@@ -1081,5 +1090,268 @@ mod tests {
         for proof_info in &proofs {
             assert_valid_mock_signature(&proof_info.proof);
         }
+    }
+
+    /// Every denomination the mock mint signs for.
+    fn mock_fee_and_amounts() -> FeeAndAmounts {
+        FeeAndAmounts::from((0, (0..32).map(|power| 1u64 << power).collect::<Vec<_>>()))
+    }
+
+    /// The mock mint's signature on one requested output.
+    fn mock_signature(output: &BlindedMessage) -> BlindSignature {
+        let power = output.amount.to_u64().trailing_zeros() as u8;
+        let mint_key = NutSecretKey::from_slice(&[power + 1; 32]).unwrap();
+        BlindSignature {
+            amount: output.amount,
+            keyset_id: output.keyset_id,
+            c: crate::dhke::sign_message(&mint_key, &output.blinded_secret).unwrap(),
+            dleq: None,
+        }
+    }
+
+    /// Builds a `SwapRequested` saga whose outputs mix deterministic change
+    /// with one output that carries a spending condition.
+    ///
+    /// Pass `record` as false to get the saga a wallet of an earlier release
+    /// wrote, which names the conditional output and nothing else about it.
+    async fn swap_saga_with_a_conditional_output(
+        db: &Arc<dyn WalletDatabase<cdk_common::database::Error> + Send + Sync>,
+        seed: &[u8; 64],
+        keyset_id: cdk_common::nuts::Id,
+        change_amounts: &[u64],
+        conditional_amount: u64,
+        p2pk_e: Option<PublicKey>,
+        record: bool,
+    ) -> (uuid::Uuid, PublicKey, PreMintSecrets, PreMint) {
+        let mint_url = test_mint_url();
+        let saga_id = uuid::Uuid::new_v4();
+
+        let input = test_proof_info(keyset_id, 100, mint_url.clone());
+        let input_y = input.y;
+        db.update_proofs(vec![input], vec![]).await.unwrap();
+        db.reserve_proofs(vec![input_y], &saga_id).await.unwrap();
+
+        let mut change =
+            PreMintSecrets::restore_batch(keyset_id, seed, 0, change_amounts.len() as u32).unwrap();
+        for (premint, amount) in change.secrets.iter_mut().zip(change_amounts) {
+            premint.amount = Amount::from(*amount);
+            premint.blinded_message.amount = Amount::from(*amount);
+        }
+
+        let conditions = SpendingConditions::new_p2pk(NutSecretKey::generate().public_key(), None);
+        let conditional = PreMintSecrets::with_conditions(
+            keyset_id,
+            Amount::from(conditional_amount),
+            &SplitTarget::default(),
+            &conditions,
+            &mock_fee_and_amounts(),
+        )
+        .unwrap()
+        .secrets
+        .remove(0);
+
+        let mut blinded_messages = change.blinded_messages();
+        blinded_messages.push(conditional.blinded_message.clone());
+
+        let saga = WalletSaga::new(
+            saga_id,
+            WalletSagaState::Swap(SwapSagaState::SwapRequested),
+            Amount::from(100),
+            mint_url,
+            CurrencyUnit::Sat,
+            OperationData::Swap(SwapOperationData {
+                input_amount: Amount::from(100),
+                output_amount: Amount::from(90),
+                counter_start: Some(0),
+                counter_end: Some(change_amounts.len() as u32),
+                blinded_messages: Some(blinded_messages),
+                conditional_outputs: record.then(|| {
+                    vec![ConditionalOutput {
+                        blinded_secret: conditional.blinded_message.blinded_secret,
+                        secret: conditional.secret.clone(),
+                        r: conditional.r.clone(),
+                        p2pk_e,
+                    }]
+                }),
+            }),
+        );
+        db.add_saga(saga).await.unwrap();
+
+        (saga_id, input_y, change, conditional)
+    }
+
+    /// The secret of an output with a spending condition comes from no counter,
+    /// so the saga's own record is what lets recovery find its proof.
+    #[tokio::test]
+    async fn the_outputs_of_a_conditional_swap_finish_the_swap() {
+        let db = create_test_db().await;
+        let seed = Mnemonic::generate(12).unwrap().to_seed_normalized("");
+        let keyset_id = test_keyset_id();
+        let (saga_id, input_y, change, conditional) =
+            swap_saga_with_a_conditional_output(&db, &seed, keyset_id, &[0], 2, None, true).await;
+
+        store_output_proof(&db, &change.secrets[0], keyset_id, 50).await;
+        store_output_proof(&db, &conditional, keyset_id, 2).await;
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        let wallet = create_test_wallet_with_mock_seed(db.clone(), mock_client, seed).await;
+        let report = wallet.recover_incomplete_sagas().await.unwrap();
+
+        assert_eq!(report.recovered, 1, "{report:?}");
+        assert!(db.get_saga(&saga_id).await.unwrap().is_none());
+
+        let stored = db.get_proofs_by_ys(vec![input_y]).await.unwrap();
+        assert_eq!(stored[0].state, State::Spent);
+    }
+
+    /// A saga an earlier release wrote names its conditional output and records
+    /// nothing else about it, so recovery cannot read the database for an
+    /// outcome and has to keep the material.
+    #[tokio::test]
+    async fn a_conditional_swap_with_no_record_keeps_its_material() {
+        let db = create_test_db().await;
+        let seed = Mnemonic::generate(12).unwrap().to_seed_normalized("");
+        let keyset_id = test_keyset_id();
+        let (saga_id, _, change, conditional) =
+            swap_saga_with_a_conditional_output(&db, &seed, keyset_id, &[0], 2, None, false).await;
+
+        store_output_proof(&db, &change.secrets[0], keyset_id, 50).await;
+        store_output_proof(&db, &conditional, keyset_id, 2).await;
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client
+            .set_post_swap_response(Err(crate::Error::Custom("Connection refused".to_string())));
+        mock_client
+            .set_check_state_response(Err(crate::Error::Custom("Connection refused".to_string())));
+
+        let wallet = create_test_wallet_with_mock_seed(db.clone(), mock_client, seed).await;
+        let report = wallet.recover_incomplete_sagas().await.unwrap();
+
+        assert_eq!(report.skipped, 1, "{report:?}");
+        assert!(db.get_saga(&saga_id).await.unwrap().is_some());
+    }
+
+    /// A replay has to unblind the signature of a conditional output with the
+    /// recorded secret, and the proof keeps the ephemeral key its receiver
+    /// needs.
+    #[tokio::test]
+    async fn a_replay_rebuilds_a_conditional_output() {
+        let db = create_test_db().await;
+        let seed = Mnemonic::generate(12).unwrap().to_seed_normalized("");
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        let wallet = create_test_wallet_with_mock_seed(db.clone(), mock_client.clone(), seed).await;
+        let keyset_id = wallet.active_keyset().await.unwrap().id;
+
+        let ephemeral_key = NutSecretKey::generate().public_key();
+        let (saga_id, _, _, conditional) = swap_saga_with_a_conditional_output(
+            &db,
+            &seed,
+            keyset_id,
+            &[4],
+            2,
+            Some(ephemeral_key),
+            true,
+        )
+        .await;
+
+        let report = wallet.recover_incomplete_sagas().await.unwrap();
+
+        assert_eq!(report.recovered, 1, "{report:?}");
+        assert!(db.get_saga(&saga_id).await.unwrap().is_none());
+
+        let conditional_y = crate::dhke::hash_to_curve(&conditional.secret.to_bytes()).unwrap();
+        let stored = db.get_proofs_by_ys(vec![conditional_y]).await.unwrap();
+        assert_eq!(stored.len(), 1, "the conditional output is rebuilt");
+        assert_eq!(stored[0].proof.amount, Amount::from(2));
+        assert_eq!(stored[0].proof.p2pk_e, Some(ephemeral_key));
+        assert_valid_mock_signature(&stored[0].proof);
+
+        let reserved = db.get_reserved_proofs(&saga_id).await.unwrap();
+        assert!(reserved.is_empty(), "the inputs paid for the outputs");
+    }
+
+    /// A `/restore` of a conditional swap has to cover its conditional output
+    /// too, and the rebuilt proof keeps the ephemeral key.
+    #[tokio::test]
+    async fn a_restore_rebuilds_a_conditional_output() {
+        let db = create_test_db().await;
+        let seed = Mnemonic::generate(12).unwrap().to_seed_normalized("");
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        let wallet = create_test_wallet_with_mock_seed(db.clone(), mock_client.clone(), seed).await;
+        let keyset_id = wallet.active_keyset().await.unwrap().id;
+
+        let ephemeral_key = NutSecretKey::generate().public_key();
+        let (saga_id, input_y, change, conditional) = swap_saga_with_a_conditional_output(
+            &db,
+            &seed,
+            keyset_id,
+            &[4],
+            2,
+            Some(ephemeral_key),
+            true,
+        )
+        .await;
+
+        let mut outputs = change.blinded_messages();
+        outputs.push(conditional.blinded_message.clone());
+        let signatures = outputs.iter().map(mock_signature).collect();
+
+        mock_client.set_post_swap_response(Err(crate::Error::DuplicateInputs));
+        mock_client.set_standing_check_state_response(states_of(&[input_y], State::Spent));
+        mock_client.set_restore_response(Ok(RestoreResponse {
+            outputs,
+            signatures,
+        }));
+
+        let report = wallet.recover_incomplete_sagas().await.unwrap();
+
+        assert_eq!(report.recovered, 1, "{report:?}");
+        assert!(db.get_saga(&saga_id).await.unwrap().is_none());
+
+        let conditional_y = crate::dhke::hash_to_curve(&conditional.secret.to_bytes()).unwrap();
+        let stored = db.get_proofs_by_ys(vec![conditional_y]).await.unwrap();
+        assert_eq!(stored.len(), 1, "the conditional output is rebuilt");
+        assert_eq!(stored[0].proof.p2pk_e, Some(ephemeral_key));
+        assert_valid_mock_signature(&stored[0].proof);
+    }
+
+    /// A signature the wallet cannot unblind is not a recovered proof. Reading
+    /// the rest as the whole operation would spend the inputs for an output the
+    /// wallet never holds.
+    #[tokio::test]
+    async fn a_restore_the_wallet_cannot_rebuild_is_reported() {
+        let db = create_test_db().await;
+        let seed = Mnemonic::generate(12).unwrap().to_seed_normalized("");
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        let wallet = create_test_wallet_with_mock_seed(db.clone(), mock_client.clone(), seed).await;
+        let keyset_id = wallet.active_keyset().await.unwrap().id;
+
+        let (saga_id, input_y, change, conditional) =
+            swap_saga_with_a_conditional_output(&db, &seed, keyset_id, &[4], 2, None, false).await;
+
+        let mut outputs = change.blinded_messages();
+        outputs.push(conditional.blinded_message.clone());
+        let signatures = outputs.iter().map(mock_signature).collect();
+
+        mock_client.set_post_swap_response(Err(crate::Error::DuplicateInputs));
+        mock_client.set_standing_check_state_response(states_of(&[input_y], State::Spent));
+        mock_client.set_restore_response(Ok(RestoreResponse {
+            outputs,
+            signatures,
+        }));
+
+        let report = wallet.recover_incomplete_sagas().await.unwrap();
+
+        assert_eq!(report.failed, 1, "{report:?}");
+        assert!(db.get_saga(&saga_id).await.unwrap().is_some());
+
+        let inputs = db.get_proofs_by_ys(vec![input_y]).await.unwrap();
+        assert_eq!(inputs[0].state, State::Reserved, "nothing is spent");
     }
 }

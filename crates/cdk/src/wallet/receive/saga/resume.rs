@@ -178,6 +178,7 @@ impl Wallet {
                 data.blinded_messages.as_deref(),
                 data.counter_start,
                 data.counter_end,
+                None,
                 &pending_proofs,
             )
             .await?
@@ -263,6 +264,7 @@ impl Wallet {
                 data.blinded_messages.as_deref(),
                 data.counter_start,
                 data.counter_end,
+                None,
                 OutputRecoveryMode::Complete,
             )
             .await?;
@@ -609,7 +611,7 @@ mod tests {
                 witness: None,
             }],
         }));
-        mock_client._set_restore_response(Ok(RestoreResponse {
+        mock_client.set_restore_response(Ok(RestoreResponse {
             signatures: vec![],
             outputs: vec![],
         }));
@@ -713,7 +715,7 @@ mod tests {
                 witness: None,
             }],
         });
-        mock_client._set_restore_response(Ok(RestoreResponse {
+        mock_client.set_restore_response(Ok(RestoreResponse {
             outputs,
             signatures,
         }));

@@ -34,8 +34,8 @@
 use std::collections::HashMap;
 
 use cdk_common::wallet::{
-    KeysetLoadPolicy, OperationData, ProofInfo, SwapOperationData, SwapSagaState, WalletSaga,
-    WalletSagaState,
+    ConditionalOutput, KeysetLoadPolicy, OperationData, ProofInfo, SwapOperationData,
+    SwapSagaState, WalletSaga, WalletSagaState,
 };
 use tracing::instrument;
 
@@ -43,7 +43,7 @@ use self::state::{Finalized, Initial, Prepared};
 use crate::amount::SplitTarget;
 use crate::dhke::construct_proofs;
 use crate::nuts::nut00::ProofsMethods;
-use crate::nuts::{nut10, Proofs, SpendingConditions, State};
+use crate::nuts::{nut10, PreSwap, Proofs, SpendingConditions, State};
 use crate::wallet::blind_signature::{
     validate_mint_response_signatures, SignatureAmountValidation,
 };
@@ -159,6 +159,7 @@ impl<'a> SwapSaga<'a, Initial> {
                 counter_start: None,
                 counter_end: None,
                 blinded_messages: None,
+                conditional_outputs: None,
             }),
         );
 
@@ -275,6 +276,7 @@ impl<'a> SwapSaga<'a, Prepared> {
         saga.update_state(WalletSagaState::Swap(SwapSagaState::SwapRequested));
         if let OperationData::Swap(ref mut data) = saga.data {
             data.blinded_messages = Some(self.state_data.pre_swap.swap_request.outputs().clone());
+            data.conditional_outputs = conditional_outputs(&self.state_data.pre_swap)?;
         }
 
         if !self.wallet.localstore.update_saga(saga).await? {
@@ -457,6 +459,61 @@ impl<S: std::fmt::Debug> std::fmt::Debug for SwapSaga<'_, S> {
             .field("state_data", &self.state_data)
             .finish_non_exhaustive()
     }
+}
+
+/// The outputs of `pre_swap` whose secrets no derivation counter reproduces.
+///
+/// A crash leaves such a secret nowhere else, so the saga records it and
+/// recovery can still account for the output. The ephemeral keys of a NUT-28
+/// swap follow the order of these outputs, which is the pairing the completion
+/// path uses.
+///
+/// # Errors
+///
+/// Reports a NUT-28 swap that holds fewer ephemeral keys than conditional
+/// outputs, because the proofs of that swap cannot be rebuilt.
+fn conditional_outputs(pre_swap: &PreSwap) -> Result<Option<Vec<ConditionalOutput>>, Error> {
+    let premints = pre_swap
+        .pre_mint_secrets
+        .secrets
+        .iter()
+        .filter(|premint| premint.derivation_index.is_none())
+        .collect::<Vec<_>>();
+
+    if premints.is_empty() {
+        return Ok(None);
+    }
+
+    premints
+        .into_iter()
+        .enumerate()
+        .map(|(index, premint)| {
+            let p2pk_e = match &pre_swap.p2bk_secret_keys {
+                Some(keys) => {
+                    let key = match keys.len() {
+                        1 => keys.first(),
+                        _ => keys.get(index),
+                    };
+                    let key = key.ok_or_else(|| {
+                        Error::Custom(
+                            "a P2BK swap holds fewer ephemeral keys than conditional outputs"
+                                .to_string(),
+                        )
+                    })?;
+                    Some(key.public_key())
+                }
+                None => None,
+            };
+
+            Ok(ConditionalOutput {
+                blinded_secret: premint.blinded_message.blinded_secret,
+                secret: premint.secret.clone(),
+                r: premint.r.clone(),
+                p2pk_e,
+            })
+        })
+        .collect::<Result<Vec<_>, Error>>()
+        .map(Some)
 }
 
 #[cfg(test)]

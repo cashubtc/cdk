@@ -139,8 +139,7 @@ impl Fixture {
         amounts: &[u64],
     ) -> Result<Option<crate::types::FinalizedMelt>, crate::Error> {
         self.status(None);
-        self.client
-            ._set_restore_response(Ok(self.response(amounts)));
+        self.client.set_restore_response(Ok(self.response(amounts)));
         self.wallet.resume_melt_saga(&self.saga).await
     }
 }
@@ -154,7 +153,7 @@ async fn test_paid_quote_change_recovers_without_restore_and_keeps_metadata() {
         signature.dleq = None;
     }
     f.status(Some(signatures));
-    f.client._set_restore_response(Err(crate::Error::Timeout));
+    f.client.set_restore_response(Err(crate::Error::Timeout));
     let result = f.wallet.resume_melt_saga(&f.saga).await.unwrap().unwrap();
     assert_eq!(result.fee_paid(), Amount::ZERO);
     assert_eq!(f.wallet.total_balance().await.unwrap(), Amount::from(24));
@@ -203,7 +202,7 @@ async fn test_paid_quote_change_rejects_truncated_change_before_writes_and_can_r
                 .unwrap();
             let result = if use_quote_change {
                 f.status(Some(f.response(&amounts).signatures));
-                f.client._set_restore_response(Ok(f.response(&amounts)));
+                f.client.set_restore_response(Ok(f.response(&amounts)));
                 let result = f.wallet.resume_melt_saga(&f.saga).await;
                 assert_eq!(
                     f.client.restore_response.lock().unwrap().is_some(),
@@ -281,7 +280,7 @@ async fn test_paid_quote_incomplete_change_uses_restore_through_public_recovery(
         for finalize_pending in [true, false] {
             let f = Fixture::new().await;
             f.status(Some(f.response(&amounts).signatures));
-            f.client._set_restore_response(Ok(f.response(&[16, 8])));
+            f.client.set_restore_response(Ok(f.response(&[16, 8])));
 
             if finalize_pending {
                 let recovered = f.wallet.finalize_pending_melts().await.unwrap();
@@ -343,7 +342,7 @@ async fn test_paid_quote_incomplete_change_keeps_saga_when_restore_fails_and_can
             .await
             .unwrap();
         f.status(Some(f.response(&[16]).signatures));
-        f.client._set_restore_response(Err(error));
+        f.client.set_restore_response(Err(error));
         let report = f.wallet.recover_incomplete_sagas().await.unwrap();
         assert_eq!(report.failed, 1);
         assert_eq!(report.recovered, 0);
@@ -381,7 +380,7 @@ async fn test_paid_quote_incomplete_change_keeps_saga_when_restore_fails_and_can
 
         // The quote can remain truncated: a later restore must still finish it.
         f.status(Some(f.response(&[16]).signatures));
-        f.client._set_restore_response(Ok(f.response(&[16, 8])));
+        f.client.set_restore_response(Ok(f.response(&[16, 8])));
         let recovered = f.wallet.finalize_pending_melts().await.unwrap();
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].fee_paid(), Amount::ZERO);
@@ -402,7 +401,7 @@ async fn test_paid_quote_incomplete_change_rejects_duplicate_restore() {
     f.status(Some(f.response(&[16]).signatures));
     let response = f.response(&[8]);
     // Three copies would total 24 sats, but storage can only retain one proof.
-    f.client._set_restore_response(Ok(RestoreResponse {
+    f.client.set_restore_response(Ok(RestoreResponse {
         outputs: vec![response.outputs[0].clone(); 3],
         signatures: vec![response.signatures[0].clone(); 3],
     }));
@@ -491,7 +490,7 @@ async fn test_paid_quote_change_rejects_malformed_signatures() {
         }
         f.status(Some(signatures));
         // An invalid quote response must not silently fall back to a valid restore.
-        f.client._set_restore_response(Ok(f.response(&[16, 8])));
+        f.client.set_restore_response(Ok(f.response(&[16, 8])));
         assert!(
             f.wallet.resume_melt_saga(&f.saga).await.is_err(),
             "accepted {case}"

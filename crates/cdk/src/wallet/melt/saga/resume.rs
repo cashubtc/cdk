@@ -250,6 +250,7 @@ impl Wallet {
             Some(blinded_messages),
             data.counter_start,
             data.counter_end,
+            None,
             OutputRecoveryMode::Partial,
         )
         .await
@@ -1677,7 +1678,7 @@ mod tests {
             unit: Some(CurrencyUnit::Sat),
             method: PaymentMethod::BOLT11,
         }));
-        mock_client._set_restore_response(Ok(restore_response_with_amounts(
+        mock_client.set_restore_response(Ok(restore_response_with_amounts(
             &blinded_messages,
             &[128, 16, 4, 2],
         )));
@@ -1776,7 +1777,7 @@ mod tests {
             unit: Some(CurrencyUnit::Sat),
             method: PaymentMethod::BOLT11,
         }));
-        mock_client._set_restore_response(Ok(RestoreResponse {
+        mock_client.set_restore_response(Ok(RestoreResponse {
             outputs: vec![],
             signatures: vec![],
         }));
@@ -1855,7 +1856,7 @@ mod tests {
             unit: Some(CurrencyUnit::Sat),
             method: PaymentMethod::BOLT11,
         }));
-        mock_client._set_restore_response(Err(crate::Error::Timeout));
+        mock_client.set_restore_response(Err(crate::Error::Timeout));
 
         let wallet = create_test_wallet_with_mock(db.clone(), mock_client).await;
         let result = wallet
@@ -2007,7 +2008,7 @@ mod tests {
             unit: Some(CurrencyUnit::Sat),
             method: PaymentMethod::BOLT11,
         }));
-        mock_client._set_restore_response(Err(crate::Error::HttpError(
+        mock_client.set_restore_response(Err(crate::Error::HttpError(
             Some(404),
             "Not Found".to_string(),
         )));

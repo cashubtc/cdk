@@ -827,7 +827,7 @@ impl MockMintConnector {
         self.set_mint_info_response(Ok(test_mint_info()));
     }
 
-    pub fn _set_restore_response(&self, response: Result<RestoreResponse, Error>) {
+    pub fn set_restore_response(&self, response: Result<RestoreResponse, Error>) {
         *self.restore_response.lock().unwrap() = Some(response);
     }
 

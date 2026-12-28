@@ -132,6 +132,7 @@ impl Wallet {
                 data.blinded_messages.as_deref(),
                 data.counter_start,
                 data.counter_end,
+                None,
                 OutputRecoveryMode::Complete,
             )
             .await?;
@@ -500,6 +501,7 @@ impl Wallet {
                     blinded_messages,
                     counter_start,
                     counter_end,
+                    None,
                 )
                 .await;
         }
@@ -605,6 +607,7 @@ impl Wallet {
             blinded_messages,
             counter_start,
             counter_end,
+            None,
         )
         .await
     }
@@ -887,7 +890,7 @@ mod tests {
 
         let mock_client = Arc::new(MockMintConnector::new());
         mock_client.set_post_mint_response(Err(crate::Error::Custom("Mint failed".to_string())));
-        mock_client._set_restore_response(Ok(RestoreResponse {
+        mock_client.set_restore_response(Ok(RestoreResponse {
             signatures: vec![],
             outputs: vec![],
         }));
@@ -1012,7 +1015,7 @@ mod tests {
 
         let mock_client = Arc::new(MockMintConnector::new());
         mock_client.enable_mint_signing();
-        mock_client._set_restore_response(Ok(RestoreResponse {
+        mock_client.set_restore_response(Ok(RestoreResponse {
             outputs: vec![],
             signatures: vec![],
         }));
@@ -1159,7 +1162,7 @@ mod tests {
             c: crate::dhke::sign_message(&key, &outputs[0].blinded_secret).unwrap(),
             dleq: None,
         };
-        mock_client._set_restore_response(Ok(RestoreResponse {
+        mock_client.set_restore_response(Ok(RestoreResponse {
             outputs: outputs.clone(),
             signatures: vec![signature],
         }));
