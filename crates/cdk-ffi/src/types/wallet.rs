@@ -1149,6 +1149,9 @@ pub struct RecoveryReport {
     pub skipped: u64,
     /// Operations that could not be recovered.
     pub failed: u64,
+    /// Operations counted in `compensated` that the mint described in a state
+    /// no single operation of the wallet produces.
+    pub inconsistent: u64,
 }
 
 impl From<cdk::wallet::RecoveryReport> for RecoveryReport {
@@ -1158,6 +1161,7 @@ impl From<cdk::wallet::RecoveryReport> for RecoveryReport {
             compensated: report.compensated as u64,
             skipped: report.skipped as u64,
             failed: report.failed as u64,
+            inconsistent: report.inconsistent as u64,
         }
     }
 }

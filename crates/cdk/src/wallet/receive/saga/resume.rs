@@ -228,9 +228,19 @@ impl Wallet {
                 );
                 Ok(RecoveryAction::Skipped)
             }
-            InputStatus::Inconsistent => Err(Error::Custom(format!(
-                "receive saga {saga_id} has some inputs spent and some unspent at the mint"
-            ))),
+            InputStatus::Inconsistent { spent, unspent } => {
+                tracing::warn!(
+                    "Receive saga {} - the mint spent {} of the token's inputs and holds none of \
+                     the other {}, so this swap never ran and the token can never be redeemed \
+                     whole, compensating",
+                    saga_id,
+                    spent.len(),
+                    unspent.len()
+                );
+                self.mark_transaction_failed(*saga_id).await?;
+                self.compensate_receive(saga_id).await?;
+                Ok(RecoveryAction::CompensatedInconsistent)
+            }
             InputStatus::Unknown => {
                 tracing::warn!(
                     "Receive saga {} - the mint did not answer, so recovery retries it later",
@@ -566,6 +576,76 @@ mod tests {
         let transactions = db.list_transactions(None, None, None).await.unwrap();
         assert_eq!(transactions.len(), 1);
         assert_eq!(transactions[0].status, TransactionStatus::Failed);
+    }
+
+    /// A token whose inputs the mint spent only in part can never be redeemed
+    /// whole, so recovery has to drain the saga instead of reporting the
+    /// anomaly again on every pass.
+    #[tokio::test]
+    async fn partly_spent_inputs_compensate_the_receive() {
+        let db = create_test_db().await;
+        let mint_url = test_mint_url();
+        let keyset_id = test_keyset_id();
+        let saga_id = uuid::Uuid::new_v4();
+
+        let spent_proof = test_proof_info(keyset_id, 100, mint_url.clone(), State::Unspent);
+        let unspent_proof = test_proof_info(keyset_id, 100, mint_url.clone(), State::Unspent);
+        let spent_y = spent_proof.y;
+        let unspent_y = unspent_proof.y;
+        db.update_proofs(vec![spent_proof, unspent_proof], vec![])
+            .await
+            .unwrap();
+        db.reserve_proofs(vec![spent_y, unspent_y], &saga_id)
+            .await
+            .unwrap();
+
+        let saga = WalletSaga::new(
+            saga_id,
+            WalletSagaState::Receive(ReceiveSagaState::SwapRequested),
+            Amount::from(200),
+            mint_url.clone(),
+            CurrencyUnit::Sat,
+            OperationData::Receive(ReceiveOperationData {
+                token: Some("test_token".to_string()),
+                counter_start: Some(0),
+                counter_end: Some(1),
+                amount: Some(Amount::from(200)),
+                blinded_messages: Some(vec![]),
+            }),
+        );
+        db.add_saga(saga).await.unwrap();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.set_proof_state(spent_y, State::Spent);
+        mock_client.set_proof_state(unspent_y, State::Unspent);
+
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client.clone()).await;
+        let action = wallet
+            .resume_receive_saga(&db.get_saga(&saga_id).await.unwrap().unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(action, RecoveryAction::CompensatedInconsistent);
+        assert!(db.get_saga(&saga_id).await.unwrap().is_none());
+
+        let proofs = db.get_proofs(None, None, None, None).await.unwrap();
+        assert!(
+            proofs.is_empty(),
+            "the token's proofs leave a wallet that never received them"
+        );
+
+        let transactions = db.list_transactions(None, None, None).await.unwrap();
+        assert_eq!(transactions.len(), 1);
+        assert_eq!(transactions[0].status, TransactionStatus::Failed);
+
+        let calls_before = mock_client.check_state_requests.lock().unwrap().len();
+        let report = wallet.recover_incomplete_sagas().await.unwrap();
+        assert!(report.is_empty(), "a drained saga is not read again");
+        assert_eq!(
+            mock_client.check_state_requests.lock().unwrap().len(),
+            calls_before,
+            "a drained saga asks the mint nothing"
+        );
     }
 
     /// Spent inputs with no recorded outputs are not a finished receive. The

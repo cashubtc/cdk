@@ -194,9 +194,21 @@ impl Wallet {
                 );
                 Ok(RecoveryAction::Skipped)
             }
-            InputStatus::Inconsistent => Err(Error::Custom(format!(
-                "swap saga {saga_id} has some inputs spent and some unspent at the mint"
-            ))),
+            InputStatus::Inconsistent { spent, unspent } => {
+                tracing::warn!(
+                    "Swap saga {} - the mint spent {} of the inputs and holds none of the other \
+                     {}, so this swap never ran, recording the spent inputs before the rest go \
+                     back to the balance",
+                    saga_id,
+                    spent.len(),
+                    unspent.len()
+                );
+                self.localstore
+                    .update_proofs_state(spent, State::Spent)
+                    .await?;
+                self.compensate_swap(saga_id).await?;
+                Ok(RecoveryAction::CompensatedInconsistent)
+            }
             InputStatus::Unknown => {
                 tracing::warn!(
                     "Swap saga {} - the mint did not answer, so recovery retries it later",
@@ -706,39 +718,58 @@ mod tests {
     }
 
     /// Some inputs spent and the rest unspent is a state no single swap
-    /// produces, so recovery reports it instead of choosing a side.
+    /// produces, so this swap never ran. Recovery takes the mint's word on each
+    /// input and drains the saga, because a reservation it keeps instead has no
+    /// way out.
     #[tokio::test]
-    async fn mixed_input_states_are_reported() {
+    async fn mixed_input_states_drain_the_saga() {
         let db = create_test_db().await;
         let seed = Mnemonic::generate(12).unwrap().to_seed_normalized("");
         let (saga_id, input_ys, _) = swap_saga_with_replay_material(&db, &seed, 2, 1).await;
 
         let mock_client = Arc::new(MockMintConnector::new());
         mock_client.set_post_swap_response(Err(crate::Error::DuplicateInputs));
-        mock_client.set_standing_check_state_response(CheckStateResponse {
-            states: vec![
-                ProofState {
-                    y: input_ys[0],
-                    state: State::Spent,
-                    witness: None,
-                },
-                ProofState {
-                    y: input_ys[1],
-                    state: State::Unspent,
-                    witness: None,
-                },
-            ],
-        });
+        mock_client.set_proof_state(input_ys[0], State::Spent);
+        mock_client.set_proof_state(input_ys[1], State::Unspent);
 
-        let wallet = create_test_wallet_with_mock_seed(db.clone(), mock_client, seed).await;
+        let wallet = create_test_wallet_with_mock_seed(db.clone(), mock_client.clone(), seed).await;
         let report = wallet.recover_incomplete_sagas().await.unwrap();
 
-        assert_eq!(report.failed, 1, "{report:?}");
-        assert_eq!(report.compensated, 0);
+        assert_eq!(report.compensated, 1, "{report:?}");
+        assert_eq!(report.inconsistent, 1, "{report:?}");
+        assert_eq!(report.failed, 0, "{report:?}");
 
-        let reserved = db.get_reserved_proofs(&saga_id).await.unwrap();
-        assert_eq!(reserved.len(), 2, "nothing is released");
-        assert!(db.get_saga(&saga_id).await.unwrap().is_some());
+        let by_y = db
+            .get_proofs_by_ys(input_ys.clone())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|proof| (proof.y, proof.state))
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(by_y.get(&input_ys[0]), Some(&State::Spent));
+        assert_eq!(
+            by_y.get(&input_ys[1]),
+            Some(&State::Unspent),
+            "the input the mint never took is spendable again"
+        );
+
+        assert!(
+            db.get_proofs(None, None, Some(vec![State::Reserved]), None)
+                .await
+                .unwrap()
+                .is_empty(),
+            "no input is left reserved for a saga that is gone"
+        );
+        assert!(db.get_saga(&saga_id).await.unwrap().is_none());
+
+        let calls_before = mock_client.check_state_requests.lock().unwrap().len();
+        let report = wallet.recover_incomplete_sagas().await.unwrap();
+        assert!(report.is_empty(), "a drained saga is not read again");
+        assert_eq!(
+            mock_client.check_state_requests.lock().unwrap().len(),
+            calls_before,
+            "a drained saga asks the mint nothing"
+        );
     }
 
     /// NUT-07 answers with one state per requested proof, in request order. An

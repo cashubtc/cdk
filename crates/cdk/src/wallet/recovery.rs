@@ -87,6 +87,10 @@ pub struct RecoveryReport {
     pub skipped: usize,
     /// Operations that could not be recovered
     pub failed: usize,
+    /// Operations counted in `compensated` that the mint described in a state
+    /// no single operation of the wallet produces, which points at a double
+    /// spend of the inputs rather than at a crash.
+    pub inconsistent: usize,
 }
 
 impl RecoveryReport {
@@ -105,13 +109,16 @@ pub enum RecoveryAction {
     Recovered,
     /// The saga was compensated (rolled back)
     Compensated,
+    /// The saga was compensated, and the mint described its inputs in a state
+    /// no single operation of the wallet produces.
+    CompensatedInconsistent,
     /// The saga was skipped (e.g., mint unreachable, payment pending)
     Skipped,
 }
 
 /// What the mint says about the inputs of an operation whose outcome the wallet
 /// does not know.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum InputStatus {
     /// The mint holds none of them, so no request of the wallet took them.
     AllUnspent,
@@ -121,7 +128,16 @@ pub(crate) enum InputStatus {
     Pending,
     /// The mint spent some of them and holds none of the rest, which no single
     /// operation of the wallet produces.
-    Inconsistent,
+    ///
+    /// The two sets are named apart because a release only moves a live
+    /// reservation, so a caller has to record the spent inputs before it
+    /// releases the rest, or a spent input comes back as spendable.
+    Inconsistent {
+        /// `Y` of each input the mint reports as spent.
+        spent: Vec<PublicKey>,
+        /// `Y` of each input the mint holds none of.
+        unspent: Vec<PublicKey>,
+    },
     /// The mint did not answer, so nothing about the operation is known.
     Unknown,
 }
@@ -231,21 +247,21 @@ impl RecoveryHelpers for Wallet {
             ));
         }
 
-        let mut spent = 0;
-        let mut unspent = 0;
+        let mut spent = Vec::new();
+        let mut unspent = Vec::new();
 
         for state in &response.states {
             match state.state {
-                State::Spent => spent += 1,
-                State::Unspent => unspent += 1,
+                State::Spent => spent.push(state.y),
+                State::Unspent => unspent.push(state.y),
                 _ => return Ok(InputStatus::Pending),
             }
         }
 
-        Ok(match (spent, unspent) {
-            (_, 0) => InputStatus::AllSpent,
-            (0, _) => InputStatus::AllUnspent,
-            _ => InputStatus::Inconsistent,
+        Ok(match (spent.is_empty(), unspent.is_empty()) {
+            (_, true) => InputStatus::AllSpent,
+            (true, _) => InputStatus::AllUnspent,
+            _ => InputStatus::Inconsistent { spent, unspent },
         })
     }
 
@@ -603,6 +619,15 @@ impl Wallet {
                 Ok(RecoveryAction::Compensated) => {
                     tracing::info!("Saga {} compensated (rolled back)", saga.id);
                     report.compensated += 1;
+                }
+                Ok(RecoveryAction::CompensatedInconsistent) => {
+                    tracing::warn!(
+                        "Saga {} compensated after the mint reported some of its inputs spent and \
+                         held none of the rest",
+                        saga.id
+                    );
+                    report.compensated += 1;
+                    report.inconsistent += 1;
                 }
                 Ok(RecoveryAction::Skipped) => {
                     tracing::info!("Saga {} skipped", saga.id);
