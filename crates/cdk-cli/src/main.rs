@@ -132,7 +132,7 @@ enum Commands {
     DecodeToken(sub_commands::decode_token::DecodeTokenSubCommand),
     /// Balance
     Balance,
-    /// Pay bolt11 invoice
+    /// Pay a Lightning, onchain, or custom payment request
     Melt(sub_commands::melt::MeltSubCommand),
     /// Claim pending mint quotes that have been paid
     MintPending,

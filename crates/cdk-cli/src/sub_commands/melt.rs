@@ -5,7 +5,7 @@ use anyhow::{bail, Result};
 use cdk::amount::{amount_for_offer, Amount, MSAT_IN_SAT};
 use cdk::mint_url::MintUrl;
 use cdk::nuts::nut00::KnownMethod;
-use cdk::nuts::{CurrencyUnit, MeltOptions, PaymentMethod};
+use cdk::nuts::{CurrencyUnit, MeltOptions, NUT05Settings, PaymentMethod};
 use cdk::wallet::WalletRepository;
 use cdk::Bolt11Invoice;
 use cdk_common::wallet::WalletKey;
@@ -15,7 +15,7 @@ use lightning::offers::offer::Offer;
 use crate::terminal::escape_control;
 use crate::utils::{get_number_input, get_or_create_wallet, get_user_input};
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PaymentType {
     /// BOLT11 invoice
     Bolt11,
@@ -25,6 +25,25 @@ pub enum PaymentType {
     Bip353,
     /// Onchain Bitcoin address
     Onchain,
+    /// Mint-specific payment method
+    Custom(String),
+}
+
+impl FromStr for PaymentType {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match PaymentMethod::from_str(value)? {
+            PaymentMethod::Known(KnownMethod::Bolt11) => Ok(Self::Bolt11),
+            PaymentMethod::Known(KnownMethod::Bolt12) => Ok(Self::Bolt12),
+            PaymentMethod::Known(KnownMethod::Onchain) => Ok(Self::Onchain),
+            PaymentMethod::Custom(name) if name == "bip353" => Ok(Self::Bip353),
+            PaymentMethod::Custom(name) if PaymentMethod::is_valid_custom_method_name(&name) => {
+                Ok(Self::Custom(name))
+            }
+            _ => bail!("Invalid payment method name"),
+        }
+    }
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
@@ -58,9 +77,15 @@ pub struct MeltSubCommand {
     /// Mint URL to use for melting
     #[arg(long, conflicts_with = "mpp")]
     mint_url: Option<String>,
-    /// Payment method (bolt11, bolt12, bip353, or onchain)
+    /// Payment method (bolt11, bolt12, bip353, onchain, or a custom method)
     #[arg(long, default_value = "bolt11")]
     method: PaymentType,
+    /// Payment request for a custom method (prompted if omitted)
+    #[arg(long, conflicts_with_all = ["invoice", "offer", "address", "mpp"])]
+    request: Option<String>,
+    /// Additional custom payment fields as a JSON object
+    #[arg(long, value_parser = parse_extra)]
+    extra: Option<serde_json::Map<String, serde_json::Value>>,
     /// BOLT11 invoice to pay (for bolt11 method)
     #[arg(long, conflicts_with_all = ["offer", "address"])]
     invoice: Option<String>,
@@ -73,12 +98,68 @@ pub struct MeltSubCommand {
     /// Bitcoin network to use for BIP353 (bitcoin, testnet, signet, regtest)
     #[arg(long, default_value = "bitcoin")]
     network: BitcoinNetwork,
-    /// Amount in sats for amountless payments or onchain melts
+    /// Amount in the selected unit for custom methods, or sats for amountless and onchain payments
     #[arg(long)]
     amount: Option<u64>,
     /// MPP split entry in the form <mint_url>=<amount_sats>; repeat for multiple mints
     #[arg(long = "mpp-split", value_name = "MINT_URL=AMOUNT", action = clap::ArgAction::Append, requires = "mpp")]
     mpp_split: Vec<String>,
+}
+
+fn parse_extra(value: &str) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let fields = serde_json::from_str::<serde_json::Map<_, _>>(value)?;
+    for key in ["method", "request", "unit", "amount"] {
+        if fields.contains_key(key) {
+            bail!("--extra cannot override {key}");
+        }
+    }
+    Ok(fields)
+}
+
+impl MeltSubCommand {
+    fn validate(&self) -> Result<()> {
+        if self.mpp && self.method != PaymentType::Bolt11 {
+            bail!("MPP is only supported for BOLT11 invoices");
+        }
+        if matches!(self.method, PaymentType::Custom(_)) {
+            if self.invoice.is_some() || self.offer.is_some() || self.address.is_some() {
+                bail!("Use --request for custom payment methods");
+            }
+            if self.amount == Some(0) {
+                bail!("Custom melt amount must be greater than zero");
+            }
+        } else if self.request.is_some() || self.extra.is_some() {
+            bail!("--request and --extra are only supported for custom payment methods");
+        }
+        Ok(())
+    }
+
+    fn custom_fields(&self) -> Option<String> {
+        // The wallet flattens extra fields into the quote and omits an unset amount.
+        let mut fields = self.extra.clone().unwrap_or_default();
+        if let Some(amount) = self.amount {
+            fields.insert("amount".to_string(), amount.into());
+        }
+        (!fields.is_empty()).then(|| serde_json::Value::Object(fields).to_string())
+    }
+}
+
+fn supports_custom_melt(
+    settings: &NUT05Settings,
+    unit: &CurrencyUnit,
+    method: &PaymentMethod,
+    amount: Option<Amount>,
+) -> bool {
+    if settings.disabled {
+        return false;
+    }
+    let Some(limits) = settings.get_settings(unit, method) else {
+        return false;
+    };
+    amount.is_none_or(|amount| {
+        limits.min_amount.is_none_or(|min| amount >= min)
+            && limits.max_amount.is_none_or(|max| amount <= max)
+    })
 }
 
 /// Helper function to check if there are enough funds and create appropriate MeltOptions
@@ -176,6 +257,8 @@ pub async fn pay(
     sub_command_args: &MeltSubCommand,
     unit: &CurrencyUnit,
 ) -> Result<()> {
+    sub_command_args.validate()?;
+
     // Check total balance for the requested unit
     let balances_by_unit = wallet_repository.total_balance().await?;
     let total_balance = balances_by_unit.get(unit).copied().unwrap_or(Amount::ZERO);
@@ -237,10 +320,10 @@ pub async fn pay(
         }
     };
 
-    let available_funds = <cdk::Amount as Into<u64>>::into(total_balance) * MSAT_IN_SAT;
+    let available_msat = || u64::from(total_balance) * MSAT_IN_SAT;
 
     // Process payment based on payment method using individual wallets
-    match sub_command_args.method {
+    match &sub_command_args.method {
         PaymentType::Bolt11 => {
             // Process BOLT11 payment
             let bolt11_str =
@@ -253,7 +336,7 @@ pub async fn pay(
                 unit
             );
             let options = create_melt_options(
-                available_funds,
+                available_msat(),
                 bolt11.amount_milli_satoshis(),
                 sub_command_args.amount,
                 &prompt,
@@ -334,7 +417,7 @@ pub async fn pay(
             };
 
             let options = create_melt_options(
-                available_funds,
+                available_msat(),
                 amount_msat,
                 sub_command_args.amount,
                 &prompt,
@@ -366,28 +449,52 @@ pub async fn pay(
                 )
                 .await?;
 
-            // Display quote info
-            println!("Melt quote created:");
-            println!("  Quote ID: {}", escape_control(&quote.id));
-            println!("  Amount: {}", quote.amount);
-            println!("  Fee Reserve: {}", quote.fee_reserve);
-            println!("  State: {}", quote.state);
-            println!("  Expiry: {}", quote.expiry);
-
-            // Execute the melt
-            let melted = wallet
-                .prepare_melt(&quote.id, HashMap::new())
-                .await?
-                .confirm()
-                .await?;
-            println!(
-                "Payment successful: Paid {} with fee {}",
-                melted.amount(),
-                melted.fee_paid()
-            );
-            if let Some(preimage) = melted.payment_proof() {
-                println!("Payment preimage: {}", escape_control(preimage));
+            execute_melt(&wallet, &quote).await?;
+        }
+        PaymentType::Custom(name) => {
+            let method = PaymentMethod::Custom(name.clone());
+            let amount = sub_command_args.amount.map(Amount::from);
+            let minimum = amount.unwrap_or(Amount::from(1));
+            let candidates = wallet_repository.get_balances_for_unit(unit).await?;
+            let mut selected = None;
+            for (key, balance) in candidates {
+                if balance < minimum
+                    || selected_mint
+                        .as_ref()
+                        .is_some_and(|url| url != &key.mint_url)
+                {
+                    continue;
+                }
+                let wallet = wallet_repository.get_wallet(&key.mint_url, unit).await?;
+                let info = match wallet.load_mint_info().await {
+                    Ok(info) => info,
+                    Err(err) if selected_mint.is_some() => return Err(err.into()),
+                    Err(err) => {
+                        tracing::warn!("Skipping unavailable mint: {err}");
+                        continue;
+                    }
+                };
+                if supports_custom_melt(&info.nuts.nut05, unit, &method, amount) {
+                    selected = Some(wallet);
+                    break;
+                }
             }
+            let wallet = selected.ok_or_else(|| {
+                anyhow::anyhow!("No funded mint supports this {method} payment in {unit}")
+            })?;
+            let request =
+                input_or_prompt(sub_command_args.request.as_ref(), "Enter payment request")?;
+            if request.trim().is_empty() {
+                bail!("Payment request cannot be empty");
+            }
+
+            let quote = wallet
+                .melt_quote(method, request, None, sub_command_args.custom_fields())
+                .await?;
+            if amount.is_some_and(|amount| quote.amount != amount) {
+                bail!("Quoted amount {} does not match --amount", quote.amount);
+            }
+            execute_melt(&wallet, &quote).await?;
         }
         PaymentType::Bip353 => {
             let bip353_addr =
@@ -399,7 +506,7 @@ pub async fn pay(
             );
             // BIP353 payments are always amountless for now
             let options =
-                create_melt_options(available_funds, None, sub_command_args.amount, &prompt)?;
+                create_melt_options(available_msat(), None, sub_command_args.amount, &prompt)?;
 
             // Get wallet for BIP353 using the selected mint
             let mint_url = if let Some(specific_mint) = selected_mint {
@@ -426,28 +533,7 @@ pub async fn pay(
                 )
                 .await?;
 
-            // Display quote info
-            println!("Melt quote created:");
-            println!("  Quote ID: {}", escape_control(&quote.id));
-            println!("  Amount: {}", quote.amount);
-            println!("  Fee Reserve: {}", quote.fee_reserve);
-            println!("  State: {}", quote.state);
-            println!("  Expiry: {}", quote.expiry);
-
-            // Execute the melt
-            let melted = wallet
-                .prepare_melt(&quote.id, HashMap::new())
-                .await?
-                .confirm()
-                .await?;
-            println!(
-                "Payment successful: Paid {} with fee {}",
-                melted.amount(),
-                melted.fee_paid()
-            );
-            if let Some(preimage) = melted.payment_proof() {
-                println!("Payment preimage: {}", escape_control(preimage));
-            }
+            execute_melt(&wallet, &quote).await?;
         }
         PaymentType::Onchain => {
             let onchain_address =
@@ -515,16 +601,42 @@ pub async fn pay(
     Ok(())
 }
 
+async fn execute_melt(wallet: &cdk::Wallet, quote: &cdk_common::wallet::MeltQuote) -> Result<()> {
+    // Display quote info
+    println!("Melt quote created:");
+    println!("  Quote ID: {}", escape_control(&quote.id));
+    println!("  Amount: {}", quote.amount);
+    println!("  Fee Reserve: {}", quote.fee_reserve);
+    println!("  State: {}", quote.state);
+    println!("  Expiry: {}", quote.expiry);
+
+    // Execute the melt
+    let melted = wallet
+        .prepare_melt(&quote.id, HashMap::new())
+        .await?
+        .confirm()
+        .await?;
+    println!(
+        "Payment successful: Paid {} with fee {}",
+        melted.amount(),
+        melted.fee_paid()
+    );
+    if let Some(proof) = melted.payment_proof() {
+        let label = match quote.payment_method {
+            PaymentMethod::Custom(_) => "Payment proof",
+            PaymentMethod::Known(_) => "Payment preimage",
+        };
+        println!("{label}: {}", escape_control(proof));
+    }
+    Ok(())
+}
+
 /// Handle Multi-Path Payment (MPP) - split a BOLT11 payment across multiple mints
 async fn pay_mpp(
     wallet_repository: &WalletRepository,
     sub_command_args: &MeltSubCommand,
     unit: &CurrencyUnit,
 ) -> Result<()> {
-    if !matches!(sub_command_args.method, PaymentType::Bolt11) {
-        bail!("MPP is only supported for BOLT11 invoices");
-    }
-
     let bolt11_str = input_or_prompt(sub_command_args.invoice.as_ref(), "Enter bolt11 invoice")?;
     // Validate invoice format
     let _bolt11 = Bolt11Invoice::from_str(&bolt11_str)?;
@@ -672,4 +784,90 @@ async fn pay_mpp(
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+    use serde_json::json;
+
+    use super::*;
+    use crate::{Cli, Commands};
+
+    fn parse(args: &[&str]) -> Result<MeltSubCommand> {
+        let cli = Cli::try_parse_from(
+            ["cdk-cli", "--unit", "ora", "melt"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )?;
+        let Commands::Melt(command) = cli.command else {
+            panic!("expected melt command");
+        };
+        command.validate()?;
+        Ok(command)
+    }
+
+    #[test]
+    fn custom_melt_can_prompt_for_request() {
+        let args = parse(&["--method", "branch"]).unwrap();
+        assert_eq!(args.method, PaymentType::Custom("branch".to_string()));
+        assert!(args.request.is_none());
+        assert!(args.custom_fields().is_none());
+    }
+
+    #[test]
+    fn custom_melt_preserves_request_and_unit_amount() {
+        let args = parse(&[
+            "--method",
+            "branch",
+            "--request",
+            "Branch:ABC",
+            "--amount",
+            "42",
+            "--extra",
+            r#"{"reference":"order"}"#,
+        ])
+        .unwrap();
+        assert_eq!(args.request.as_deref(), Some("Branch:ABC"));
+        let fields: serde_json::Value =
+            serde_json::from_str(&args.custom_fields().unwrap()).unwrap();
+        assert_eq!(fields, json!({"amount":42,"reference":"order"}));
+    }
+
+    #[test]
+    fn custom_melt_respects_inclusive_limits() {
+        let settings: NUT05Settings = serde_json::from_value(json!({
+            "disabled": false,
+            "methods": [{"method": "branch", "unit": "ora", "min_amount": 50, "max_amount": 100}]
+        }))
+        .unwrap();
+        let unit = CurrencyUnit::custom("ora");
+        let method = PaymentMethod::Custom("branch".to_string());
+        let accepts = |amount: Option<u64>| {
+            supports_custom_melt(&settings, &unit, &method, amount.map(Amount::from))
+        };
+        assert!(!accepts(Some(49)));
+        assert!(accepts(Some(50)));
+        assert!(accepts(Some(100)));
+        assert!(!accepts(Some(101)));
+        assert!(accepts(None));
+    }
+
+    #[test]
+    fn custom_melt_rejects_incompatible_arguments() {
+        assert!(parse(&["--method", "branch", "--mpp"]).is_err());
+        assert!(parse(&["--method", "branch", "--invoice", "inv"]).is_err());
+        assert!(parse(&["--method", "branch", "--amount", "0"]).is_err());
+        assert!(parse_extra("[]").is_err());
+        for key in ["method", "unit", "amount", "request"] {
+            assert!(parse_extra(&json!({(key): 1}).to_string()).is_err());
+        }
+    }
+
+    #[test]
+    fn built_in_methods_reject_custom_inputs() {
+        assert_eq!(parse(&[]).unwrap().method, PaymentType::Bolt11);
+        assert!(parse(&["--request", "req"]).is_err());
+        assert!(parse(&["--method", "bip353", "--extra", "{}"]).is_err());
+    }
 }
