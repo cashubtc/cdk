@@ -312,8 +312,30 @@ Conventional commits: `feat:`, `fix:`, `docs:`, `chore:`, `refactor:`, `test:`.
 
 ## Changelog
 
-Put the changelog entry in the pull request description. Do not edit `CHANGELOG.md`
-as part of the pull request.
+Add a [changelog fragment](changelog.d/README.md) **in the same PR** whenever
+a change affects SDK or binding users, wallet users, or mint operators. Include
+features, observable fixes, public API changes, deprecations, removals, changes
+to CLI flags or configuration defaults, and storage or upgrade requirements.
+For security fixes, follow the disclosure rules above and keep the note high-level.
+
+Skip fragments for tests, CI, tooling, documentation, internal refactors, and
+dependency updates **only when they have no user-visible effect**.
+
+1. Create `changelog.d/<short-kebab-case-topic>.md`. Use one file per category.
+2. Put exactly one of `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, or
+   `Security` on the first line, then a blank line and one or more bullets
+   like `- cdk: Describe the effect on users.` For breaking changes, start the
+   description with `**BREAKING** -` and explain how to migrate.
+3. Run `just changelog-check` and review `just changelog-preview` before submitting.
+
+Commit the fragment with the code. A PR description alone is insufficient.
+Only edit `CHANGELOG.md` or run `just changelog-release` during release preparation.
+
+**Do not create or edit guides under `docs/migrations/` in regular PRs**, even
+for breaking changes. If upgrading requires action, include the steps in the
+changelog fragment. During release preparation, review the pending notes and
+manually consolidate upgrade instructions into `docs/migrations/vX.Y.md`
+before running `just changelog-release`.
 
 ## Docs & References
 
