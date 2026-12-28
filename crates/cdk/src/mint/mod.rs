@@ -1078,6 +1078,26 @@ impl Mint {
         })
     }
 
+    /// Get every payment processor with the unit and payment method pairs it serves
+    ///
+    /// Pairs are ordered by unit, then payment method, and processors by their first pair.
+    pub fn get_payment_processors(&self) -> Vec<(DynMintPayment, Vec<PaymentProcessorKey>)> {
+        let mut pairs: Vec<_> = self.payment_processors.iter().collect();
+        pairs.sort_by_cached_key(|(key, _)| (key.unit.to_string(), key.method.to_string()));
+
+        let mut processors: Vec<(DynMintPayment, Vec<PaymentProcessorKey>)> = Vec::new();
+        for (key, processor) in pairs {
+            match processors
+                .iter_mut()
+                .find(|(seen, _)| Arc::ptr_eq(seen, processor))
+            {
+                Some((_, keys)) => keys.push(key.clone()),
+                None => processors.push((Arc::clone(processor), vec![key.clone()])),
+            }
+        }
+        processors
+    }
+
     /// Localstore
     #[inline]
     pub fn localstore(&self) -> DynMintDatabase {
@@ -3440,6 +3460,29 @@ mod tests {
         tokio::time::resume();
         mint.start().await.unwrap();
         mint.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_payment_processors_lists_each_processor_once_with_its_pairs() {
+        let shared: DynMintPayment = Arc::new(LifecycleBackend::default());
+        let single: DynMintPayment = Arc::new(LifecycleBackend::default());
+        let sat_bolt11 = PaymentProcessorKey::new(CurrencyUnit::Sat, PaymentMethod::BOLT11);
+        let usd_bolt11 = PaymentProcessorKey::new(CurrencyUnit::Usd, PaymentMethod::BOLT11);
+        let sat_bolt12 = PaymentProcessorKey::new(CurrencyUnit::Sat, PaymentMethod::BOLT12);
+        let mint = create_mint(MintConfig {
+            payment_processors: HashMap::from([
+                (usd_bolt11.clone(), Arc::clone(&shared)),
+                (sat_bolt12.clone(), Arc::clone(&single)),
+                (sat_bolt11.clone(), Arc::clone(&shared)),
+            ]),
+            ..Default::default()
+        })
+        .await;
+
+        let (handles, keys): (Vec<_>, Vec<_>) = mint.get_payment_processors().into_iter().unzip();
+
+        assert_eq!(keys, vec![vec![sat_bolt11, usd_bolt11], vec![sat_bolt12]]);
+        assert!(Arc::ptr_eq(&handles[0], &shared) && Arc::ptr_eq(&handles[1], &single));
     }
 
     #[tokio::test]
