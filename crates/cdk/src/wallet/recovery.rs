@@ -87,6 +87,37 @@ pub enum RecoveryAction {
     Skipped,
 }
 
+/// What the mint says about the inputs of an operation whose outcome the wallet
+/// does not know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InputStatus {
+    /// The mint holds none of them, so no request of the wallet took them.
+    AllUnspent,
+    /// The mint spent every one of them, so the operation went through.
+    AllSpent,
+    /// The mint reserved at least one of them, so a request still holds them.
+    Pending,
+    /// The mint spent some of them and holds none of the rest, which no single
+    /// operation of the wallet produces.
+    Inconsistent,
+    /// The mint did not answer, so nothing about the operation is known.
+    Unknown,
+}
+
+/// What a replayed request did, which is the only evidence the wallet has that
+/// the mint is no longer running the original one.
+#[derive(Debug, Clone)]
+pub(crate) enum ReplayOutcome {
+    /// The mint answered with signatures and the wallet rebuilt the proofs.
+    Replayed(Vec<ProofInfo>),
+    /// The mint answered with a failure it gives again for the same request, so
+    /// no request of this shape is still in flight.
+    Refused,
+    /// The wallet could not make the attempt, or the answer leaves the outcome
+    /// open, so the mint can still be running the original request.
+    Unavailable,
+}
+
 /// Detailed result of a restore attempt against the mint.
 #[derive(Debug, Clone)]
 pub(crate) enum OutputRecoveryResult {
@@ -105,15 +136,19 @@ pub(crate) enum OutputRecoveryResult {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait RecoveryHelpers {
-    /// Check if all proofs are spent by querying the mint.
+    /// Classify what the mint says about `proofs`, so a caller can tell an
+    /// operation that failed from one the mint may still be running.
     ///
-    /// This is a simple check that doesn't update the database.
+    /// This is a simple check that doesn't update the database. A mint that
+    /// cannot be reached gives [`InputStatus::Unknown`] rather than an error,
+    /// because a caller has to keep the reservations either way.
     ///
-    /// Returns:
-    /// - `Ok(true)` if all proofs are spent
-    /// - `Ok(false)` if any proofs are not spent
-    /// - `Err` if the mint is unreachable
-    async fn are_proofs_spent(&self, proofs: &[ProofInfo]) -> Result<bool, Error>;
+    /// # Errors
+    ///
+    /// Reports a response that does not carry one state per requested proof in
+    /// request order, which NUT-07 requires. An empty answer breaks it by
+    /// reading as "every proof is spent".
+    async fn input_status(&self, proofs: &[ProofInfo]) -> Result<InputStatus, Error>;
 
     /// Restore outputs using stored blinded messages.
     ///
@@ -142,10 +177,13 @@ pub trait RecoveryHelpers {
     ///
     /// Works for both Swap and Receive sagas since both use `post_swap`.
     ///
-    /// Returns:
-    /// - `Ok(Some(proofs))` if replay succeeded and we got signatures
-    /// - `Ok(None)` if replay failed (fall back to other recovery methods)
-    /// - `Err` only for unrecoverable errors
+    /// A failure the mint gives again for the same request separates a request
+    /// it already resolved from one it can still be running, which is what a
+    /// caller needs before it releases anything.
+    ///
+    /// # Errors
+    ///
+    /// Reports only an unrecoverable error, such as a cryptographic failure.
     async fn try_replay_swap_request(
         &self,
         saga_id: &uuid::Uuid,
@@ -154,25 +192,56 @@ pub trait RecoveryHelpers {
         counter_start: Option<u32>,
         counter_end: Option<u32>,
         input_proofs: &[ProofInfo],
-    ) -> Result<Option<Vec<ProofInfo>>, Error>;
+    ) -> Result<ReplayOutcome, Error>;
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl RecoveryHelpers for Wallet {
-    /// Check if all proofs are spent by querying the mint.
-    async fn are_proofs_spent(&self, proofs: &[ProofInfo]) -> Result<bool, Error> {
+    /// Classify what the mint says about `proofs`.
+    async fn input_status(&self, proofs: &[ProofInfo]) -> Result<InputStatus, Error> {
         if proofs.is_empty() {
-            return Ok(false);
+            return Ok(InputStatus::Unknown);
         }
 
         let ys: Vec<_> = proofs.iter().map(|p| p.y).collect();
-        let response = self
+        let response = match self
             .client
-            .post_check_state(CheckStateRequest { ys })
-            .await?;
+            .post_check_state(CheckStateRequest { ys: ys.clone() })
+            .await
+        {
+            Ok(response) => response,
+            Err(err) => {
+                tracing::warn!(
+                    "Could not read the proof states from the mint: {}",
+                    escape_log_value(&err)
+                );
+                return Ok(InputStatus::Unknown);
+            }
+        };
 
-        Ok(response.states.iter().all(|s| s.state == State::Spent))
+        if response.states.iter().map(|state| state.y).ne(ys) {
+            return Err(Error::InvalidMintResponse(
+                "Proof states do not match the requested Ys in order".to_string(),
+            ));
+        }
+
+        let mut spent = 0;
+        let mut unspent = 0;
+
+        for state in &response.states {
+            match state.state {
+                State::Spent => spent += 1,
+                State::Unspent => unspent += 1,
+                _ => return Ok(InputStatus::Pending),
+            }
+        }
+
+        Ok(match (spent, unspent) {
+            (_, 0) => InputStatus::AllSpent,
+            (0, _) => InputStatus::AllUnspent,
+            _ => InputStatus::Inconsistent,
+        })
     }
 
     /// Restore outputs using stored blinded messages.
@@ -209,7 +278,7 @@ impl RecoveryHelpers for Wallet {
         counter_start: Option<u32>,
         counter_end: Option<u32>,
         input_proofs: &[ProofInfo],
-    ) -> Result<Option<Vec<ProofInfo>>, Error> {
+    ) -> Result<ReplayOutcome, Error> {
         // We need blinded messages to reconstruct the request
         let blinded_messages = match blinded_messages {
             Some(bm) if !bm.is_empty() => bm,
@@ -219,7 +288,7 @@ impl RecoveryHelpers for Wallet {
                     saga_type,
                     saga_id
                 );
-                return Ok(None);
+                return Ok(ReplayOutcome::Unavailable);
             }
         };
 
@@ -232,7 +301,7 @@ impl RecoveryHelpers for Wallet {
                     saga_type,
                     saga_id
                 );
-                return Ok(None);
+                return Ok(ReplayOutcome::Unavailable);
             }
         };
 
@@ -245,7 +314,7 @@ impl RecoveryHelpers for Wallet {
                 saga_type,
                 saga_id
             );
-            return Ok(None);
+            return Ok(ReplayOutcome::Unavailable);
         }
 
         // Reconstruct the swap request
@@ -261,13 +330,17 @@ impl RecoveryHelpers for Wallet {
         let swap_response = match self.client.post_swap(swap_request).await {
             Ok(response) => response,
             Err(e) => {
+                let outcome = match e.is_definitive_failure() {
+                    true => ReplayOutcome::Refused,
+                    false => ReplayOutcome::Unavailable,
+                };
                 tracing::info!(
                     "{} saga {} - replay failed ({}), falling back to other recovery",
                     saga_type,
                     saga_id,
                     escape_log_value(&e)
                 );
-                return Ok(None);
+                return Ok(outcome);
             }
         };
 
@@ -279,15 +352,17 @@ impl RecoveryHelpers for Wallet {
             swap_response.signatures.len()
         );
 
-        self.construct_replayed_proofs(
-            saga_id,
-            saga_type,
-            swap_response.signatures,
-            blinded_messages,
-            counter_start,
-            counter_end,
-        )
-        .await
+        Ok(self
+            .construct_replayed_proofs(
+                saga_id,
+                saga_type,
+                swap_response.signatures,
+                blinded_messages,
+                counter_start,
+                counter_end,
+            )
+            .await?
+            .map_or(ReplayOutcome::Unavailable, ReplayOutcome::Replayed))
     }
 }
 

@@ -22,7 +22,7 @@ use tracing::instrument;
 
 use crate::util::unix_time;
 use crate::wallet::receive::saga::compensation::RemovePendingProofs;
-use crate::wallet::recovery::{RecoveryAction, RecoveryHelpers};
+use crate::wallet::recovery::{InputStatus, RecoveryAction, RecoveryHelpers, ReplayOutcome};
 use crate::wallet::saga::CompensatingAction;
 use crate::wallet::util::escape_log_value;
 use crate::{Error, Wallet};
@@ -38,6 +38,17 @@ impl Wallet {
         &self,
         saga: &WalletSaga,
     ) -> Result<RecoveryAction, Error> {
+        let saga = match self.localstore.get_saga(&saga.id).await? {
+            Some(saga) => saga,
+            None => {
+                tracing::info!(
+                    "Receive saga {} is gone, so another task already resolved it",
+                    saga.id
+                );
+                return Ok(RecoveryAction::Skipped);
+            }
+        };
+
         let state = match &saga.state {
             cdk_common::wallet::WalletSagaState::Receive(s) => s,
             _ => {
@@ -82,6 +93,10 @@ impl Wallet {
     /// Uses a replay-first strategy: first attempts to replay the original swap
     /// request (leverages NUT-19 caching). If replay fails, falls back to
     /// checking proof states and using /restore.
+    ///
+    /// Unspent inputs alone do not remove the pending proofs. The mint keeps
+    /// working after the caller goes away, so the wallet removes them only once
+    /// the mint has refused the same request.
     async fn recover_or_compensate_receive(
         &self,
         saga_id: &uuid::Uuid,
@@ -151,7 +166,9 @@ impl Wallet {
             .await?;
         }
 
-        if let Some(new_proofs) = self
+        let mut replay_refused = false;
+
+        match self
             .try_replay_swap_request(
                 saga_id,
                 "Receive",
@@ -162,16 +179,20 @@ impl Wallet {
             )
             .await?
         {
-            let input_ys: Vec<_> = pending_proofs.iter().map(|p| p.y).collect();
-            self.localstore.update_proofs(new_proofs, input_ys).await?;
-            self.update_transaction_status_by_saga_id(*saga_id, TransactionStatus::Completed)
-                .await?;
-            self.localstore.delete_saga(saga_id).await?;
-            return Ok(RecoveryAction::Recovered);
+            ReplayOutcome::Replayed(new_proofs) => {
+                let input_ys: Vec<_> = pending_proofs.iter().map(|p| p.y).collect();
+                self.localstore.update_proofs(new_proofs, input_ys).await?;
+                self.update_transaction_status_by_saga_id(*saga_id, TransactionStatus::Completed)
+                    .await?;
+                self.localstore.delete_saga(saga_id).await?;
+                return Ok(RecoveryAction::Recovered);
+            }
+            ReplayOutcome::Refused => replay_refused = true,
+            ReplayOutcome::Unavailable => {}
         }
 
-        match self.are_proofs_spent(&pending_proofs).await {
-            Ok(true) => {
+        match self.input_status(&pending_proofs).await? {
+            InputStatus::AllSpent => {
                 tracing::info!(
                     "Receive saga {} - input proofs spent, recovering outputs via /restore",
                     saga_id
@@ -180,20 +201,37 @@ impl Wallet {
                     .await?;
                 Ok(RecoveryAction::Recovered)
             }
-            Ok(false) => {
+            InputStatus::AllUnspent if replay_refused => {
                 tracing::info!(
-                    "Receive saga {} - input proofs not spent, compensating",
+                    "Receive saga {} - the mint refused the request and holds no input, compensating",
                     saga_id
                 );
                 self.mark_transaction_failed(*saga_id).await?;
                 self.compensate_receive(saga_id).await?;
                 Ok(RecoveryAction::Compensated)
             }
-            Err(e) => {
+            InputStatus::AllUnspent => {
+                tracing::info!(
+                    "Receive saga {} - input proofs are unspent, and the mint can still be \
+                     running the request, so the pending proofs stay",
+                    saga_id
+                );
+                Ok(RecoveryAction::Skipped)
+            }
+            InputStatus::Pending => {
+                tracing::info!(
+                    "Receive saga {} - the mint still holds the inputs, so the pending proofs stay",
+                    saga_id
+                );
+                Ok(RecoveryAction::Skipped)
+            }
+            InputStatus::Inconsistent => Err(Error::Custom(format!(
+                "receive saga {saga_id} has some inputs spent and some unspent at the mint"
+            ))),
+            InputStatus::Unknown => {
                 tracing::warn!(
-                    "Receive saga {} - can't check proof states ({}), skipping",
-                    saga_id,
-                    escape_log_value(&e)
+                    "Receive saga {} - the mint did not answer, so recovery retries it later",
+                    saga_id
                 );
                 Ok(RecoveryAction::Skipped)
             }
@@ -379,9 +417,11 @@ mod tests {
         assert_eq!(transactions[0].status, TransactionStatus::Failed);
     }
 
+    /// Unspent inputs alone do not remove the pending proofs: with no stored
+    /// outputs the wallet cannot replay, so a mint that is still running the
+    /// original request cannot be ruled out.
     #[tokio::test]
-    async fn test_recover_receive_swap_requested_replay_succeeds() {
-        // Mock: post_swap succeeds → recovered
+    async fn test_recover_receive_swap_requested_unspent_without_a_replay_keeps_pending_proofs() {
         let db = create_test_db().await;
         let mint_url = test_mint_url();
         let keyset_id = test_keyset_id();
@@ -410,34 +450,102 @@ mod tests {
         );
         db.add_saga(saga).await.unwrap();
 
-        // Mock: check_state returns Unspent (swap hasn't happened yet)
-        // and post_swap succeeds
         let mock_client = Arc::new(MockMintConnector::new());
         mock_client.set_check_state_response(Ok(CheckStateResponse {
             states: vec![ProofState {
                 y: proof_y,
-                state: State::Unspent, // Not spent yet
+                state: State::Unspent,
                 witness: None,
             }],
         }));
-        mock_client.set_post_swap_response(Ok(crate::nuts::SwapResponse { signatures: vec![] }));
 
         let wallet = create_test_wallet_with_mock(db.clone(), mock_client).await;
-        let result = wallet
+        let recovery_action = wallet
             .resume_receive_saga(&db.get_saga(&saga_id).await.unwrap().unwrap())
-            .await;
+            .await
+            .unwrap();
 
-        // Verify recovery
-        assert!(result.is_ok());
-        let recovery_action = result.unwrap();
-        assert_eq!(recovery_action, RecoveryAction::Compensated);
+        assert_eq!(recovery_action, RecoveryAction::Skipped);
 
-        // Saga should be deleted
+        assert!(
+            db.get_saga(&saga_id).await.unwrap().is_some(),
+            "the saga stays for a later pass"
+        );
+
+        let proofs = db.get_proofs(None, None, None, None).await.unwrap();
+        assert_eq!(proofs.len(), 1, "the pending proof stays");
+
+        let transactions = db.list_transactions(None, None, None).await.unwrap();
+        assert_eq!(transactions.len(), 1);
+        assert_eq!(
+            transactions[0].status,
+            TransactionStatus::Pending,
+            "an unresolved receive is not a failed one"
+        );
+    }
+
+    /// A mint that refuses the replay has resolved the request, so unspent
+    /// inputs are then evidence that the receive did not happen.
+    #[tokio::test]
+    async fn unspent_inputs_after_a_refused_replay_compensate_the_receive() {
+        let db = create_test_db().await;
+        let mint_url = test_mint_url();
+        let keyset_id = test_keyset_id();
+        let saga_id = uuid::Uuid::new_v4();
+
+        let proof_info = test_proof_info(keyset_id, 100, mint_url.clone(), State::Unspent);
+        let proof_y = proof_info.y;
+        db.update_proofs(vec![proof_info], vec![]).await.unwrap();
+        db.reserve_proofs(vec![proof_y], &saga_id).await.unwrap();
+
+        let seed = bip39::Mnemonic::generate(12)
+            .unwrap()
+            .to_seed_normalized("");
+        let premint_secrets =
+            crate::nuts::PreMintSecrets::restore_batch(keyset_id, &seed, 0, 1).unwrap();
+        let blinded_messages: Vec<_> = premint_secrets
+            .secrets
+            .iter()
+            .map(|secret| secret.blinded_message.clone())
+            .collect();
+
+        let saga = WalletSaga::new(
+            saga_id,
+            WalletSagaState::Receive(ReceiveSagaState::SwapRequested),
+            Amount::from(100),
+            mint_url.clone(),
+            CurrencyUnit::Sat,
+            OperationData::Receive(ReceiveOperationData {
+                token: Some("test_token".to_string()),
+                counter_start: Some(0),
+                counter_end: Some(1),
+                amount: Some(Amount::from(100)),
+                blinded_messages: Some(blinded_messages),
+            }),
+        );
+        db.add_saga(saga).await.unwrap();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.set_post_swap_response(Err(crate::Error::DuplicateInputs));
+        mock_client.set_standing_check_state_response(CheckStateResponse {
+            states: vec![ProofState {
+                y: proof_y,
+                state: State::Unspent,
+                witness: None,
+            }],
+        });
+
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client).await;
+        let action = wallet
+            .resume_receive_saga(&db.get_saga(&saga_id).await.unwrap().unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(action, RecoveryAction::Compensated);
         assert!(db.get_saga(&saga_id).await.unwrap().is_none());
 
-        // Proof should be removed (compensation deletes pending proofs)
         let proofs = db.get_proofs(None, None, None, None).await.unwrap();
-        assert!(proofs.is_empty());
+        assert!(proofs.is_empty(), "compensation removes the pending proofs");
 
         let transactions = db.list_transactions(None, None, None).await.unwrap();
         assert_eq!(transactions.len(), 1);

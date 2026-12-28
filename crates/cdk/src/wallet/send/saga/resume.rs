@@ -11,9 +11,8 @@ use tracing::instrument;
 
 use crate::nuts::nut00::ProofsMethods;
 use crate::nuts::State;
-use crate::wallet::recovery::{RecoveryAction, RecoveryHelpers};
+use crate::wallet::recovery::{InputStatus, RecoveryAction, RecoveryHelpers};
 use crate::wallet::saga::{CompensatingAction, RevertProofReservation};
-use crate::wallet::util::escape_log_value;
 use crate::{Error, Wallet};
 
 impl Wallet {
@@ -111,8 +110,8 @@ impl Wallet {
             return Ok(RecoveryAction::Recovered);
         }
 
-        match self.are_proofs_spent(&token_proofs).await {
-            Ok(true) => {
+        match self.input_status(&token_proofs).await? {
+            InputStatus::AllSpent => {
                 tracing::info!(
                     "Send saga {} (RollingBack) - proofs are spent, marking as complete",
                     saga_id
@@ -126,7 +125,7 @@ impl Wallet {
                 self.localstore.delete_saga(saga_id).await?;
                 Ok(RecoveryAction::Recovered)
             }
-            Ok(false) => {
+            InputStatus::AllUnspent => {
                 tracing::info!(
                     "Send saga {} (RollingBack) - proofs not spent, reverting to TokenCreated",
                     saga_id
@@ -152,14 +151,16 @@ impl Wallet {
 
                 Ok(RecoveryAction::Recovered)
             }
-            Err(e) => {
+            InputStatus::Pending | InputStatus::Unknown => {
                 tracing::warn!(
-                    "Send saga {} (RollingBack) - can't check proof states ({}), skipping",
-                    saga_id,
-                    escape_log_value(&e)
+                    "Send saga {} (RollingBack) - the mint's answer leaves the token open, skipping",
+                    saga_id
                 );
                 Ok(RecoveryAction::Skipped)
             }
+            InputStatus::Inconsistent => Err(Error::Custom(format!(
+                "send saga {saga_id} has some token proofs spent and some unspent at the mint"
+            ))),
         }
     }
 
@@ -184,8 +185,8 @@ impl Wallet {
 
         let proof_ys: Vec<_> = token_proofs.iter().map(|p| p.y).collect();
 
-        match self.are_proofs_spent(&token_proofs).await {
-            Ok(true) => {
+        match self.input_status(&token_proofs).await? {
+            InputStatus::AllSpent => {
                 tracing::info!(
                     "Send saga {} - proofs are spent, marking as complete",
                     saga_id
@@ -198,21 +199,23 @@ impl Wallet {
                 self.localstore.delete_saga(saga_id).await?;
                 Ok(RecoveryAction::Recovered)
             }
-            Ok(false) => {
+            InputStatus::AllUnspent => {
                 tracing::info!(
                     "Send saga {} - proofs not spent, token may still be valid",
                     saga_id
                 );
                 Ok(RecoveryAction::Recovered)
             }
-            Err(e) => {
+            InputStatus::Pending | InputStatus::Unknown => {
                 tracing::warn!(
-                    "Send saga {} - can't check proof states ({}), skipping",
-                    saga_id,
-                    escape_log_value(&e)
+                    "Send saga {} - the mint's answer leaves the token open, skipping",
+                    saga_id
                 );
                 Ok(RecoveryAction::Skipped)
             }
+            InputStatus::Inconsistent => Err(Error::Custom(format!(
+                "send saga {saga_id} has some token proofs spent and some unspent at the mint"
+            ))),
         }
     }
 
