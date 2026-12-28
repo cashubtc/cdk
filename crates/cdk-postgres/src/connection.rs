@@ -18,9 +18,6 @@ use tokio_postgres::Client;
 use super::backend::database_error;
 use super::db::{pg_batch, pg_execute, pg_fetch_all, pg_fetch_one, pg_pluck, SessionStateLost};
 
-/// Driver name reported to the SQL stores.
-const BACKEND_NAME: &str = "postgres";
-
 #[derive(Debug, thiserror::Error)]
 enum ConnectionError {
     #[error("PostgreSQL connection was consumed by a cancelled operation")]
@@ -315,9 +312,7 @@ impl SqlConnection for PostgresConnection {
 
 #[async_trait::async_trait]
 impl DatabaseExecutor for PostgresConnection {
-    fn name() -> &'static str {
-        BACKEND_NAME
-    }
+    const BACKEND: DbBackend = DbBackend::Postgres;
 
     async fn execute(&self, statement: Statement) -> Result<usize, Error> {
         self.run(Scope::Autocommit, move |c, session| {
@@ -405,9 +400,7 @@ impl SqlTransaction for PostgresTransaction {
 
 #[async_trait::async_trait]
 impl DatabaseExecutor for PostgresTransaction {
-    fn name() -> &'static str {
-        BACKEND_NAME
-    }
+    const BACKEND: DbBackend = DbBackend::Postgres;
 
     async fn execute(&self, statement: Statement) -> Result<usize, Error> {
         self.0

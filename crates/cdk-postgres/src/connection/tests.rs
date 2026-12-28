@@ -768,10 +768,11 @@ async fn positional_statement_is_not_cached() {
     let conn = backend.acquire().await.unwrap();
 
     for value in 1..=3_i64 {
-        conn.pluck(Statement::from_positional(
+        cdk_sql_common::stmt::PositionalStatement::new(
             "SELECT $1::BIGINT WHERE 'positional_probe' = 'positional_probe'".to_owned(),
             vec![Value::from(value)],
-        ))
+        )
+        .pluck(&conn)
         .await
         .unwrap();
     }

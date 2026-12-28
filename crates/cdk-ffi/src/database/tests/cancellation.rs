@@ -1,7 +1,9 @@
 use std::sync::{Arc, Mutex};
 
 use cdk_common::database::Error;
-use cdk_sql_common::database::{DatabaseExecutor, SqlBackend, SqlConnection, SqlTransaction};
+use cdk_sql_common::database::{
+    DatabaseExecutor, DbBackend, SqlBackend, SqlConnection, SqlTransaction,
+};
 use cdk_sql_common::stmt::{Column, Statement};
 use cdk_sql_common::SQLWalletDatabase;
 use cdk_sqlite::{
@@ -74,9 +76,7 @@ impl SqlConnection for InspectableConnection {
 
 #[async_trait::async_trait]
 impl DatabaseExecutor for InspectableConnection {
-    fn name() -> &'static str {
-        SqliteConnection::name()
-    }
+    const BACKEND: DbBackend = SqliteConnection::BACKEND;
 
     async fn execute(&self, statement: Statement) -> Result<usize, Error> {
         self.inner.execute(statement).await

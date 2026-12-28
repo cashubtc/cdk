@@ -16,9 +16,6 @@ use super::backend::{database_error, BackendInner};
 use super::manager::{Object, BUSY_TIMEOUT_MS};
 use super::query;
 
-/// Driver name reported to the SQL stores.
-const BACKEND_NAME: &str = "sqlite";
-
 /// Extra time above [`BUSY_TIMEOUT_MS`] to schedule and run `ROLLBACK` after a
 /// cancelled blocking operation finishes waiting on SQLite.
 const CLEANUP_TIMEOUT_HEADROOM: Duration = Duration::from_secs(5);
@@ -289,9 +286,7 @@ impl SqlConnection for SqliteConnection {
 
 #[async_trait::async_trait]
 impl DatabaseExecutor for SqliteConnection {
-    fn name() -> &'static str {
-        BACKEND_NAME
-    }
+    const BACKEND: DbBackend = DbBackend::Sqlite;
 
     async fn execute(&self, statement: Statement) -> Result<usize, Error> {
         self.run(move |c| query::execute(c, statement)).await
@@ -360,9 +355,7 @@ impl SqlTransaction for SqliteTransaction {
 
 #[async_trait::async_trait]
 impl DatabaseExecutor for SqliteTransaction {
-    fn name() -> &'static str {
-        BACKEND_NAME
-    }
+    const BACKEND: DbBackend = DbBackend::Sqlite;
 
     async fn execute(&self, statement: Statement) -> Result<usize, Error> {
         self.run(move |c| query::execute(c, statement)).await

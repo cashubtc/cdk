@@ -61,7 +61,7 @@ where
 
     /// Migrate [`WalletSqliteDatabase`]
     async fn migrate(tx: RM::Transaction) -> Result<(), Error> {
-        migrate(&tx, RM::Connection::name(), migrations::MIGRATIONS).await?;
+        migrate(&tx, migrations::MIGRATIONS).await?;
         // Update any existing keys with missing keyset_u32 values
         Self::add_keyset_u32(&tx).await?;
         tx.commit().await?;
@@ -679,20 +679,20 @@ where
                 } else {
                     // Each backend can match a delimited list in one statement.
                     // Keyset IDs are hex strings, so commas delimit complete IDs.
-                    let (clause, list) = match (RM::Connection::name(), include) {
-                        ("postgres", true) => (
+                    let (clause, list) = match (RM::Connection::BACKEND, include) {
+                        (crate::database::DbBackend::Postgres, true) => (
                             "keyset_id = ANY(string_to_array(:keyset_ids, ','))",
                             keyset_ids.join(","),
                         ),
-                        ("postgres", false) => (
+                        (crate::database::DbBackend::Postgres, false) => (
                             "keyset_id <> ALL(string_to_array(:keyset_ids, ','))",
                             keyset_ids.join(","),
                         ),
-                        (_, true) => (
+                        (crate::database::DbBackend::Sqlite, true) => (
                             "instr(:keyset_ids, ',' || keyset_id || ',') > 0",
                             format!(",{},", keyset_ids.join(",")),
                         ),
-                        (_, false) => (
+                        (crate::database::DbBackend::Sqlite, false) => (
                             "instr(:keyset_ids, ',' || keyset_id || ',') = 0",
                             format!(",{},", keyset_ids.join(",")),
                         ),
@@ -965,7 +965,9 @@ where
                     p2pk_e = excluded.p2pk_e",
             );
 
-            Statement::from_positional(sql, values).execute(&tx).await?;
+            crate::stmt::PositionalStatement::new(sql, values)
+                .execute(&tx)
+                .await?;
         }
 
         if !removed_ys.is_empty() {
@@ -1091,7 +1093,9 @@ where
                 values.push(Value::from(y.to_bytes().to_vec()));
             }
 
-            Statement::from_positional(sql, values).execute(&tx).await?;
+            crate::stmt::PositionalStatement::new(sql, values)
+                .execute(&tx)
+                .await?;
         }
         tx.commit().await?;
         Ok(())

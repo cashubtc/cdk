@@ -206,6 +206,87 @@ const MAX_STATEMENT_CACHE_ENTRIES: usize = 1024;
 
 static CACHE_FULL_WARNED: AtomicBool = AtomicBool::new(false);
 
+/// A pre-numbered positional SQL statement (`$1..$n`) with bound values.
+///
+/// Unlike [`Statement`], a positional statement cannot accept named
+/// `.bind(...)` or `.bind_vec(...)` calls, preventing silent no-op binds at
+/// compile time.
+#[derive(Debug, Clone)]
+pub struct PositionalStatement {
+    sql: String,
+    values: Vec<Value>,
+}
+
+impl PositionalStatement {
+    /// Creates a statement from pre-numbered positional SQL and bound values.
+    ///
+    /// The SQL must already use `$1..$n` placeholders in order and `values` must
+    /// match them one-to-one. The statement is neither parsed nor cached.
+    #[inline]
+    pub fn new(sql: String, values: Vec<Value>) -> Self {
+        Self { sql, values }
+    }
+
+    /// Consumes this positional statement and returns the raw SQL and values.
+    #[inline]
+    pub fn to_sql(self) -> (String, Vec<Value>) {
+        (self.sql, self.values)
+    }
+
+    /// Positional SQL is built per call and cannot key a prepared-statement cache.
+    #[inline]
+    pub fn is_cacheable(&self) -> bool {
+        false
+    }
+
+    fn into_statement(self) -> Statement {
+        Statement {
+            positional: Some((self.sql, self.values)),
+            ..Default::default()
+        }
+    }
+
+    /// Executes a query and returns the first column of the first row.
+    pub async fn pluck<C>(self, conn: &C) -> Result<Option<Value>, Error>
+    where
+        C: DatabaseExecutor,
+    {
+        conn.pluck(self.into_statement()).await
+    }
+
+    /// Executes a batch query.
+    pub async fn batch<C>(self, conn: &C) -> Result<(), Error>
+    where
+        C: DatabaseExecutor,
+    {
+        conn.batch(self.into_statement()).await
+    }
+
+    /// Executes a query and returns the affected rows.
+    pub async fn execute<C>(self, conn: &C) -> Result<usize, Error>
+    where
+        C: DatabaseExecutor,
+    {
+        conn.execute(self.into_statement()).await
+    }
+
+    /// Runs the query and returns the first row or None.
+    pub async fn fetch_one<C>(self, conn: &C) -> Result<Option<Vec<Column>>, Error>
+    where
+        C: DatabaseExecutor,
+    {
+        conn.fetch_one(self.into_statement()).await
+    }
+
+    /// Runs the query and returns all matching rows.
+    pub async fn fetch_all<C>(self, conn: &C) -> Result<Vec<Vec<Column>>, Error>
+    where
+        C: DatabaseExecutor,
+    {
+        conn.fetch_all(self.into_statement()).await
+    }
+}
+
 /// Sql message
 #[derive(Debug, Clone, Default)]
 pub struct Statement {
@@ -220,20 +301,6 @@ pub struct Statement {
 }
 
 impl Statement {
-    /// Creates a statement from pre-numbered positional SQL and bound values.
-    ///
-    /// The SQL must already use `$1..$n` placeholders in order and `values` must
-    /// match them one-to-one. The statement is neither parsed nor cached, and
-    /// subsequent named [`bind`](Self::bind) or [`bind_vec`](Self::bind_vec)
-    /// calls have no effect.
-    #[inline]
-    pub fn from_positional(sql: String, values: Vec<Value>) -> Self {
-        Self {
-            positional: Some((sql, values)),
-            ..Default::default()
-        }
-    }
-
     /// Creates a new statement
     fn new(sql: &str, cache: Arc<RwLock<Cache>>) -> Result<Self, SqlParseError> {
         let parsed = cache
@@ -525,11 +592,12 @@ mod tests {
             .unwrap();
         assert!(!variable.is_cacheable());
 
-        let positional = Statement::from_positional(
+        let positional = PositionalStatement::new(
             "SELECT * FROM proof WHERE y = $1".to_owned(),
             vec![Value::from(vec![1u8])],
         );
         assert!(!positional.is_cacheable());
+        assert!(!positional.into_statement().is_cacheable());
     }
 
     #[test]
@@ -577,14 +645,12 @@ mod tests {
     }
 
     #[test]
-    fn from_positional_returns_sql_and_values_verbatim() {
+    fn positional_statement_returns_sql_and_values_verbatim() {
         let raw_sql = "INSERT INTO items (a, b) VALUES ($1, $2) -- :ignored".to_owned();
         let expected_values = vec![Value::from(42_i64), Value::from("hello")];
 
-        let (sql, values) = Statement::from_positional(raw_sql.clone(), expected_values.clone())
-            .bind("ignored", "should_not_apply")
-            .to_sql()
-            .unwrap();
+        let (sql, values) =
+            PositionalStatement::new(raw_sql.clone(), expected_values.clone()).to_sql();
 
         assert_eq!(sql, raw_sql);
         assert_eq!(values, expected_values);
