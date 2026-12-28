@@ -11,11 +11,12 @@ use cdk_common::{
 };
 #[cfg(feature = "prometheus")]
 use cdk_prometheus::MintMetricGuard;
-use tokio::sync::Mutex;
 use tracing::instrument;
 
 use self::compensation::{CompensatingAction, RemoveMeltSetup};
-use self::state::{Initial, PaymentConfirmed, SettlementDecision, SetupComplete};
+use self::state::{
+    Initial, PaymentConfirmed, SettlementDecision, SettlementResolved, SetupComplete,
+};
 use crate::cdk_payment::MakePaymentResponse;
 use crate::mint::melt::lease::{check_melt_lease, MELT_LEASE_SECONDS};
 use crate::mint::melt::shared;
@@ -125,22 +126,23 @@ mod tests;
 /// ```text
 /// MeltSaga<Initial>
 ///   └─> setup_melt() -> MeltSaga<SetupComplete>
-///         ├─> attempt_internal_settlement() -> SettlementDecision (conditional)
-///         └─> make_payment(SettlementDecision) -> MeltSaga<PaymentConfirmed>
-///               └─> finalize() -> MeltQuoteBolt11Response
+///         └─> attempt_internal_settlement() -> MeltSaga<SettlementResolved>
+///               └─> make_payment() -> MeltSaga<PaymentConfirmed>
+///                     └─> finalize() -> MeltQuoteResponse
 /// ```
 ///
 /// **Benefits:**
-/// - Invalid state transitions (e.g., `finalize()` before `make_payment()`) won't compile
-/// - State-specific data (e.g., payment_result) only exists in the appropriate state type
+/// - Invalid state transitions (e.g., `make_payment()` before `attempt_internal_settlement()`,
+///   or `compensate_all()` on `PaymentConfirmed`) won't compile
+/// - State-specific data (e.g., compensations, decision, payment_result) only exists in the
+///   appropriate state type
 /// - No runtime state checks or `Option<T>` unwrapping needed
 /// - IDE autocomplete only shows valid operations for each state
+#[must_use = "MeltSaga must be driven through settlement/finalization or compensated"]
 pub struct MeltSaga<S> {
     mint: Arc<super::Mint>,
     db: DynMintDatabase,
     pubsub: Arc<PubSubManager>,
-    /// Compensating actions in LIFO order (most recent first)
-    compensations: Arc<Mutex<VecDeque<Box<dyn CompensatingAction>>>>,
     /// Operation ID (used for saga tracking, generated upfront)
     operation_id: uuid::Uuid,
     /// Tracks melt metrics through the saga lifecycle.
@@ -161,7 +163,6 @@ impl MeltSaga<Initial> {
             mint,
             db,
             pubsub,
-            compensations: Arc::new(Mutex::new(VecDeque::new())),
             operation_id,
             #[cfg(feature = "prometheus")]
             metrics,
@@ -450,16 +451,13 @@ impl MeltSaga<Initial> {
             .melt_quote_status(&quote, None, None, MeltQuoteState::Pending);
 
         // Register compensation (uses LIFO via push_front)
-        let compensations = Arc::clone(&self.compensations);
-        compensations
-            .lock()
-            .await
-            .push_front(Box::new(RemoveMeltSetup {
-                input_ys: input_ys.clone(),
-                blinded_secrets,
-                quote_id: quote.id.clone(),
-                operation_id: self.operation_id,
-            }));
+        let mut compensations: VecDeque<Box<dyn CompensatingAction>> = VecDeque::new();
+        compensations.push_front(Box::new(RemoveMeltSetup {
+            input_ys: input_ys.clone(),
+            blinded_secrets,
+            quote_id: quote.id.clone(),
+            operation_id: self.operation_id,
+        }));
 
         // Transition to SetupComplete state
         // Extract inner MeltQuote from Acquired wrapper - the lock was only meaningful
@@ -469,12 +467,12 @@ impl MeltSaga<Initial> {
                 mint: self.mint,
                 db: self.db,
                 pubsub: self.pubsub,
-                compensations: self.compensations,
                 operation_id: self.operation_id,
                 #[cfg(feature = "prometheus")]
                 metrics: self.metrics,
                 state_data: SetupComplete {
                     quote: quote.inner(),
+                    compensations,
                 },
             },
             lease,
@@ -488,47 +486,46 @@ impl MeltSaga<SetupComplete> {
         &self.state_data.quote
     }
 
+    fn into_settlement_resolved(
+        self,
+        decision: SettlementDecision,
+    ) -> MeltSaga<SettlementResolved> {
+        MeltSaga {
+            mint: self.mint,
+            db: self.db,
+            pubsub: self.pubsub,
+            operation_id: self.operation_id,
+            #[cfg(feature = "prometheus")]
+            metrics: self.metrics,
+            state_data: SettlementResolved {
+                quote: self.state_data.quote,
+                decision,
+                compensations: self.state_data.compensations,
+            },
+        }
+    }
+
+    /// Execute all pre-payment compensating actions and consume the saga.
+    async fn compensate_all(self) -> Result<(), Error> {
+        run_compensations(
+            &self.db,
+            &self.pubsub,
+            self.state_data.compensations,
+            #[cfg(feature = "prometheus")]
+            self.metrics,
+        )
+        .await
+    }
+
     /// Attempts to settle the melt internally (melt-to-mint on same mint).
     ///
-    /// This checks if the payment request corresponds to an existing mint quote
-    /// on the same mint, and if so, settles it atomically within a transaction.
-    ///
-    /// # What This Does
-    ///
-    /// Within a single database transaction:
-    /// 1. Locks the melt quote row and verifies it is still `Pending`
-    /// 2. Checks if payment request matches a mint quote on this mint
-    /// 3. If not a match or different unit: returns (self, RequiresExternalPayment)
-    /// 4. If match found: validates quote state and amount
-    /// 5. Increments the mint quote's paid amount
-    /// 6. Marks the melt quote `Paid` in the same transaction
-    /// 7. Publishes mint quote payment notification
-    /// 8. Returns (self, Internal{amount})
-    ///
-    /// # Compensation
-    ///
-    /// If internal settlement fails, this method automatically calls compensate_all()
-    /// to roll back the setup_melt changes before returning the error. The saga is
-    /// consumed on error, so the caller cannot continue.
-    ///
-    /// # Returns
-    ///
-    /// - `Ok((self, Internal{amount}))`: Internal settlement succeeded, saga can continue
-    /// - `Ok((self, RequiresExternalPayment))`: Not an internal payment, saga can continue
-    /// - `Err(_)`: Internal settlement attempted but failed (compensations executed, saga consumed)
-    ///
-    /// # Errors
-    ///
-    /// - `RequestAlreadyPaid`: Mint quote already settled
-    /// - `InsufficientFunds`: Not enough input proofs for mint quote amount
-    /// - `UnpaidQuote`: Melt quote is no longer pending (rolled back or already settled)
-    /// - `UnknownQuote`: Melt quote not found
-    /// - `Internal`: Database error during settlement
+    /// Transitions to [`MeltSaga<SettlementResolved>`] so `make_payment` can only
+    /// run after internal settlement has been checked exactly once.
     #[instrument(skip_all)]
     pub async fn attempt_internal_settlement(
         self,
         melt_request: &MeltRequest<QuoteId>,
-    ) -> Result<(Self, SettlementDecision), Error> {
+    ) -> Result<MeltSaga<SettlementResolved>, Error> {
         let mut tx = self.db.begin_transaction().await?;
 
         // Serialize the internal-settlement commit with other transactional
@@ -566,7 +563,9 @@ impl MeltSaga<SetupComplete> {
             Ok(_) => {
                 tx.rollback().await?;
                 tracing::debug!("Not an internal payment or unit mismatch");
-                return Ok((self, SettlementDecision::RequiresExternalPayment));
+                return Ok(
+                    self.into_settlement_resolved(SettlementDecision::RequiresExternalPayment)
+                );
             }
             Err(err) => {
                 tx.rollback().await?;
@@ -657,61 +656,35 @@ impl MeltSaga<SetupComplete> {
             mint_quote.id
         );
 
-        Ok((self, SettlementDecision::Internal { amount }))
+        Ok(self.into_settlement_resolved(SettlementDecision::Internal { amount }))
+    }
+}
+
+impl MeltSaga<SettlementResolved> {
+    /// Returns the resolved settlement decision.
+    #[cfg(test)]
+    pub(crate) fn decision(&self) -> &SettlementDecision {
+        &self.state_data.decision
     }
 
-    /// Makes payment via the payment backend or internal settlement.
+    /// Execute all pre-payment compensating actions and consume the saga.
+    async fn compensate_all(self) -> Result<(), Error> {
+        run_compensations(
+            &self.db,
+            &self.pubsub,
+            self.state_data.compensations,
+            #[cfg(feature = "prometheus")]
+            self.metrics,
+        )
+        .await
+    }
+
+    /// Makes payment via the payment backend or completes internal settlement.
     ///
-    /// This is an external operation that happens after `setup_melt` and before `finalize`.
-    /// Durable dispatch and terminal-result markers make it crash recoverable.
-    ///
-    /// # What This Does
-    ///
-    /// 1. Takes a SettlementDecision from attempt_internal_settlement
-    /// 2. If Internal: creates payment result directly
-    /// 3. If RequiresExternalPayment:
-    ///    - Updates saga state to `PaymentAttempted` (for crash recovery)
-    ///    - Calls the payment backend to make payment
-    /// 4. Handles payment result states with idempotent verification
-    /// 5. Transitions to PaymentConfirmed state on success
-    ///
-    /// # Crash Tolerance
-    ///
-    /// For external payments, the saga state is updated to `PaymentAttempted` BEFORE
-    /// calling the payment backend. This write-ahead logging ensures that if the process
-    /// crashes after payment but before finalize, the startup recovery will:
-    /// - See `PaymentAttempted` state
-    /// - Check with the payment backend to determine if payment succeeded
-    /// - Finalize if paid, compensate an authoritative negative result, and
-    ///   leave `Pending`/`Unknown` polling results pending
-    ///
-    /// # Idempotent Payment Verification
-    ///
-    /// External payments are asynchronous, and the payment backend may return different
-    /// states for the same payment query due to:
-    /// - Network latency between payment initiation and confirmation
-    /// - Backend database replication lag
-    /// - Settlement timing of the underlying payment rail
-    ///
-    /// **Critical Principle**: If `check_payment_state()` confirms the payment as Paid,
-    /// we MUST proceed to finalize, regardless of what `make_payment()` initially returned.
-    /// This ensures the saga is idempotent with respect to payment confirmation.
-    ///
-    /// # Failure Handling
-    ///
-    /// If `make_payment` authoritatively returns failed/unpaid, `PaymentFailed`
-    /// is persisted before all registered compensations roll back the setup.
-    ///
-    /// # Errors
-    ///
-    /// - `PaymentFailed`: Payment confirmed as failed/unpaid
-    /// - `PendingQuote`: Payment is pending (will be resolved by startup check)
+    /// Only callable after [`MeltSaga::<SetupComplete>::attempt_internal_settlement`].
     #[instrument(skip_all)]
-    pub async fn make_payment(
-        self,
-        settlement: SettlementDecision,
-    ) -> Result<PaymentOutcome, Error> {
-        let (payment_result, finalization_persisted) = match settlement {
+    pub async fn make_payment(self) -> Result<PaymentOutcome, Error> {
+        let (payment_result, finalization_persisted) = match self.state_data.decision.clone() {
             SettlementDecision::Internal { amount } => {
                 (self.handle_internal_payment(amount), false)
             }
@@ -747,12 +720,12 @@ impl MeltSaga<SetupComplete> {
             }
         };
 
-        // Transition to PaymentConfirmed state
+        // Transition to PaymentConfirmed state (compensations are intentionally dropped
+        // here: compensating after a confirmed payment would cause mint fund loss).
         Ok(PaymentOutcome::Confirmed(Box::new(MeltSaga {
             mint: self.mint,
             db: self.db,
             pubsub: self.pubsub,
-            compensations: self.compensations,
             operation_id: self.operation_id,
             #[cfg(feature = "prometheus")]
             metrics: self.metrics,
@@ -1303,8 +1276,6 @@ impl MeltSaga<PaymentConfirmed> {
             err
         })?;
 
-        self.compensations.lock().await.clear();
-
         #[cfg(feature = "prometheus")]
         if let Some(metrics) = self.metrics.take() {
             metrics.record(true);
@@ -1339,42 +1310,35 @@ pub enum PaymentOutcome {
     },
 }
 
-impl<S> MeltSaga<S> {
-    /// Execute all compensating actions and consume the saga.
-    ///
-    /// This method takes ownership of self to ensure the saga cannot be used
-    /// after compensation has been triggered.
-    ///
-    /// This is called internally by saga methods when they need to compensate.
-    #[instrument(skip_all)]
-    async fn compensate_all(self) -> Result<(), Error> {
-        #[cfg(feature = "prometheus")]
-        let metrics = self.metrics;
-
-        let mut compensations = self.compensations.lock().await;
-
-        if compensations.is_empty() {
-            return Ok(());
-        }
-
-        #[cfg(feature = "prometheus")]
-        if let Some(metrics) = metrics {
-            metrics.record(false);
-        }
-
-        tracing::warn!("Running {} compensating actions", compensations.len());
-
-        while let Some(compensation) = compensations.pop_front() {
-            tracing::debug!("Running compensation: {}", compensation.name());
-            if let Err(e) = compensation.execute(&self.db, &self.pubsub).await {
-                tracing::error!(
-                    "Compensation {} failed: {}. Continuing...",
-                    compensation.name(),
-                    e
-                );
-            }
-        }
-
-        Ok(())
+/// Execute all pre-payment compensating actions in LIFO order.
+#[instrument(skip_all)]
+async fn run_compensations(
+    db: &DynMintDatabase,
+    pubsub: &Arc<PubSubManager>,
+    mut compensations: VecDeque<Box<dyn CompensatingAction>>,
+    #[cfg(feature = "prometheus")] metrics: Option<MintMetricGuard>,
+) -> Result<(), Error> {
+    if compensations.is_empty() {
+        return Ok(());
     }
+
+    #[cfg(feature = "prometheus")]
+    if let Some(metrics) = metrics {
+        metrics.record(false);
+    }
+
+    tracing::warn!("Running {} compensating actions", compensations.len());
+
+    while let Some(compensation) = compensations.pop_front() {
+        tracing::debug!("Running compensation: {}", compensation.name());
+        if let Err(e) = compensation.execute(db, pubsub).await {
+            tracing::error!(
+                "Compensation {} failed: {}. Continuing...",
+                compensation.name(),
+                e
+            );
+        }
+    }
+
+    Ok(())
 }

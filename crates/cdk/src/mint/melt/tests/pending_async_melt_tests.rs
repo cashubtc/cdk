@@ -823,7 +823,7 @@ async fn internal_settlement_without_lookup_id_finalizes_on_demand() {
         )
         .await
         .unwrap();
-    let (payment_saga, _decision) = setup
+    let payment_saga = setup
         .attempt_internal_settlement(&melt_request)
         .await
         .unwrap();

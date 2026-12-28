@@ -518,14 +518,13 @@ async fn test_saga_deletion_on_success() {
     assert_saga_exists(&mint, &operation_id).await;
 
     // Attempt internal settlement (will fail, go to external payment)
-    let (payment_saga, decision) = setup_saga
+    let payment_saga = setup_saga
         .attempt_internal_settlement(&melt_request)
         .await
         .unwrap();
 
     // Make payment (FakeWallet will return success based on FakeInvoiceDescription)
-    let PaymentOutcome::Confirmed(confirmed_saga) =
-        payment_saga.make_payment(decision).await.unwrap()
+    let PaymentOutcome::Confirmed(confirmed_saga) = payment_saga.make_payment().await.unwrap()
     else {
         panic!("Expected Confirmed outcome");
     };
@@ -583,12 +582,11 @@ async fn test_completed_operation_recorded_on_finalize() {
         .unwrap();
     let operation_id = setup_saga.operation_id;
 
-    let (payment_saga, decision) = setup_saga
+    let payment_saga = setup_saga
         .attempt_internal_settlement(&melt_request)
         .await
         .unwrap();
-    let PaymentOutcome::Confirmed(confirmed_saga) =
-        payment_saga.make_payment(decision).await.unwrap()
+    let PaymentOutcome::Confirmed(confirmed_saga) = payment_saga.make_payment().await.unwrap()
     else {
         panic!("Expected Confirmed outcome");
     };
@@ -865,17 +863,16 @@ async fn test_finalizing_recovery_without_metadata_uses_internal_settlement() {
         .unwrap();
 
     let operation_id = setup_saga.operation_id;
-    let (payment_saga, decision) = setup_saga
+    let payment_saga = setup_saga
         .attempt_internal_settlement(&melt_request)
         .await
         .unwrap();
-    match decision {
+    match payment_saga.decision() {
         crate::mint::melt::melt_saga::state::SettlementDecision::Internal { .. } => {}
         _ => panic!("expected internal settlement"),
     }
 
-    let PaymentOutcome::Confirmed(confirmed_saga) =
-        payment_saga.make_payment(decision).await.unwrap()
+    let PaymentOutcome::Confirmed(confirmed_saga) = payment_saga.make_payment().await.unwrap()
     else {
         panic!("Expected Confirmed outcome");
     };
@@ -1284,16 +1281,16 @@ async fn test_crash_recovery_internal_settlement() {
     let operation_id = setup_saga.operation_id;
 
     // STEP 5: Attempt internal settlement - this will commit and update saga state
-    let (payment_saga, decision) = setup_saga
+    let payment_saga = setup_saga
         .attempt_internal_settlement(&melt_request)
         .await
         .unwrap();
 
     // Verify internal settlement was detected
-    match decision {
+    match payment_saga.decision() {
         crate::mint::melt::melt_saga::state::SettlementDecision::Internal { amount } => {
             assert_eq!(
-                amount,
+                *amount,
                 Amount::from(4_000).with_unit(cdk_common::CurrencyUnit::Sat),
                 "Internal settlement amount should match"
             );
@@ -1530,12 +1527,12 @@ async fn test_status_poll_waits_for_internal_melt_finalization() {
     let (_, melt_quote, melt_request, setup_saga, input_ys) =
         setup_internal_melt(&mint, Some(outputs)).await;
     let operation_id = setup_saga.operation_id;
-    let (payment_saga, decision) = setup_saga
+    let payment_saga = setup_saga
         .attempt_internal_settlement(&melt_request)
         .await
         .unwrap();
     assert!(matches!(
-        decision,
+        payment_saga.decision(),
         crate::mint::melt::melt_saga::state::SettlementDecision::Internal { .. }
     ));
 
@@ -1563,8 +1560,7 @@ async fn test_status_poll_waits_for_internal_melt_finalization() {
     assert_eq!(stored.state, MeltQuoteState::Paid);
     assert_eq!(stored.melt_lock, operation_id.to_string());
 
-    let PaymentOutcome::Confirmed(confirmed_saga) =
-        payment_saga.make_payment(decision).await.unwrap()
+    let PaymentOutcome::Confirmed(confirmed_saga) = payment_saga.make_payment().await.unwrap()
     else {
         panic!("internal settlement should confirm payment");
     };
@@ -1604,12 +1600,12 @@ async fn test_rollback_refused_after_internal_settlement() {
         setup_internal_melt(&mint, None).await;
     let operation_id = setup_saga.operation_id;
 
-    let (payment_saga, decision) = setup_saga
+    let payment_saga = setup_saga
         .attempt_internal_settlement(&melt_request)
         .await
         .expect("internal settlement should succeed");
     assert!(matches!(
-        decision,
+        payment_saga.decision(),
         crate::mint::melt::melt_saga::state::SettlementDecision::Internal { .. }
     ));
 
@@ -1645,7 +1641,7 @@ async fn test_rollback_refused_after_internal_settlement() {
 
     // Finalize completes through the already-Paid path and spends the proofs
     let PaymentOutcome::Confirmed(confirmed_saga) = payment_saga
-        .make_payment(decision)
+        .make_payment()
         .await
         .expect("payment should succeed")
     else {
@@ -2192,13 +2188,13 @@ async fn test_saga_deleted_after_payment_failure() {
     assert_proofs_state(&mint, &input_ys, Some(State::Pending)).await;
 
     // STEP 4: Attempt internal settlement (will return RequiresExternalPayment)
-    let (payment_saga, decision) = setup_saga
+    let payment_saga = setup_saga
         .attempt_internal_settlement(&melt_request)
         .await
         .unwrap();
 
     // STEP 5: Make payment - this should FAIL and trigger compensate_all()
-    let result = payment_saga.make_payment(decision).await;
+    let result = payment_saga.make_payment().await;
 
     // Payment should fail
     assert!(
@@ -2261,7 +2257,7 @@ async fn test_authoritative_failure_is_durable_before_compensation() {
         .await
         .unwrap();
     let operation_id = setup_saga.operation_id;
-    let (payment_saga, _decision) = setup_saga
+    let payment_saga = setup_saga
         .attempt_internal_settlement(&melt_request)
         .await
         .unwrap();
@@ -2321,7 +2317,7 @@ async fn test_failed_recheck_after_unknown_dispatch_is_durable_before_compensati
         .await
         .unwrap();
     let operation_id = setup_saga.operation_id;
-    let (payment_saga, _decision) = setup_saga
+    let payment_saga = setup_saga
         .attempt_internal_settlement(&melt_request)
         .await
         .unwrap();
@@ -2381,7 +2377,7 @@ async fn test_failed_recheck_after_error_is_durable_before_compensation() {
         .await
         .unwrap();
     let operation_id = setup_saga.operation_id;
-    let (payment_saga, _decision) = setup_saga
+    let payment_saga = setup_saga
         .attempt_internal_settlement(&melt_request)
         .await
         .unwrap();
@@ -2442,12 +2438,12 @@ async fn test_payment_error_with_pending_check_does_not_compensate() {
         .await
         .unwrap();
     let operation_id = setup_saga.operation_id;
-    let (payment_saga, decision) = setup_saga
+    let payment_saga = setup_saga
         .attempt_internal_settlement(&melt_request)
         .await
         .unwrap();
 
-    let outcome = payment_saga.make_payment(decision).await.unwrap();
+    let outcome = payment_saga.make_payment().await.unwrap();
 
     assert!(matches!(outcome, PaymentOutcome::Pending { .. }));
     let pending_saga = assert_saga_exists(&mint, &operation_id).await;
@@ -2511,14 +2507,14 @@ async fn assert_payment_error_with_terminal_follow_up_compensates(follow_up_stat
         .await
         .unwrap();
     let operation_id = setup_saga.operation_id;
-    let (payment_saga, decision) = setup_saga
+    let payment_saga = setup_saga
         .attempt_internal_settlement(&melt_request)
         .await
         .unwrap();
 
     // A terminal follow-up is authoritative by backend contract: the payment
     // can never settle, so the melt fails and the setup is compensated.
-    let err = match payment_saga.make_payment(decision).await {
+    let err = match payment_saga.make_payment().await {
         Ok(_) => panic!("terminal follow-up should fail the melt"),
         Err(err) => err,
     };
@@ -2580,12 +2576,12 @@ async fn test_unknown_dispatch_with_unpaid_check_compensates() {
         .await
         .unwrap();
     let operation_id = setup_saga.operation_id;
-    let (payment_saga, decision) = setup_saga
+    let payment_saga = setup_saga
         .attempt_internal_settlement(&melt_request)
         .await
         .unwrap();
 
-    let err = match payment_saga.make_payment(decision).await {
+    let err = match payment_saga.make_payment().await {
         Ok(_) => panic!("authoritative Unpaid follow-up should fail the melt"),
         Err(err) => err,
     };
@@ -3311,13 +3307,12 @@ async fn test_quote_already_paid() {
         .await
         .unwrap();
 
-    let (payment_saga, decision) = setup_saga1
+    let payment_saga = setup_saga1
         .attempt_internal_settlement(&melt_request1)
         .await
         .unwrap();
 
-    let PaymentOutcome::Confirmed(confirmed_saga) =
-        payment_saga.make_payment(decision).await.unwrap()
+    let PaymentOutcome::Confirmed(confirmed_saga) = payment_saga.make_payment().await.unwrap()
     else {
         panic!("Expected Confirmed outcome");
     };
@@ -3528,12 +3523,12 @@ async fn test_finalize_melt_quote_duplicate_success_is_idempotent() {
         .unwrap();
 
     let operation_id = setup_saga.operation_id;
-    let (payment_saga, decision) = setup_saga
+    let payment_saga = setup_saga
         .attempt_internal_settlement(&melt_request)
         .await
         .unwrap();
     let crate::mint::melt::melt_saga::PaymentOutcome::Confirmed(confirmed_saga) =
-        payment_saga.make_payment(decision).await.unwrap()
+        payment_saga.make_payment().await.unwrap()
     else {
         panic!("Expected Confirmed")
     };
@@ -3588,12 +3583,11 @@ async fn test_concurrent_duplicate_melt_finalization_is_idempotent() {
         .unwrap();
 
     let operation_id = setup_saga.operation_id;
-    let (payment_saga, decision) = setup_saga
+    let payment_saga = setup_saga
         .attempt_internal_settlement(&melt_request)
         .await
         .unwrap();
-    let PaymentOutcome::Confirmed(confirmed_saga) =
-        payment_saga.make_payment(decision).await.unwrap()
+    let PaymentOutcome::Confirmed(confirmed_saga) = payment_saga.make_payment().await.unwrap()
     else {
         panic!("Expected Confirmed")
     };
@@ -3669,12 +3663,11 @@ async fn test_stale_melt_cleanup_observes_completed_finalization() {
         .unwrap();
 
     let operation_id = setup_saga.operation_id;
-    let (payment_saga, decision) = setup_saga
+    let payment_saga = setup_saga
         .attempt_internal_settlement(&melt_request)
         .await
         .unwrap();
-    let PaymentOutcome::Confirmed(confirmed_saga) =
-        payment_saga.make_payment(decision).await.unwrap()
+    let PaymentOutcome::Confirmed(confirmed_saga) = payment_saga.make_payment().await.unwrap()
     else {
         panic!("Expected Confirmed")
     };
@@ -3745,12 +3738,12 @@ async fn test_finalize_melt_quote_conflicting_success_is_rejected() {
         .await
         .unwrap();
 
-    let (payment_saga, decision) = setup_saga
+    let payment_saga = setup_saga
         .attempt_internal_settlement(&melt_request)
         .await
         .unwrap();
     let crate::mint::melt::melt_saga::PaymentOutcome::Confirmed(confirmed_saga) =
-        payment_saga.make_payment(decision).await.unwrap()
+        payment_saga.make_payment().await.unwrap()
     else {
         panic!("Expected Confirmed")
     };
@@ -4002,12 +3995,12 @@ async fn test_unknown_follow_up_after_payment_error_keeps_proofs_pending() {
         .await
         .unwrap();
     let operation_id = setup_saga.operation_id;
-    let (payment_saga, decision) = setup_saga
+    let payment_saga = setup_saga
         .attempt_internal_settlement(&melt_request)
         .await
         .unwrap();
 
-    let _result = payment_saga.make_payment(decision).await;
+    let _result = payment_saga.make_payment().await;
 
     // SECURITY: Unknown is not a confirmed failure. The saga must remain
     // recoverable and the proofs must stay reserved until the backend reports
@@ -4550,14 +4543,13 @@ async fn test_saga_drop_after_payment() {
     assert_proofs_state(&mint, &input_ys, Some(State::Pending)).await;
 
     // Attempt internal settlement
-    let (payment_saga, decision) = setup_saga
+    let payment_saga = setup_saga
         .attempt_internal_settlement(&melt_request)
         .await
         .unwrap();
 
     // Make payment
-    let PaymentOutcome::Confirmed(confirmed_saga) =
-        payment_saga.make_payment(decision).await.unwrap()
+    let PaymentOutcome::Confirmed(confirmed_saga) = payment_saga.make_payment().await.unwrap()
     else {
         panic!("Expected Confirmed outcome");
     };
@@ -4653,12 +4645,11 @@ async fn test_finalizing_state_resumes_paid_melt() {
     }
 
     // Attempt internal settlement and make payment
-    let (payment_saga, decision) = setup_saga
+    let payment_saga = setup_saga
         .attempt_internal_settlement(&melt_request)
         .await
         .unwrap();
-    let PaymentOutcome::Confirmed(confirmed_saga) =
-        payment_saga.make_payment(decision).await.unwrap()
+    let PaymentOutcome::Confirmed(confirmed_saga) = payment_saga.make_payment().await.unwrap()
     else {
         panic!("Expected Confirmed outcome");
     };
@@ -5053,13 +5044,13 @@ async fn test_duplicate_lookup_id_prevents_second_pending() {
     // Continue through the payment flow to release any transaction locks
     // The quote will stay in PENDING state because FakeWallet returns Paid
     // but we don't call finalize()
-    let (payment_saga1, decision1) = setup_saga1
+    let payment_saga1 = setup_saga1
         .attempt_internal_settlement(&melt_request1)
         .await
         .unwrap();
 
     // Make payment but don't finalize - keeps quote in PENDING
-    let confirmed_saga1 = payment_saga1.make_payment(decision1).await.unwrap();
+    let confirmed_saga1 = payment_saga1.make_payment().await.unwrap();
 
     // Drop the saga to release resources (simulates crash before finalize)
     drop(confirmed_saga1);
@@ -5213,12 +5204,11 @@ async fn test_paid_lookup_id_prevents_pending() {
         .unwrap();
 
     // Complete the full melt flow for quote1
-    let (payment_saga, decision) = setup_saga1
+    let payment_saga = setup_saga1
         .attempt_internal_settlement(&melt_request1)
         .await
         .unwrap();
-    let PaymentOutcome::Confirmed(confirmed_saga) =
-        payment_saga.make_payment(decision).await.unwrap()
+    let PaymentOutcome::Confirmed(confirmed_saga) = payment_saga.make_payment().await.unwrap()
     else {
         panic!("Expected Confirmed outcome");
     };
@@ -5522,12 +5512,11 @@ async fn test_external_paid_melt_persists_finalization_data_and_skips_rewrite() 
     .unwrap();
     let operation_id = setup_saga.operation_id;
 
-    let (payment_saga, decision) = setup_saga
+    let payment_saga = setup_saga
         .attempt_internal_settlement(&melt_request)
         .await
         .unwrap();
-    let PaymentOutcome::Confirmed(confirmed_saga) =
-        payment_saga.make_payment(decision).await.unwrap()
+    let PaymentOutcome::Confirmed(confirmed_saga) = payment_saga.make_payment().await.unwrap()
     else {
         panic!("Expected Confirmed outcome");
     };
@@ -5579,12 +5568,11 @@ async fn test_external_paid_melt_persists_finalization_data_and_skips_rewrite() 
     .unwrap();
     let operation_id2 = setup_saga2.operation_id;
 
-    let (payment_saga2, decision2) = setup_saga2
+    let payment_saga2 = setup_saga2
         .attempt_internal_settlement(&melt_request2)
         .await
         .unwrap();
-    let PaymentOutcome::Confirmed(confirmed_saga2) =
-        payment_saga2.make_payment(decision2).await.unwrap()
+    let PaymentOutcome::Confirmed(confirmed_saga2) = payment_saga2.make_payment().await.unwrap()
     else {
         panic!("Expected Confirmed outcome");
     };
@@ -5667,12 +5655,11 @@ async fn test_external_paid_melt_rewrites_finalization_data_when_total_spent_con
     .unwrap();
     let operation_id = setup_saga.operation_id;
 
-    let (payment_saga, decision) = setup_saga
+    let payment_saga = setup_saga
         .attempt_internal_settlement(&melt_request)
         .await
         .unwrap();
-    let PaymentOutcome::Confirmed(confirmed_saga) =
-        payment_saga.make_payment(decision).await.unwrap()
+    let PaymentOutcome::Confirmed(confirmed_saga) = payment_saga.make_payment().await.unwrap()
     else {
         panic!("Expected Confirmed outcome");
     };
@@ -5750,12 +5737,11 @@ async fn test_external_paid_melt_rewrites_finalization_data_when_total_spent_con
     .unwrap();
     let operation_id2 = setup_saga2.operation_id;
 
-    let (payment_saga2, decision2) = setup_saga2
+    let payment_saga2 = setup_saga2
         .attempt_internal_settlement(&melt_request2)
         .await
         .unwrap();
-    let PaymentOutcome::Confirmed(confirmed_saga2) =
-        payment_saga2.make_payment(decision2).await.unwrap()
+    let PaymentOutcome::Confirmed(confirmed_saga2) = payment_saga2.make_payment().await.unwrap()
     else {
         panic!("Expected Confirmed outcome");
     };

@@ -1084,7 +1084,7 @@ impl Mint {
         );
 
         // Step 1: Setup (TX1 - reserves inputs and outputs)
-        let (setup_saga, mut lease) = init_saga
+        let (setup_saga, lease) = init_saga
             .setup_with_lease(
                 melt_request,
                 verification,
@@ -1111,14 +1111,17 @@ impl Mint {
 
         let payment_outcome = lease
             .run(async {
-                let (setup_saga, settlement) =
-                    setup_saga.attempt_internal_settlement(melt_request).await?;
-                setup_saga.make_payment(settlement).await
+                let resolved_saga = setup_saga.attempt_internal_settlement(melt_request).await?;
+                resolved_saga.make_payment().await
             })
             .await;
 
         let result = match payment_outcome {
-            Ok(PaymentOutcome::Confirmed(payment_saga)) => lease.run(payment_saga.finalize()).await,
+            Ok(PaymentOutcome::Confirmed(payment_saga)) => {
+                let finalized = lease.run(payment_saga.finalize()).await;
+                lease.release().await;
+                finalized
+            }
             Ok(PaymentOutcome::Pending {
                 #[cfg(feature = "prometheus")]
                 metrics,
@@ -1294,9 +1297,11 @@ impl Mint {
 
                 result
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                lease.release().await;
+                Err(err)
+            }
         };
-        lease.release().await;
 
         match &result {
             Ok(_) => {

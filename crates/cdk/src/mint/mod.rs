@@ -1472,7 +1472,7 @@ impl Mint {
             return Ok(());
         };
 
-        let Some(mut lease) =
+        let Some(lease) =
             melt::lease::MeltLease::claim(localstore, &mut quote, &mint.operations).await?
         else {
             return Ok(());
@@ -2966,13 +2966,13 @@ mod tests {
             .await
             .unwrap();
 
-        let (payment_saga, decision) = setup_saga
+        let settlement_saga = setup_saga
             .attempt_internal_settlement(&melt_request)
             .await
             .unwrap();
         let operation_id = assert_single_melt_saga_operation_id(&mint).await;
         let PaymentOutcome::Confirmed(_confirmed_saga) =
-            payment_saga.make_payment(decision).await.unwrap()
+            settlement_saga.make_payment().await.unwrap()
         else {
             panic!("Expected Confirmed outcome");
         };

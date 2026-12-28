@@ -48,7 +48,7 @@ async fn expired_takeover_fences_old_owner() {
     let db = mint.localstore();
     let operations = crate::mint::tasks::Operations::new();
     let mut quote = pending_quote(&db).await;
-    let mut owner = MeltLease::claim(&db, &mut quote, &operations)
+    let owner = MeltLease::claim(&db, &mut quote, &operations)
         .await
         .unwrap()
         .unwrap();
@@ -63,7 +63,7 @@ async fn expired_takeover_fences_old_owner() {
         .await
         .unwrap());
     tx.commit().await.unwrap();
-    let mut replacement = MeltLease::claim(&db, &mut quote, &operations)
+    let replacement = MeltLease::claim(&db, &mut quote, &operations)
         .await
         .unwrap()
         .unwrap();
@@ -99,7 +99,7 @@ async fn heartbeat_renews_and_release_stops_it() {
         .unwrap()
         .unwrap();
     tx.commit().await.unwrap();
-    let mut lease = MeltLease::with_timing(
+    let lease = MeltLease::with_timing(
         db.clone(),
         &quote,
         Duration::from_millis(10),
@@ -118,7 +118,6 @@ async fn heartbeat_renews_and_release_stops_it() {
     .await
     .unwrap();
     lease.release().await;
-    assert!(lease.is_heartbeat_finished());
     let current = db.get_melt_quote(&quote.id).await.unwrap().unwrap();
     assert!(!current.is_locked());
     assert_eq!(current.state, MeltQuoteState::Pending);
@@ -138,7 +137,7 @@ async fn transient_renewal_error_is_retried() {
     tx.commit().await.unwrap();
 
     set_fail_for("MELT_LEASE_RENEW");
-    let mut lease = MeltLease::with_timing(
+    let lease = MeltLease::with_timing(
         db.clone(),
         &quote,
         Duration::from_millis(10),
@@ -168,7 +167,7 @@ async fn budget_stops_renewal_and_times_out_work() {
     let db = mint.localstore();
     let operations = crate::mint::tasks::Operations::new();
     let mut quote = pending_quote(&db).await;
-    let mut owner = MeltLease::claim(&db, &mut quote, &operations)
+    let owner = MeltLease::claim(&db, &mut quote, &operations)
         .await
         .unwrap()
         .unwrap();
@@ -180,7 +179,7 @@ async fn budget_stops_renewal_and_times_out_work() {
         .unwrap()
         .unwrap();
     tx.commit().await.unwrap();
-    let mut lease = MeltLease::with_timing(
+    let lease = MeltLease::with_timing(
         db.clone(),
         &quote,
         Duration::from_millis(10),
@@ -292,7 +291,7 @@ async fn claim_cancelled_at_commit_acknowledgement_releases_the_lease() {
         .unwrap()
         .is_locked());
     // The quote is free for the next status check or recovery pass.
-    let mut lease = MeltLease::claim(&db, &mut quote, &operations)
+    let lease = MeltLease::claim(&db, &mut quote, &operations)
         .await
         .unwrap()
         .unwrap();
@@ -305,19 +304,17 @@ async fn release_cancelled_while_joining_keeps_the_heartbeat_owned() {
     let db = mint.localstore();
     let operations = crate::mint::tasks::Operations::new();
     let mut quote = pending_quote(&db).await;
-    let mut lease = MeltLease::claim(&db, &mut quote, &operations)
+    let lease = MeltLease::claim(&db, &mut quote, &operations)
         .await
         .unwrap()
         .unwrap();
     {
         // The aborted heartbeat has not run yet, so the first poll parks on
-        // the join. Dropping the future there is a cancelled caller.
+        // the join. Dropping the future there is a cancelled caller, which
+        // drops the owned `MeltLease` and triggers its `Drop` cleanup.
         let mut release = Box::pin(lease.release());
         assert!(futures::poll!(&mut release).is_pending());
     }
-    assert!(lease.heartbeat.is_some());
-    assert!(!lease.released);
-    drop(lease);
     tokio::time::timeout(Duration::from_secs(1), operations.wait_idle())
         .await
         .unwrap();
@@ -341,7 +338,7 @@ async fn lost_lease_stops_work() {
         .unwrap()
         .unwrap();
     tx.commit().await.unwrap();
-    let mut lease = MeltLease::with_timing(
+    let lease = MeltLease::with_timing(
         db.clone(),
         &quote,
         Duration::from_millis(10),
@@ -397,7 +394,7 @@ async fn committed_completion_preserves_executor_result() {
         .await
         .unwrap();
     let quote = setup.lease_quote().clone();
-    let mut lease = MeltLease::with_timing(
+    let lease = MeltLease::with_timing(
         db.clone(),
         &quote,
         Duration::from_millis(10),
@@ -407,8 +404,8 @@ async fn committed_completion_preserves_executor_result() {
 
     let response = lease
         .run(async {
-            let (setup, settlement) = setup.attempt_internal_settlement(&request).await?;
-            let PaymentOutcome::Confirmed(confirmed) = setup.make_payment(settlement).await? else {
+            let resolved = setup.attempt_internal_settlement(&request).await?;
+            let PaymentOutcome::Confirmed(confirmed) = resolved.make_payment().await? else {
                 panic!("test payment should be confirmed");
             };
             let response = confirmed.finalize().await?;
@@ -430,7 +427,6 @@ async fn committed_completion_preserves_executor_result() {
     assert!(*lease.committed.lock().await);
     assert!(!lease.lost.is_cancelled());
     lease.release().await;
-    assert!(lease.released);
     let current = db.get_melt_quote(&quote.id).await.unwrap().unwrap();
     assert_eq!(current.state, MeltQuoteState::Paid);
     assert!(!current.is_locked());
@@ -449,7 +445,7 @@ async fn another_owner_completing_recovery_stops_executor() {
         .unwrap()
         .unwrap();
     tx.commit().await.unwrap();
-    let mut lease = MeltLease::with_timing(
+    let lease = MeltLease::with_timing(
         db.clone(),
         &quote,
         Duration::from_millis(10),
@@ -489,19 +485,24 @@ async fn release_failure_can_be_retried_without_replacing_work_error() {
     let db = mint.localstore();
     let operations = crate::mint::tasks::Operations::new();
     let mut quote = pending_quote(&db).await;
-    let mut lease = MeltLease::claim(&db, &mut quote, &operations)
+    let lease = MeltLease::claim(&db, &mut quote, &operations)
         .await
         .unwrap()
         .unwrap();
     let result = lease.run(async { Err::<(), _>(Error::UnknownQuote) }).await;
 
     set_fail_for("MELT_LEASE_RELEASE");
-    lease.release().await;
+    let lease = lease
+        .try_release()
+        .await
+        .expect_err("injected release failure must return ownership of lease");
     assert!(!should_fail_for("MELT_LEASE_RELEASE"));
     assert!(matches!(result, Err(Error::UnknownQuote)));
     assert!(!lease.released);
-    lease.release().await;
-    assert!(lease.released);
+    lease
+        .try_release()
+        .await
+        .expect("retried release should succeed");
     assert!(!db
         .get_melt_quote(&quote.id)
         .await
@@ -549,7 +550,7 @@ async fn committed_rollback_unlocks_quote_after_release() {
             tx.commit().await.unwrap();
         }
 
-        let mut lease = MeltLease::owned(db.clone(), &quote, operations);
+        let lease = MeltLease::owned(db.clone(), &quote, operations);
         lease
             .run(rollback_melt_quote(
                 &db,
@@ -564,7 +565,6 @@ async fn committed_rollback_unlocks_quote_after_release() {
 
         assert!(*lease.committed.lock().await);
         lease.release().await;
-        assert!(lease.released);
 
         let current = db.get_melt_quote(&quote.id).await.unwrap().unwrap();
         let expected_state = match pre_rollback_state {

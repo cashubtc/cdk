@@ -78,6 +78,7 @@ pub(crate) async fn check_melt_lease(
     }
 }
 
+#[must_use = "MeltLease owns the DB melt lock and should be explicitly released"]
 pub(crate) struct MeltLease {
     db: DynMintDatabase,
     quote_id: QuoteId,
@@ -91,6 +92,16 @@ pub(crate) struct MeltLease {
     /// Runtime the lease was created on. `Drop` may run on a thread that
     /// has no runtime of its own, and the unlock still has to be spawned.
     runtime: tokio::runtime::Handle,
+}
+
+impl core::fmt::Debug for MeltLease {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MeltLease")
+            .field("quote_id", &self.quote_id)
+            .field("owner", &self.owner)
+            .field("released", &self.released)
+            .finish_non_exhaustive()
+    }
 }
 
 impl MeltLease {
@@ -259,41 +270,54 @@ impl MeltLease {
             .await
     }
 
-    pub(crate) async fn release(&mut self) {
-        if !self.released {
-            // The handle stays in the lease while it is joined, so that a
-            // caller cancelled here still hands the heartbeat to `Drop`.
-            if let Some(heartbeat) = self.heartbeat.as_mut() {
-                heartbeat.abort();
-                let _ = heartbeat.await;
-            }
-            self.heartbeat = None;
+    /// Release the melt lease, consuming `self` so the lease cannot be reused
+    /// after release.
+    pub(crate) async fn release(self) {
+        let _ = self.try_release().await;
+    }
 
-            #[cfg(test)]
-            let injected_fail = crate::test_helpers::mint::take_fail_for("MELT_LEASE_RELEASE");
-            #[cfg(not(test))]
-            let injected_fail = false;
+    /// Release the melt lease, returning `Err(Box<Self>)` only if the unlock write
+    /// failed so callers can retry without losing ownership.
+    pub(crate) async fn try_release(mut self) -> Result<(), Box<Self>> {
+        if self.released {
+            return Ok(());
+        }
+        // The handle stays in the lease while it is joined, so that a
+        // caller cancelled here still hands the heartbeat to `Drop`.
+        if let Some(heartbeat) = self.heartbeat.as_mut() {
+            heartbeat.abort();
+            let _ = heartbeat.await;
+        }
+        self.heartbeat = None;
 
-            if !injected_fail && *self.committed.lock().await {
-                // `commit_melt_completion` unlocks the quote in the completion transaction.
+        #[cfg(test)]
+        let injected_fail = crate::test_helpers::mint::take_fail_for("MELT_LEASE_RELEASE");
+        #[cfg(not(test))]
+        let injected_fail = false;
+
+        if !injected_fail && *self.committed.lock().await {
+            // `commit_melt_completion` unlocks the quote in the completion transaction.
+            self.released = true;
+            return Ok(());
+        }
+
+        let result = if injected_fail {
+            Err(Error::Internal)
+        } else {
+            release_owner(&self.db, &self.quote_id, &self.owner).await
+        };
+        match result {
+            Ok(()) => {
                 self.released = true;
-                return;
+                Ok(())
             }
-
-            let result = if injected_fail {
-                Err(Error::Internal)
-            } else {
-                release_owner(&self.db, &self.quote_id, &self.owner).await
-            };
-            match result {
-                Ok(()) => self.released = true,
-                Err(err) => {
-                    tracing::warn!(
-                        "Could not release melt lease for {}: {}",
-                        self.quote_id,
-                        err
-                    );
-                }
+            Err(err) => {
+                tracing::warn!(
+                    "Could not release melt lease for {}: {}",
+                    self.quote_id,
+                    err
+                );
+                Err(Box::new(self))
             }
         }
     }

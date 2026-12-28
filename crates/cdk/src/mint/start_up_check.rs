@@ -628,19 +628,19 @@ impl Mint {
                 }
             };
 
-            let mut lease =
-                match MeltLease::claim(&self.localstore, &mut quote, &self.operations).await {
-                    Ok(Some(lease)) => lease,
-                    Ok(None) => continue,
-                    Err(err) => {
-                        tracing::warn!(
-                            "Could not claim melt lease for saga {}: {}. Skipping.",
-                            saga.operation_id,
-                            err
-                        );
-                        continue;
-                    }
-                };
+            let lease = match MeltLease::claim(&self.localstore, &mut quote, &self.operations).await
+            {
+                Ok(Some(lease)) => lease,
+                Ok(None) => continue,
+                Err(err) => {
+                    tracing::warn!(
+                        "Could not claim melt lease for saga {}: {}. Skipping.",
+                        saga.operation_id,
+                        err
+                    );
+                    continue;
+                }
+            };
 
             let result = lease.run(async {
             // Check saga state to determine if payment was attempted
@@ -995,7 +995,7 @@ impl Mint {
                 MeltLease::claim(&self.localstore, quote, &self.operations).await
             })
             .await?;
-        let Some(mut lease) = claimed else {
+        let Some(lease) = claimed else {
             return Ok(());
         };
 
