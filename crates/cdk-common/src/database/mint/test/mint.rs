@@ -75,7 +75,7 @@ where
 
     let mut tx = Database::begin_transaction(&db).await.unwrap();
     assert!(tx.add_mint_quote(mint_quote).await.is_err());
-    tx.commit().await.unwrap();
+    tx.rollback().await.unwrap();
 }
 
 /// Register payments

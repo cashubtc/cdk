@@ -25,6 +25,8 @@ const BACKEND_NAME: &str = "postgres";
 enum ConnectionError {
     #[error("PostgreSQL connection was consumed by a cancelled operation")]
     Consumed,
+    #[error("PostgreSQL transaction was aborted by a failed statement: {0}")]
+    TransactionAborted(String),
 }
 
 /// What a statement needs to know about the session it runs in, beyond the
@@ -74,23 +76,49 @@ struct CheckedOut {
     _lifecycle: OwnedRwLockReadGuard<()>,
 }
 
+/// Cleanup a lease owes its connection when it drops.
+#[derive(Debug, Clone, Copy)]
+enum LeaseState {
+    Clean,
+    /// The lease may hold an open transaction or a statement that still runs,
+    /// so a cleanup task waits for `ROLLBACK` before the connection goes back.
+    Dirty,
+    /// The server lost this session's state, so the connection must leave the
+    /// pool instead of being returned with a `search_path` that the pool only
+    /// ever sets at creation. Cleanup sends no `ROLLBACK`, because closing the
+    /// connection ends whatever transaction the server still holds.
+    Discard(DiscardReason),
+}
+
+impl LeaseState {
+    /// A `Discard` never clears, because a later statement on the transaction
+    /// the server already aborted reports `in_failed_sql_transaction` instead
+    /// of the lost session.
+    fn advance(self, next: Self) -> Self {
+        match self {
+            Self::Discard(reason) => Self::Discard(reason),
+            Self::Clean | Self::Dirty => next,
+        }
+    }
+}
+
 /// One Deadpool checkout.
 ///
-/// A dirty lease may have an open transaction or a statement still running.
-/// Dropping it does not return the connection to Deadpool directly: a cleanup
-/// task first waits for `ROLLBACK` to be acknowledged, and removes the
-/// connection from the pool if that fails or times out.
+/// Dropping an unclean lease does not return the connection to Deadpool
+/// directly: a cleanup task first waits for `ROLLBACK` to be acknowledged, and
+/// removes the connection from the pool if that fails or times out.
 #[derive(Debug)]
 struct Lease {
     checkout: Option<CheckedOut>,
-    dirty: bool,
-    /// Set when the server lost this session's state, so the connection must
-    /// leave the pool instead of being returned with a `search_path` that the
-    /// pool only ever sets at creation. Such a lease skips rollback, because
-    /// closing the connection ends whatever transaction the server still holds.
-    /// It never clears, because a later statement on the transaction the server
-    /// already aborted reports `in_failed_sql_transaction` instead.
-    discard: bool,
+    state: LeaseState,
+    /// First error a statement of this transaction returned, which the server
+    /// answers by aborting the transaction and saving nothing at `COMMIT`. The
+    /// `COMMIT` reports that as the `ROLLBACK` command tag, which the driver
+    /// discards, so the lease has to remember it. An error the driver raised
+    /// before the server saw the statement, or while it decoded a row, leaves
+    /// the transaction healthy and is recorded too: no caller tolerates either,
+    /// and a commit that fails closed is cheaper than one that lies.
+    aborted: Option<String>,
     schema: Option<Arc<str>>,
     timeout: Duration,
 }
@@ -109,15 +137,16 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        if !self.dirty && !self.discard {
-            return;
-        }
+        let discard = match self.state {
+            LeaseState::Clean => return,
+            LeaseState::Dirty => None,
+            LeaseState::Discard(reason) => Some(reason),
+        };
         let Some(checkout) = self.checkout.take() else {
             return;
         };
-        if self.discard {
-            Cleanup::new(checkout)
-                .finish(CleanupOutcome::Discarded(DiscardReason::SessionStateLost));
+        if let Some(reason) = discard {
+            Cleanup::new(checkout).finish(CleanupOutcome::Discarded(reason));
             return;
         }
         let timeout = self.timeout;
@@ -211,8 +240,8 @@ impl PostgresConnection {
                     _metrics: ConnectionMetrics::acquired(),
                     _lifecycle: lifecycle,
                 }),
-                dirty: false,
-                discard: false,
+                state: LeaseState::Clean,
+                aborted: None,
                 schema,
                 timeout,
             })),
@@ -235,7 +264,7 @@ impl PostgresConnection {
         let mut lease = slot
             .take()
             .ok_or_else(|| database_error(ConnectionError::Consumed))?;
-        lease.dirty = true;
+        lease.state = lease.state.advance(LeaseState::Dirty);
         let result = operation(
             lease.client(),
             Session {
@@ -244,12 +273,17 @@ impl PostgresConnection {
             },
         )
         .await;
-        lease.dirty = match scope {
-            Scope::Autocommit => false,
-            Scope::Transaction => true,
+        let next = match (&result, scope) {
+            (Err(Error::Database(err)), _) if err.is::<SessionStateLost>() => {
+                LeaseState::Discard(DiscardReason::SessionStateLost)
+            }
+            (_, Scope::Autocommit) => LeaseState::Clean,
+            (_, Scope::Transaction) => LeaseState::Dirty,
         };
-        lease.discard |=
-            matches!(&result, Err(Error::Database(err)) if err.is::<SessionStateLost>());
+        lease.state = lease.state.advance(next);
+        if let (Scope::Transaction, Err(err), None) = (scope, &result, &lease.aborted) {
+            lease.aborted = Some(err.to_string());
+        }
         *slot = Some(lease);
         result
     }
@@ -268,7 +302,7 @@ impl SqlConnection for PostgresConnection {
                 .ok_or_else(|| database_error(ConnectionError::Consumed))?;
             // Mark the lease before sending BEGIN: if this future is cancelled,
             // the server may still open the transaction.
-            lease.dirty = true;
+            lease.state = lease.state.advance(LeaseState::Dirty);
             lease
                 .client()
                 .batch_execute("BEGIN")
@@ -333,13 +367,28 @@ impl PostgresTransaction {
             .get_mut()
             .take()
             .ok_or_else(|| database_error(ConnectionError::Consumed))?;
-        lease
-            .client()
-            .batch_execute(command.as_sql())
-            .await
-            .map_err(database_error)?;
-        lease.dirty = false;
-        Ok(())
+        let aborted = match command {
+            FinishCommand::Commit => lease.aborted.take(),
+            FinishCommand::Rollback => None,
+        };
+        // A lost session needs no statement at all: its drop closes the
+        // connection, which ends whatever transaction the server still holds.
+        if !(aborted.is_some() && matches!(lease.state, LeaseState::Discard(_))) {
+            let command = match aborted {
+                Some(_) => FinishCommand::Rollback,
+                None => command,
+            };
+            lease
+                .client()
+                .batch_execute(command.as_sql())
+                .await
+                .map_err(database_error)?;
+            lease.state = lease.state.advance(LeaseState::Clean);
+        }
+        match aborted {
+            Some(reason) => Err(database_error(ConnectionError::TransactionAborted(reason))),
+            None => Ok(()),
+        }
     }
 }
 
