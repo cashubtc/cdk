@@ -2399,6 +2399,203 @@ where
     tx.commit().await.unwrap();
 }
 
+/// A quote keeps its own payments and issuances when many quotes are read at once.
+pub async fn mint_quote_history_is_grouped_per_quote<DB>(db: DB)
+where
+    DB: Database<Error> + KeysDatabase<Err = Error>,
+{
+    let with_payments = stored_mint_quote(&db).await;
+    let without_history = stored_mint_quote(&db).await;
+    let with_issuance = stored_mint_quote(&db).await;
+
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+
+    let mut quote = tx.get_mint_quote(&with_payments.id).await.unwrap().unwrap();
+    for (index, amount) in [10u64, 20, 30].into_iter().enumerate() {
+        quote
+            .add_payment(
+                Amount::from(amount).with_unit(CurrencyUnit::Sat),
+                format!("payment_{index}"),
+                Some(100 + index as u64),
+            )
+            .unwrap();
+    }
+    quote
+        .add_issuance(Amount::from(10).with_unit(CurrencyUnit::Sat))
+        .unwrap();
+    tx.update_mint_quote(&mut quote).await.unwrap();
+
+    let mut quote = tx.get_mint_quote(&with_issuance.id).await.unwrap().unwrap();
+    quote
+        .add_payment(
+            Amount::from(60).with_unit(CurrencyUnit::Sat),
+            "payment_only".to_string(),
+            Some(200),
+        )
+        .unwrap();
+    for amount in [11u64, 22, 27] {
+        quote
+            .add_issuance(Amount::from(amount).with_unit(CurrencyUnit::Sat))
+            .unwrap();
+    }
+    tx.update_mint_quote(&mut quote).await.unwrap();
+
+    tx.commit().await.unwrap();
+
+    let assert_history = |quotes: Vec<Option<MintQuote>>| {
+        let payments = quotes[0].as_ref().expect("quote with payments");
+        assert_eq!(
+            payments
+                .payments
+                .iter()
+                .map(|payment| (payment.payment_id.clone(), payment.amount.value()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("payment_0".to_string(), 10),
+                ("payment_1".to_string(), 20),
+                ("payment_2".to_string(), 30),
+            ]
+        );
+        assert_eq!(
+            payments
+                .issuance
+                .iter()
+                .map(|issuance| issuance.amount.value())
+                .collect::<Vec<_>>(),
+            vec![10]
+        );
+
+        let empty = quotes[1].as_ref().expect("quote with no history");
+        assert!(empty.payments.is_empty());
+        assert!(empty.issuance.is_empty());
+
+        let issued = quotes[2].as_ref().expect("quote with issuance");
+        assert_eq!(
+            issued
+                .payments
+                .iter()
+                .map(|payment| payment.payment_id.clone())
+                .collect::<Vec<_>>(),
+            vec!["payment_only".to_string()]
+        );
+        assert_eq!(
+            issued
+                .issuance
+                .iter()
+                .map(|issuance| issuance.amount.value())
+                .collect::<Vec<_>>(),
+            vec![11, 22, 27]
+        );
+    };
+
+    let ids = vec![
+        with_payments.id.clone(),
+        without_history.id.clone(),
+        with_issuance.id.clone(),
+    ];
+    assert_history(db.get_mint_quotes_by_ids(&ids).await.unwrap());
+
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    let locked = tx
+        .get_mint_quotes_by_ids(&ids)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|quote| quote.map(|quote| quote.inner()))
+        .collect();
+    assert_history(locked);
+    tx.commit().await.unwrap();
+
+    let singles = vec![
+        db.get_mint_quote(&with_payments.id).await.unwrap(),
+        db.get_mint_quote(&without_history.id).await.unwrap(),
+        db.get_mint_quote(&with_issuance.id).await.unwrap(),
+    ];
+    assert_history(singles);
+
+    let by_request = vec![
+        db.get_mint_quote_by_request(&with_payments.request)
+            .await
+            .unwrap(),
+        db.get_mint_quote_by_request(&without_history.request)
+            .await
+            .unwrap(),
+        db.get_mint_quote_by_request(&with_issuance.request)
+            .await
+            .unwrap(),
+    ];
+    assert_history(by_request);
+
+    let all = db.get_mint_quotes().await.unwrap();
+    let listed = ids
+        .iter()
+        .map(|id| all.iter().find(|quote| &quote.id == id).cloned())
+        .collect::<Vec<_>>();
+    assert_history(listed);
+}
+
+/// A quote past the first batch of the history read still gets its own payment.
+///
+/// `QUOTES` must stay above the history read batch size of cdk-sql-common, or
+/// the read never splits and this test proves nothing.
+pub async fn mint_quote_history_spans_read_batches<DB>(db: DB)
+where
+    DB: Database<Error> + KeysDatabase<Err = Error>,
+{
+    const QUOTES: usize = 301;
+
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    let mut ids = Vec::with_capacity(QUOTES);
+
+    for index in 0..QUOTES {
+        let quote = MintQuote::new(
+            None,
+            unique_string(),
+            cashu::CurrencyUnit::Sat,
+            None,
+            0,
+            PaymentIdentifier::CustomId(unique_string()),
+            None,
+            Amount::new(0, cashu::CurrencyUnit::Sat),
+            Amount::new(0, cashu::CurrencyUnit::Sat),
+            cashu::PaymentMethod::Known(KnownMethod::Bolt11),
+            0,
+            0,
+            vec![],
+            vec![],
+            None,
+        );
+
+        let mut acquired = tx.add_mint_quote(quote).await.unwrap();
+        acquired
+            .add_payment(
+                Amount::from(1).with_unit(CurrencyUnit::Sat),
+                format!("payment_{index}"),
+                Some(index as u64),
+            )
+            .unwrap();
+        tx.update_mint_quote(&mut acquired).await.unwrap();
+        ids.push(acquired.id.clone());
+    }
+
+    tx.commit().await.unwrap();
+
+    let quotes = db.get_mint_quotes_by_ids(&ids).await.unwrap();
+    assert_eq!(quotes.len(), QUOTES);
+
+    for (index, quote) in quotes.iter().enumerate() {
+        let quote = quote.as_ref().expect("stored quote");
+        assert_eq!(
+            quote
+                .payments
+                .iter()
+                .map(|payment| payment.payment_id.clone())
+                .collect::<Vec<_>>(),
+            vec![format!("payment_{index}")]
+        );
+    }
+}
+
 /// A mint quote with no payments, already stored in the database.
 async fn stored_mint_quote<DB>(db: &DB) -> MintQuote
 where
