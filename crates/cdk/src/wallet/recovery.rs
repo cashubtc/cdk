@@ -150,25 +150,6 @@ pub trait RecoveryHelpers {
     /// reading as "every proof is spent".
     async fn input_status(&self, proofs: &[ProofInfo]) -> Result<InputStatus, Error>;
 
-    /// Restore outputs using stored blinded messages.
-    ///
-    /// Queries the mint's /restore endpoint to recover proof signatures,
-    /// then reconstructs the proofs. An incomplete response returns an error so
-    /// callers retain the operation for retry.
-    ///
-    /// Returns:
-    /// - `Ok(Some(proofs))` if outputs were successfully restored
-    /// - `Ok(None)` if restoration failed (mint unreachable, no data, etc.)
-    /// - `Err` for unrecoverable errors (cryptographic failures, etc.)
-    async fn restore_outputs(
-        &self,
-        saga_id: &uuid::Uuid,
-        saga_type: &str,
-        blinded_messages: Option<&[BlindedMessage]>,
-        counter_start: Option<u32>,
-        counter_end: Option<u32>,
-    ) -> Result<Option<Vec<ProofInfo>>, Error>;
-
     /// Attempt to replay a swap request using stored data.
     ///
     /// This leverages NUT-19 caching: if the mint has a cached response for the
@@ -242,31 +223,6 @@ impl RecoveryHelpers for Wallet {
             (0, _) => InputStatus::AllUnspent,
             _ => InputStatus::Inconsistent,
         })
-    }
-
-    /// Restore outputs using stored blinded messages.
-    async fn restore_outputs(
-        &self,
-        saga_id: &uuid::Uuid,
-        saga_type: &str,
-        blinded_messages: Option<&[BlindedMessage]>,
-        counter_start: Option<u32>,
-        counter_end: Option<u32>,
-    ) -> Result<Option<Vec<ProofInfo>>, Error> {
-        match self
-            .restore_outputs_with_result(
-                saga_id,
-                saga_type,
-                blinded_messages,
-                counter_start,
-                counter_end,
-                OutputRecoveryMode::Complete,
-            )
-            .await?
-        {
-            OutputRecoveryResult::Restored(proofs) => Ok(Some(proofs)),
-            OutputRecoveryResult::EmptyResponse | OutputRecoveryResult::Unavailable => Ok(None),
-        }
     }
 
     /// Attempt to replay a swap request using stored data.
