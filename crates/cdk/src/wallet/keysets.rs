@@ -548,7 +548,7 @@ mod tests {
     use cdk_common::mint_url::MintUrl;
 
     use super::*;
-    use crate::nuts::{CurrencyUnit, Token};
+    use crate::nuts::{CurrencyUnit, Proof, SecretKey, SpendingConditions, Token};
     use crate::wallet::test_utils::{
         create_test_db, create_test_wallet_with_mock, make_expired_keyset, make_inactive_keyset,
         test_keyset, test_mint_url, test_proof, MockMintConnector,
@@ -1578,6 +1578,53 @@ mod tests {
             .token_proofs(&token_on(keyset_b))
             .await
             .expect("keyset B should be fetched");
+    }
+
+    #[tokio::test]
+    async fn verify_token_p2pk_never_contacts_mint_for_unknown_keyset() {
+        let RotatedMint {
+            wallet,
+            mock,
+            keyset_b,
+            ..
+        } = wallet_before_keyset_rotation(nut02::KeySetVersion::Version01, CurrencyUnit::Sat).await;
+
+        let locked_to = SpendingConditions::new_p2pk(SecretKey::generate().public_key(), None);
+        let other_key = SpendingConditions::new_p2pk(SecretKey::generate().public_key(), None);
+        let proof = Proof {
+            secret: locked_to.clone().try_into().expect("valid conditions"),
+            ..test_proof(keyset_b, 2)
+        };
+        let other_mint_url =
+            MintUrl::from_str("https://other-mint.example.com").expect("valid mint url");
+
+        for encode in [Token::to_v3_string, Token::to_string] {
+            let token_from = |mint_url| {
+                let token = Token::new(mint_url, vec![proof.clone()], None, CurrencyUnit::Sat);
+                Token::from_str(&encode(&token)).expect("valid token")
+            };
+            let token = token_from(test_mint_url());
+            let other_mint_token = token_from(other_mint_url.clone());
+
+            wallet
+                .verify_token_p2pk(&token, locked_to.clone())
+                .await
+                .expect("matching conditions should pass");
+            assert!(matches!(
+                wallet.verify_token_p2pk(&token, other_key.clone()).await,
+                Err(Error::P2PKConditionsNotMet(_))
+            ));
+            assert!(matches!(
+                wallet
+                    .verify_token_p2pk(&other_mint_token, locked_to.clone())
+                    .await,
+                Err(Error::IncorrectWallet(_))
+            ));
+        }
+
+        assert_eq!(mock.mint_info_requests.load(Ordering::Relaxed), 0);
+        assert_eq!(mock.keyset_list_requests.load(Ordering::Relaxed), 0);
+        assert!(mock.get_mint_keyset_requests().is_empty());
     }
 
     #[tokio::test]
