@@ -7,7 +7,7 @@ use cdk_sql_common::value::Value;
 use deadpool_postgres::ClientWrapper;
 use futures_util::{pin_mut, TryStreamExt};
 use tokio_postgres::error::SqlState;
-use tokio_postgres::{Error as PgError, Statement as PgStatement};
+use tokio_postgres::{Error as PgError, Row, RowStream, Statement as PgStatement};
 
 use crate::connection::{Scope, Session};
 use crate::value::PgValue;
@@ -170,6 +170,23 @@ pub async fn pg_execute(
     .await
 }
 
+/// Reads the first row and then drains the stream, because PostgreSQL can raise an error after
+/// it sends rows and a dropped stream makes the driver discard that error with the rest of the
+/// messages.
+///
+/// A stream that is already finished must not be polled again: the driver drops the response
+/// channel at `ReadyForQuery`, so one more poll reports a closed connection.
+async fn first_row(stream: RowStream) -> Result<Option<Row>, PgError> {
+    pin_mut!(stream);
+
+    let Some(first) = stream.try_next().await? else {
+        return Ok(None);
+    };
+    while stream.try_next().await?.is_some() {}
+
+    Ok(Some(first))
+}
+
 pub async fn pg_fetch_one(
     conn: &ClientWrapper,
     session: Session<'_>,
@@ -182,10 +199,7 @@ pub async fn pg_fetch_one(
     with_statement(conn, session, &sql, cacheable, move |prepared| async move {
         let stream = conn.query_raw(&prepared, pg_values(values)).await?;
 
-        pin_mut!(stream);
-
-        stream
-            .try_next()
+        first_row(stream)
             .await?
             .map(|row| {
                 (0..row.len())
@@ -237,10 +251,7 @@ pub async fn pg_pluck(
     with_statement(conn, session, &sql, cacheable, move |prepared| async move {
         let stream = conn.query_raw(&prepared, pg_values(values)).await?;
 
-        pin_mut!(stream);
-
-        stream
-            .try_next()
+        first_row(stream)
             .await?
             .map(|row| row.try_get::<_, PgValue>(0).map(|value| value.into()))
             .transpose()

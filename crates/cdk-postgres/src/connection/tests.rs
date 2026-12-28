@@ -120,6 +120,131 @@ async fn commit_rollback_drop_and_query_error_are_isolated() {
 }
 
 #[tokio::test]
+async fn a_commit_after_a_failed_statement_reports_the_aborted_transaction() {
+    let backend = database().await;
+    let tx = backend.begin_transaction().await.unwrap();
+    tx.execute(query("INSERT INTO test VALUES (1)").unwrap())
+        .await
+        .unwrap();
+    tx.execute(query("INSERT INTO test VALUES (1)").unwrap())
+        .await
+        .expect_err("the second insert violates the primary key");
+
+    let err = tx
+        .commit()
+        .await
+        .expect_err("PostgreSQL answers this commit with the ROLLBACK command tag");
+    assert!(
+        matches!(&err, Error::Database(err) if matches!(
+            err.downcast_ref::<ConnectionError>(),
+            Some(ConnectionError::TransactionAborted(_))
+        )),
+        "{err:?}"
+    );
+    assert_eq!(
+        backend.pool().status().size,
+        1,
+        "a rejected commit rolls the transaction back in place, so its connection stays pooled"
+    );
+    assert_eq!(count(&backend).await, 0);
+}
+
+#[tokio::test]
+async fn an_autocommit_error_does_not_abort_a_later_transaction() {
+    // One connection serves both, so a flag that ignored the scope would make
+    // the second commit fail on the first statement's error.
+    let backend = database().await;
+    let conn = backend.acquire().await.unwrap();
+    conn.execute(query("INSERT INTO test VALUES (1)").unwrap())
+        .await
+        .unwrap();
+    conn.execute(query("INSERT INTO test VALUES (1)").unwrap())
+        .await
+        .expect_err("the second insert violates the primary key");
+    drop(conn);
+
+    let tx = backend.begin_transaction().await.unwrap();
+    tx.execute(query("INSERT INTO test VALUES (2)").unwrap())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(count(&backend).await, 2);
+}
+
+/// Returns one row and then fails, because `generate_series` counts down through zero.
+const ROW_THEN_ERROR: &str = "SELECT 1::bigint / i FROM generate_series(1, 0, -1) AS i";
+
+#[tokio::test]
+async fn a_fetch_one_error_after_the_first_row_aborts_the_transaction() {
+    let backend = database().await;
+    let tx = backend.begin_transaction().await.unwrap();
+    tx.execute(query("INSERT INTO test VALUES (1)").unwrap())
+        .await
+        .unwrap();
+    tx.fetch_one(query(ROW_THEN_ERROR).unwrap())
+        .await
+        .expect_err("the error arrives after the row, and dropping the stream would lose it");
+
+    let err = tx
+        .commit()
+        .await
+        .expect_err("the server aborted the transaction on that error");
+    assert!(
+        matches!(&err, Error::Database(err) if matches!(
+            err.downcast_ref::<ConnectionError>(),
+            Some(ConnectionError::TransactionAborted(_))
+        )),
+        "{err:?}"
+    );
+    assert_eq!(count(&backend).await, 0);
+}
+
+#[tokio::test]
+async fn a_pluck_error_after_the_first_row_aborts_the_transaction() {
+    let backend = database().await;
+    let tx = backend.begin_transaction().await.unwrap();
+    tx.execute(query("INSERT INTO test VALUES (1)").unwrap())
+        .await
+        .unwrap();
+    tx.pluck(query(ROW_THEN_ERROR).unwrap())
+        .await
+        .expect_err("the error arrives after the row, and dropping the stream would lose it");
+
+    let err = tx
+        .commit()
+        .await
+        .expect_err("the server aborted the transaction on that error");
+    assert!(
+        matches!(&err, Error::Database(err) if matches!(
+            err.downcast_ref::<ConnectionError>(),
+            Some(ConnectionError::TransactionAborted(_))
+        )),
+        "{err:?}"
+    );
+    assert_eq!(count(&backend).await, 0);
+}
+
+#[tokio::test]
+async fn a_read_of_no_rows_leaves_the_connection_usable() {
+    let backend = database().await;
+    let conn = backend.acquire().await.unwrap();
+    assert_eq!(
+        conn.fetch_one(query("SELECT id FROM test").unwrap())
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        conn.pluck(query("SELECT id FROM test").unwrap())
+            .await
+            .unwrap(),
+        None,
+        "a finished stream that is polled once more reports a closed connection"
+    );
+    assert_eq!(count_from(&conn).await, 0);
+}
+
+#[tokio::test]
 async fn cancelled_begin_commit_rollback_never_release_an_open_transaction() {
     let backend = database().await;
     let conn = backend.acquire().await.unwrap();
@@ -774,6 +899,36 @@ async fn a_statement_after_a_lost_session_keeps_the_connection_discarded() {
         backend.pool().status().size,
         0,
         "a later statement must not return a session that lost its state to the pool"
+    );
+}
+
+#[tokio::test]
+async fn a_commit_after_a_lost_session_reports_the_aborted_transaction() {
+    let backend = backend(None, 1);
+
+    let conn = backend.acquire().await.unwrap();
+    conn.fetch_one(probe("commit_probe")).await.unwrap();
+    drop(conn);
+
+    let tx = backend
+        .acquire()
+        .await
+        .unwrap()
+        .begin_transaction()
+        .await
+        .unwrap();
+    deallocate_all(&tx.0, Scope::Transaction).await;
+    tx.fetch_one(probe("commit_probe"))
+        .await
+        .expect_err("the cached statement no longer exists on the server");
+
+    tx.commit()
+        .await
+        .expect_err("a transaction the server aborted cannot commit");
+    assert_eq!(
+        backend.pool().status().size,
+        0,
+        "a rejected commit sends nothing to a lost session, whose drop closes the connection"
     );
 }
 
