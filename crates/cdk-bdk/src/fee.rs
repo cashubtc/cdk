@@ -12,19 +12,21 @@
 //! final transaction fee is still determined by BDK at payment time.
 
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 use bdk_wallet::bitcoin::{
-    absolute, transaction, Amount as BitcoinAmount, FeeRate, Script, Transaction, TxIn, TxOut,
-    Weight,
+    absolute, transaction, Amount as BitcoinAmount, FeeRate, OutPoint, Script, ScriptBuf,
+    Transaction, TxIn, TxOut, Txid, Weight,
 };
 use bdk_wallet::coin_selection::{
     decide_change, BranchAndBoundCoinSelection, CoinSelectionAlgorithm, CoinSelectionResult,
-    Excess, InsufficientFunds,
+    Excess, InsufficientFunds, LargestFirstCoinSelection,
 };
 use bdk_wallet::{KeychainKind, Utxo, WeightedUtxo};
 
 use crate::error::Error;
+use crate::send::{within_ancestor_limit, Selection, TrustedUtxoIndex};
 use crate::types::{FeeEstimationConfig, PaymentTier};
 use crate::CdkBdk;
 
@@ -50,6 +52,7 @@ pub(crate) fn fee_rate_from_sat_per_vb(sat_per_vb: f64) -> Result<FeeRate, Error
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QuoteSelectionPath {
     Bnb,
+    LargestFirst,
     PessimisticFallback,
 }
 
@@ -234,15 +237,196 @@ fn target_blocks_for_tier(tier: PaymentTier) -> u16 {
     }
 }
 
-impl CdkBdk {
-    pub(crate) async fn estimate_onchain_fee_reserve(
+/// Bounded, reusable wallet UTXO sample collected once per quote request and
+/// shared across all configured fee tiers.
+pub(crate) struct QuoteUtxoSnapshot {
+    pub(crate) confirmed: Vec<WeightedUtxo>,
+    pub(crate) trusted_unconfirmed: Vec<WeightedUtxo>,
+    ancestor_sets: HashMap<OutPoint, HashSet<Txid>>,
+    change_script: ScriptBuf,
+    max_inputs: usize,
+}
+
+impl QuoteUtxoSnapshot {
+    fn select(
         &self,
-        address: &str,
-        amount_sat: u64,
-        tier: PaymentTier,
-    ) -> Result<QuoteFeeEstimate, Error> {
-        let sat_per_vb = self
-            .estimate_fee_rate_sat_per_vb(tier)
+        fee_rate: FeeRate,
+        target_amount: BitcoinAmount,
+    ) -> Result<(CoinSelectionResult, usize, QuoteSelectionPath), Error> {
+        let fallback_used = Cell::new(false);
+        let fallback = TrackingFallback {
+            fallback: PessimisticFallback,
+            used: &fallback_used,
+        };
+        let selector = BranchAndBoundCoinSelection::new(P2WPKH_CHANGE_OUTPUT_VBYTES, fallback);
+        let mut rng = bdk_wallet::bitcoin::key::rand::thread_rng();
+        let max_inputs = self.max_inputs;
+
+        let mut last_error = None;
+        for attempt in Selection::ATTEMPTS {
+            if attempt == Selection::ConfirmedOnly && self.trusted_unconfirmed.is_empty() {
+                break;
+            }
+            let mut pool = self.confirmed.clone();
+            if attempt != Selection::ConfirmedOnly {
+                pool.extend_from_slice(&self.trusted_unconfirmed);
+            }
+            // Prefer confirmed coins in the initial sample. On retry, allow
+            // larger pending outputs to displace small confirmed coins.
+            if attempt == Selection::LargestFirst && pool.len() > max_inputs {
+                pool.sort_unstable_by_key(|u| std::cmp::Reverse(u.utxo.txout().value));
+            }
+            pool.truncate(max_inputs);
+            let sampled = pool.len();
+            let result = match attempt {
+                Selection::Default => selector.coin_select(
+                    Vec::new(),
+                    pool,
+                    fee_rate,
+                    target_amount,
+                    self.change_script.as_script(),
+                    &mut rng,
+                ),
+                _ => LargestFirstCoinSelection.coin_select(
+                    Vec::new(),
+                    pool,
+                    fee_rate,
+                    target_amount,
+                    self.change_script.as_script(),
+                    &mut rng,
+                ),
+            };
+            match result {
+                Ok(result) => {
+                    if !within_ancestor_limit(
+                        &self.ancestor_sets,
+                        result.selected.iter().map(Utxo::outpoint),
+                    ) {
+                        last_error =
+                            Some("selected unconfirmed change exceeds ancestor limit".to_string());
+                        continue;
+                    }
+                    let path = match attempt {
+                        Selection::Default if fallback_used.get() => {
+                            QuoteSelectionPath::PessimisticFallback
+                        }
+                        Selection::Default => QuoteSelectionPath::Bnb,
+                        _ => QuoteSelectionPath::LargestFirst,
+                    };
+                    return Ok((result, sampled, path));
+                }
+                Err(err) => {
+                    last_error.get_or_insert_with(|| err.to_string());
+                }
+            }
+        }
+        Err(Error::FeeEstimationFailed(
+            last_error.unwrap_or_else(|| "no eligible inputs".to_string()),
+        ))
+    }
+}
+
+impl CdkBdk {
+    /// Collect a bounded sample of spendable UTXOs under a single brief wallet
+    /// lock so multi-tier `get_payment_quote` requests do not repeat wallet
+    /// scans or lock acquisitions per tier.
+    pub(crate) async fn collect_quote_utxo_snapshot(&self) -> Result<QuoteUtxoSnapshot, Error> {
+        let wallet_with_db = self.wallet_with_db.lock().await;
+        let max_inputs = self
+            .batch_config
+            .fee_estimation
+            .quote_max_input_count
+            .max(1);
+        let external_weight = wallet_with_db
+            .wallet
+            .public_descriptor(KeychainKind::External)
+            .max_weight_to_satisfy()
+            .map_err(|e| Error::Wallet(e.to_string()))?;
+        let internal_weight = wallet_with_db
+            .wallet
+            .public_descriptor(KeychainKind::Internal)
+            .max_weight_to_satisfy()
+            .map_err(|e| Error::Wallet(e.to_string()))?;
+
+        let mut trusted_index = TrustedUtxoIndex::from_wallet(&wallet_with_db.wallet);
+
+        // Grow on demand rather than preallocating `max_inputs` so extreme
+        // configurations (e.g. `usize::MAX`) cannot overflow capacity.
+        let mut confirmed = Vec::new();
+        let mut trusted_unconfirmed = Vec::new();
+        let mut ancestor_sets: HashMap<OutPoint, HashSet<Txid>> = HashMap::new();
+
+        let mut confirmed_seen = 0usize;
+        let mut pending_checked = 0usize;
+        let confirmed_scan_cap = max_inputs.saturating_mul(2).max(32);
+        let pending_check_cap = max_inputs.saturating_mul(4).max(32);
+
+        for utxo in wallet_with_db.wallet.list_unspent() {
+            if utxo.chain_position.is_confirmed() {
+                if !trusted_index.is_trusted_spendable(&wallet_with_db.wallet, &utxo) {
+                    continue;
+                }
+                confirmed_seen += 1;
+                if confirmed.len() < max_inputs {
+                    let satisfaction_weight = match utxo.keychain {
+                        KeychainKind::External => external_weight,
+                        KeychainKind::Internal => internal_weight,
+                    };
+                    confirmed.push(WeightedUtxo {
+                        satisfaction_weight,
+                        utxo: Utxo::Local(utxo),
+                    });
+                }
+            } else {
+                if trusted_unconfirmed.len() >= max_inputs
+                    || pending_checked >= pending_check_cap
+                    || !TrustedUtxoIndex::is_pending_candidate(&wallet_with_db.wallet, &utxo)
+                {
+                    continue;
+                }
+                pending_checked += 1;
+                if let Some(ancestors) = trusted_index
+                    .unconfirmed_ancestors_for_tx(&wallet_with_db.wallet, utxo.outpoint.txid)
+                {
+                    ancestor_sets.insert(utxo.outpoint, ancestors.clone());
+                    trusted_unconfirmed.push(WeightedUtxo {
+                        satisfaction_weight: internal_weight,
+                        utxo: Utxo::Local(utxo),
+                    });
+                }
+            }
+
+            if (confirmed.len() >= max_inputs
+                && (trusted_unconfirmed.len() >= max_inputs
+                    || confirmed_seen >= confirmed_scan_cap
+                    || pending_checked >= pending_check_cap))
+                || (trusted_unconfirmed.len() >= max_inputs && pending_checked >= pending_check_cap)
+            {
+                break;
+            }
+        }
+
+        if confirmed.is_empty() && trusted_unconfirmed.is_empty() {
+            return Err(Error::NoSpendableUtxos);
+        }
+
+        let change_script = wallet_with_db
+            .wallet
+            .peek_address(KeychainKind::Internal, 0)
+            .address
+            .script_pubkey();
+
+        Ok(QuoteUtxoSnapshot {
+            confirmed,
+            trusted_unconfirmed,
+            ancestor_sets,
+            change_script,
+            max_inputs,
+        })
+    }
+
+    pub(crate) async fn resolve_quote_fee_rate_sat_per_vb(&self, tier: PaymentTier) -> f64 {
+        self.estimate_fee_rate_sat_per_vb(tier)
             .await
             .unwrap_or_else(|e| {
                 tracing::warn!(
@@ -251,81 +435,50 @@ impl CdkBdk {
                     "Fee-rate estimation failed, using configured fallback"
                 );
                 self.batch_config.fee_estimation.fallback_sat_per_vb
-            });
+            })
+    }
 
-        let fee_rate = fee_rate_from_sat_per_vb(sat_per_vb)?;
+    pub(crate) async fn estimate_onchain_fee_reserve(
+        &self,
+        address: &str,
+        amount_sat: u64,
+        tier: PaymentTier,
+    ) -> Result<QuoteFeeEstimate, Error> {
         let recipient_script = bdk_wallet::bitcoin::Address::from_str(address)
             .map_err(|e| Error::Wallet(e.to_string()))?
             .require_network(self.network)
             .map_err(|e| Error::Wallet(e.to_string()))?
             .script_pubkey();
+        // Fetch the fee rate before sampling the wallet so UTXOs cannot be
+        // spent during an async network lookup after the snapshot is taken.
+        let sat_per_vb = self.resolve_quote_fee_rate_sat_per_vb(tier).await;
+        let snapshot = self.collect_quote_utxo_snapshot().await?;
+        self.estimate_onchain_fee_reserve_with_snapshot(
+            recipient_script.as_script(),
+            amount_sat,
+            tier,
+            sat_per_vb,
+            &snapshot,
+        )
+    }
 
-        let (weighted_utxos, change_script) = {
-            let wallet_with_db = self.wallet_with_db.lock().await;
-            let max_inputs = self
-                .batch_config
-                .fee_estimation
-                .quote_max_input_count
-                .max(1);
-            let weighted_utxos = wallet_with_db
-                .wallet
-                .list_unspent()
-                .take(max_inputs)
-                .map(|utxo| {
-                    Ok(WeightedUtxo {
-                        satisfaction_weight: wallet_with_db
-                            .wallet
-                            .public_descriptor(utxo.keychain)
-                            .max_weight_to_satisfy()
-                            .map_err(|e| Error::Wallet(e.to_string()))?,
-                        utxo: Utxo::Local(utxo),
-                    })
-                })
-                .collect::<Result<Vec<_>, Error>>()?;
-            let change_script = wallet_with_db
-                .wallet
-                .peek_address(KeychainKind::Internal, 0)
-                .address
-                .script_pubkey();
-            (weighted_utxos, change_script)
-        };
-
-        if weighted_utxos.is_empty() {
-            return Err(Error::NoSpendableUtxos);
-        }
-        let sampled_utxo_count = weighted_utxos.len();
-
-        let base_fee = base_transaction_fee(fee_rate, recipient_script.as_script(), amount_sat);
+    pub(crate) fn estimate_onchain_fee_reserve_with_snapshot(
+        &self,
+        recipient_script: &Script,
+        amount_sat: u64,
+        tier: PaymentTier,
+        sat_per_vb: f64,
+        snapshot: &QuoteUtxoSnapshot,
+    ) -> Result<QuoteFeeEstimate, Error> {
+        let fee_rate = fee_rate_from_sat_per_vb(sat_per_vb)?;
+        let base_fee = base_transaction_fee(fee_rate, recipient_script, amount_sat);
         let target_amount = BitcoinAmount::from_sat(amount_sat)
             .checked_add(base_fee)
             .ok_or(Error::FeeEstimationOverflow)?;
-        let fallback_used = Cell::new(false);
-        let fallback = TrackingFallback {
-            fallback: PessimisticFallback,
-            used: &fallback_used,
-        };
-        let selector = BranchAndBoundCoinSelection::new(P2WPKH_CHANGE_OUTPUT_VBYTES, fallback);
-        let mut rng = bdk_wallet::bitcoin::key::rand::thread_rng();
-        let result = selector
-            .coin_select(
-                Vec::new(),
-                weighted_utxos,
-                fee_rate,
-                target_amount,
-                change_script.as_script(),
-                &mut rng,
-            )
-            .map_err(|e| Error::FeeEstimationFailed(e.to_string()))?;
-
+        let (result, sampled_utxo_count, path) = snapshot.select(fee_rate, target_amount)?;
         let raw_fee_sat = raw_fee_from_selection(base_fee, &result)?.to_sat();
         let padded_fee_sat = apply_quote_fee_safety(raw_fee_sat, &self.batch_config.fee_estimation);
         let fee_reserve_sat = self.fee_reserve_for_estimate(padded_fee_sat);
-        let path = if fallback_used.get() {
-            QuoteSelectionPath::PessimisticFallback
-        } else {
-            QuoteSelectionPath::Bnb
-        };
-
         tracing::debug!(
             tier = ?tier,
             sampled_utxo_count,
