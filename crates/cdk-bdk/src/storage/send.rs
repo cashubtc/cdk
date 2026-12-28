@@ -260,6 +260,113 @@ impl BdkStorage {
         tx.commit().await.map_err(Error::from)
     }
 
+    /// Atomically transition a `Batched` intent belonging to `expected_batch_id`
+    /// into `AwaitingConfirmation` and record its send outpoint index.
+    ///
+    /// Returns `Ok(true)` if the transition was applied or if the stored intent
+    /// is already `AwaitingConfirmation` with matching `(expected_batch_id,
+    /// txid, outpoint, fee_contribution_sat)` (idempotent concurrent repair).
+    /// Returns `Ok(false)` if the stored intent is in a different state or
+    /// mismatched, or `Err(Error::SendIntentNotFound)` if the active intent was
+    /// already finalized/deleted before the transaction started.
+    pub async fn transition_batched_intent_to_awaiting(
+        &self,
+        intent_id: &Uuid,
+        expected_batch_id: Uuid,
+        txid: String,
+        outpoint: String,
+        fee_contribution_sat: u64,
+    ) -> Result<bool, Error> {
+        let matches_target = |state: &SendIntentState| {
+            matches!(
+                state,
+                SendIntentState::AwaitingConfirmation {
+                    batch_id,
+                    txid: stored_txid,
+                    outpoint: stored_outpoint,
+                    fee_contribution_sat: stored_fee,
+                    ..
+                } if *batch_id == expected_batch_id
+                    && *stored_txid == txid
+                    && *stored_outpoint == outpoint
+                    && *stored_fee == fee_contribution_sat
+            )
+        };
+
+        let key = intent_id.to_string();
+        let mut tx = self
+            .kv_store
+            .begin_transaction()
+            .await
+            .map_err(Error::from)?;
+
+        let Some(current_bytes) = tx
+            .kv_read(BDK_NAMESPACE, SEND_INTENT_NAMESPACE, &key)
+            .await
+            .map_err(Error::from)?
+        else {
+            tx.rollback().await.map_err(Error::from)?;
+            return Err(Error::SendIntentNotFound(*intent_id));
+        };
+
+        let mut intent: SendIntentRecord = serde_json::from_slice(&current_bytes)?;
+        if matches_target(&intent.state) {
+            tx.rollback().await.map_err(Error::from)?;
+            return Ok(true);
+        }
+        let created_at = match intent.state {
+            SendIntentState::Batched {
+                batch_id,
+                created_at,
+            } if batch_id == expected_batch_id => created_at,
+            _ => {
+                tx.rollback().await.map_err(Error::from)?;
+                return Ok(false);
+            }
+        };
+
+        intent.state = SendIntentState::AwaitingConfirmation {
+            batch_id: expected_batch_id,
+            txid: txid.clone(),
+            outpoint: outpoint.clone(),
+            fee_contribution_sat,
+            created_at,
+        };
+        let serialized = serde_json::to_vec(&intent)?;
+
+        let updated = tx
+            .kv_write_if_equals(
+                BDK_NAMESPACE,
+                SEND_INTENT_NAMESPACE,
+                &key,
+                &current_bytes,
+                &serialized,
+            )
+            .await
+            .map_err(Error::from)?;
+        if !updated {
+            tx.rollback().await.map_err(Error::from)?;
+            // If a concurrent reconciliation repair already committed the exact
+            // same AwaitingConfirmation state, treat this transition as idempotent.
+            let idempotent = self
+                .get_send_intent(intent_id)
+                .await?
+                .is_some_and(|current| matches_target(&current.state));
+            return Ok(idempotent);
+        }
+
+        tx.kv_write(
+            BDK_NAMESPACE,
+            SEND_OUTPOINT_QUOTE_ID_NAMESPACE,
+            &outpoint_to_key(&outpoint),
+            intent.quote_id.as_bytes(),
+        )
+        .await
+        .map_err(Error::from)?;
+        tx.commit().await.map_err(Error::from)?;
+        Ok(true)
+    }
+
     /// Delete a send intent
     pub async fn delete_send_intent(&self, intent_id: &Uuid) -> Result<(), Error> {
         let Some(intent) = self.get_send_intent(intent_id).await? else {
