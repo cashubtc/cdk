@@ -122,6 +122,12 @@ pub(crate) enum BroadcastOutcome {
     AlreadyKnown,
 }
 
+/// Owned by the transport until submission finishes, even if its caller times out.
+pub(crate) struct BroadcastGuards {
+    pub(crate) _batch: tokio::sync::OwnedMutexGuard<()>,
+    pub(crate) _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
 /// Classification for broadcast errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BroadcastErrorKind {
@@ -209,12 +215,12 @@ impl ChainSource {
         deadline: Option<std::time::Instant>,
         cancel_token: Option<CancellationToken>,
         #[cfg(feature = "electrum")] electrum_cache: Option<electrum::ElectrumBroadcastCache>,
-        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        guards: Option<crate::chain::BroadcastGuards>,
     ) -> Result<BroadcastOutcome, BroadcastFailure> {
         match self {
             #[cfg(feature = "esplora")]
             ChainSource::Esplora(config) => {
-                let _permit = permit;
+                let _guards = guards;
                 let _ = (deadline, cancel_token);
                 esplora::broadcast_esplora(config, tx).await
             }
@@ -226,7 +232,7 @@ impl ChainSource {
                     deadline,
                     cancel_token,
                     electrum_cache,
-                    permit,
+                    guards,
                 )
                 .await
             }
@@ -237,7 +243,7 @@ impl ChainSource {
                     tx,
                     deadline,
                     cancel_token,
-                    permit,
+                    guards,
                 )
                 .await
             }

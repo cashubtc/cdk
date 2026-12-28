@@ -129,6 +129,8 @@ pub(crate) struct BackgroundTasks {
 }
 
 struct PaymentEventStream {
+    pending_failed: Arc<std::sync::Mutex<PendingFailedEvents>>,
+    failed_watch: tokio_stream::wrappers::WatchStream<u64>,
     receiver: BroadcastStream<Event>,
     cancel: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
     is_active: Arc<AtomicBool>,
@@ -140,12 +142,28 @@ impl Stream for PaymentEventStream {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
 
-        if this.cancel.as_mut().poll(cx).is_ready() {
-            this.is_active.store(false, Ordering::SeqCst);
-            return Poll::Ready(None);
-        }
-
         loop {
+            if this.cancel.as_mut().poll(cx).is_ready() {
+                this.is_active.store(false, Ordering::SeqCst);
+                return Poll::Ready(None);
+            }
+
+            if let Some(event) = this
+                .pending_failed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pop_event()
+            {
+                return Poll::Ready(Some(event));
+            }
+
+            // Register waker for newly enqueued `PaymentFailed` events. If a
+            // wakeup arrived after `pop_event()`, loop immediately to pop it
+            // without risking broadcast lag or losing events on drop.
+            if let Poll::Ready(Some(_)) = Pin::new(&mut this.failed_watch).poll_next(cx) {
+                continue;
+            }
+
             match Pin::new(&mut this.receiver).poll_next(cx) {
                 Poll::Ready(Some(Ok(event))) => return Poll::Ready(Some(event)),
                 Poll::Ready(Some(Err(err))) => {
@@ -180,11 +198,40 @@ impl WalletWithDb {
     }
 }
 
+/// FIFO deduplicated buffer for `Event::PaymentFailed` emitted before a
+/// `wait_payment_event()` consumer attaches (e.g., startup sync racing
+/// `Mint::start()`). Retains all distinct quotes without silent eviction.
+#[derive(Default)]
+pub(crate) struct PendingFailedEvents {
+    order: std::collections::VecDeque<cdk_common::QuoteId>,
+    reasons: std::collections::HashMap<cdk_common::QuoteId, String>,
+}
+
+impl PendingFailedEvents {
+    fn insert(&mut self, quote_id: cdk_common::QuoteId, reason: String) {
+        if let Some(existing) = self.reasons.get_mut(&quote_id) {
+            *existing = reason;
+        } else {
+            self.order.push_back(quote_id.clone());
+            self.reasons.insert(quote_id, reason);
+        }
+    }
+
+    fn pop_event(&mut self) -> Option<Event> {
+        while let Some(quote_id) = self.order.pop_front() {
+            if let Some(reason) = self.reasons.remove(&quote_id) {
+                return Some(Event::PaymentFailed { quote_id, reason });
+            }
+        }
+        None
+    }
+}
+
 /// CDK onchain payment backend using BDK (Bitcoin Development Kit)
 #[derive(Clone)]
 pub struct CdkBdk {
     pub(crate) fee_reserve: FeeReserve,
-    pub(crate) wait_invoice_cancel_token: CancellationToken,
+    pub(crate) wait_invoice_cancel_token: Arc<std::sync::Mutex<CancellationToken>>,
     pub(crate) wait_invoice_is_active: Arc<AtomicBool>,
     pub(crate) payment_sender: tokio::sync::broadcast::Sender<Event>,
     pub(crate) tasks: Arc<Mutex<Option<BackgroundTasks>>>,
@@ -217,6 +264,20 @@ pub struct CdkBdk {
     /// Persistent zero-retry Electrum client reused across routine rebroadcasts
     #[cfg(feature = "electrum")]
     pub(crate) electrum_broadcast_client: crate::chain::electrum::ElectrumBroadcastCache,
+    /// Earliest next retry after a backend policy rejection.
+    pub(crate) rebroadcast_after:
+        Arc<Mutex<std::collections::HashMap<uuid::Uuid, tokio::time::Instant>>>,
+    /// Shared FIFO deduplicated queue of `PaymentFailed` events popped one-by-one
+    /// on poll so events are never lost across startup races, subscriber
+    /// turnover, or broadcast-channel bursts.
+    pub(crate) pending_failed_events: Arc<std::sync::Mutex<PendingFailedEvents>>,
+    /// Coalescing wakeup signal for `pending_failed_events`
+    pub(crate) failed_events_tx: tokio::sync::watch::Sender<u64>,
+    /// Per-batch lifecycle locks coordinating live broadcasts, rebroadcasts,
+    /// recovery, and conflict retirement so a retired batch can never race with
+    /// an in-flight submission.
+    pub(crate) batch_lifecycle_locks:
+        Arc<Mutex<std::collections::HashMap<uuid::Uuid, Arc<Mutex<()>>>>>,
 }
 
 impl fmt::Debug for CdkBdk {
@@ -229,6 +290,37 @@ impl fmt::Debug for CdkBdk {
 }
 
 impl CdkBdk {
+    pub(crate) fn emit_payment_failed(&self, quote_id: cdk_common::QuoteId, reason: String) {
+        {
+            let mut pending = self
+                .pending_failed_events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pending.insert(quote_id, reason);
+        }
+        self.failed_events_tx.send_modify(|seq| {
+            *seq = seq.wrapping_add(1);
+        });
+    }
+
+    pub(crate) async fn batch_lifecycle_lock(&self, batch_id: uuid::Uuid) -> Arc<Mutex<()>> {
+        let mut locks = self.batch_lifecycle_locks.lock().await;
+        Arc::clone(
+            locks
+                .entry(batch_id)
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    pub(crate) async fn release_batch_lifecycle_lock_entry(&self, batch_id: uuid::Uuid) {
+        let mut locks = self.batch_lifecycle_locks.lock().await;
+        if let Some(lock) = locks.get(&batch_id) {
+            if Arc::strong_count(lock) == 1 {
+                locks.remove(&batch_id);
+            }
+        }
+    }
+
     pub(crate) fn sign_psbt(&self, wallet: &Wallet, psbt: &mut Psbt) -> Result<bool, SignerError> {
         wallet.sign_with_signers(
             psbt,
@@ -483,10 +575,11 @@ impl CdkBdk {
 
         let channel_capacity = batch_config.max_batch_size * 2 + 16;
         let (payment_sender, _) = tokio::sync::broadcast::channel(channel_capacity);
+        let (failed_events_tx, _) = tokio::sync::watch::channel(0u64);
 
         Ok(Self {
             fee_reserve,
-            wait_invoice_cancel_token: CancellationToken::new(),
+            wait_invoice_cancel_token: Arc::new(std::sync::Mutex::new(CancellationToken::new())),
             wait_invoice_is_active: Arc::new(AtomicBool::new(false)),
             payment_sender,
             tasks: Arc::new(Mutex::new(None)),
@@ -508,6 +601,10 @@ impl CdkBdk {
             rebroadcast_in_flight: Arc::new(tokio::sync::Semaphore::new(1)),
             #[cfg(feature = "electrum")]
             electrum_broadcast_client: Arc::new(std::sync::Mutex::new(None)),
+            rebroadcast_after: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            pending_failed_events: Arc::new(std::sync::Mutex::new(PendingFailedEvents::default())),
+            failed_events_tx,
+            batch_lifecycle_locks: Arc::new(Mutex::new(std::collections::HashMap::new())),
         })
     }
 }
@@ -627,7 +724,10 @@ impl MintPayment for CdkBdk {
     }
 
     async fn stop(&self) -> Result<(), Self::Err> {
-        self.wait_invoice_cancel_token.cancel();
+        self.wait_invoice_cancel_token
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cancel();
 
         let tasks_opt = {
             let mut tasks_lock = self.tasks.lock().await;
@@ -946,10 +1046,25 @@ impl MintPayment for CdkBdk {
     ) -> Result<Pin<Box<dyn Stream<Item = Event> + Send>>, Self::Err> {
         self.wait_invoice_is_active.store(true, Ordering::SeqCst);
 
+        let cancel_token = {
+            let mut guard = self
+                .wait_invoice_cancel_token
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.is_cancelled() {
+                *guard = CancellationToken::new();
+            }
+            guard.clone()
+        };
+
         let receiver = self.payment_sender.subscribe();
+        let failed_watch =
+            tokio_stream::wrappers::WatchStream::from_changes(self.failed_events_tx.subscribe());
         let stream = PaymentEventStream {
+            pending_failed: Arc::clone(&self.pending_failed_events),
+            failed_watch,
             receiver: BroadcastStream::new(receiver),
-            cancel: Box::pin(self.wait_invoice_cancel_token.clone().cancelled_owned()),
+            cancel: Box::pin(cancel_token.cancelled_owned()),
             is_active: Arc::clone(&self.wait_invoice_is_active),
         };
 
@@ -1060,7 +1175,10 @@ impl MintPayment for CdkBdk {
     }
 
     fn cancel_payment_event_stream(&self) {
-        self.wait_invoice_cancel_token.cancel();
+        self.wait_invoice_cancel_token
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cancel();
     }
 }
 

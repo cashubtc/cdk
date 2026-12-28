@@ -14,7 +14,7 @@ use uuid::Uuid;
 use self::record::{SendIntentRecord, SendIntentState};
 use self::state::{AwaitingConfirmation, Batched, Failed, Pending};
 use crate::error::Error;
-use crate::storage::{BdkStorage, FailedSendAttemptRecord, FinalizedSendIntentRecord};
+use crate::storage::{BdkStorage, FinalizedSendIntentRecord};
 use crate::types::{PaymentMetadata, PaymentTier};
 
 /// A send intent in a particular typestate
@@ -128,39 +128,38 @@ impl SendIntent<Pending> {
         storage: &BdkStorage,
         reason: String,
     ) -> Result<SendIntent<Failed>, Error> {
-        let failed_at = crate::util::unix_now();
-        storage
-            .update_send_intent(
-                &self.intent_id,
-                &SendIntentState::Failed {
-                    reason: reason.clone(),
-                    created_at: self.created_at,
-                    failed_at,
-                },
-            )
-            .await?;
-        storage
-            .add_failed_send_attempt(&FailedSendAttemptRecord {
-                attempt_id: Uuid::new_v4(),
-                intent_id: self.intent_id,
-                quote_id: self.quote_id.clone(),
-                reason: reason.clone(),
-                failed_at,
-            })
-            .await?;
-
-        Ok(SendIntent {
-            intent_id: self.intent_id,
-            quote_id: self.quote_id,
-            address: self.address,
-            amount: self.amount,
-            max_fee_amount: self.max_fee_amount,
-            tier: self.tier,
-            metadata: self.metadata,
-            created_at: self.created_at,
-            state: Failed,
-        })
+        fail_intent(self, storage, None, reason).await
     }
+}
+
+async fn fail_intent<S>(
+    intent: SendIntent<S>,
+    storage: &BdkStorage,
+    expected_batch_id: Option<Uuid>,
+    reason: String,
+) -> Result<SendIntent<Failed>, Error> {
+    let failed_at = crate::util::unix_now();
+    let transitioned = storage
+        .fail_send_intent(&intent.intent_id, expected_batch_id, reason, failed_at)
+        .await?;
+    if !transitioned {
+        return Err(Error::Wallet(format!(
+            "send intent {} is no longer in an eligible state to fail",
+            intent.intent_id
+        )));
+    }
+
+    Ok(SendIntent {
+        intent_id: intent.intent_id,
+        quote_id: intent.quote_id,
+        address: intent.address,
+        amount: intent.amount,
+        max_fee_amount: intent.max_fee_amount,
+        tier: intent.tier,
+        metadata: intent.metadata,
+        created_at: intent.created_at,
+        state: Failed,
+    })
 }
 
 impl SendIntent<Batched> {

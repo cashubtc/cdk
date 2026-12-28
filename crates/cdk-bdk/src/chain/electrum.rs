@@ -274,13 +274,13 @@ pub(crate) async fn broadcast_electrum_with_options(
     deadline: Option<Instant>,
     cancel_token: Option<CancellationToken>,
     client_cache: Option<ElectrumBroadcastCache>,
-    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    guards: Option<crate::chain::BroadcastGuards>,
 ) -> Result<BroadcastOutcome, BroadcastFailure> {
     let url = config.url.clone();
     let max_timeout = Duration::from_secs(u64::from(ELECTRUM_TIMEOUT_SECS));
 
     tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+        let _guards = guards;
         let check_budget = || -> Result<Duration, BroadcastFailure> {
             if cancel_token
                 .as_ref()

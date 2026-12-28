@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
-use bdk_wallet::bitcoin::{Address, OutPoint, Transaction};
+use bdk_wallet::bitcoin::{Address, OutPoint, Transaction, Txid};
+use bdk_wallet::chain::ChainPosition;
 use bdk_wallet::coin_selection::LargestFirstCoinSelection;
-use bdk_wallet::KeychainKind;
+use bdk_wallet::{KeychainKind, Wallet};
 use cdk_common::payment::{Event, MakePaymentResponse, PaymentIdentifier};
 use cdk_common::{Amount, CurrencyUnit, MeltQuoteState, QuoteId};
 use tokio::time::interval;
@@ -118,21 +119,15 @@ fn build_batch_psbt(
 impl CdkBdk {
     async fn fail_send_intents(&self, intents: &[SendIntent<intent_state::Pending>], reason: &str) {
         for intent in intents {
-            if let Err(err) = intent.clone().fail(&self.storage, reason.to_string()).await {
-                tracing::error!(
-                    "Failed to mark send intent {} failed after terminal batch failure: {}",
-                    intent.intent_id,
-                    err
-                );
-            }
-
-            if let Ok(quote_id) = QuoteId::from_str(&intent.quote_id) {
-                if let Err(err) = self.payment_sender.send(Event::PaymentFailed {
-                    quote_id,
-                    reason: reason.to_string(),
-                }) {
+            match intent.clone().fail(&self.storage, reason.to_string()).await {
+                Ok(_) => {
+                    if let Ok(quote_id) = QuoteId::from_str(&intent.quote_id) {
+                        self.emit_payment_failed(quote_id, reason.to_string());
+                    }
+                }
+                Err(err) => {
                     tracing::error!(
-                        "Could not send payment failed event for intent {}: {}",
+                        "Failed to mark send intent {} failed after terminal batch failure: {}",
                         intent.intent_id,
                         err
                     );
@@ -267,9 +262,10 @@ impl CdkBdk {
         derive_vout_assignments_inner(self.network, tx, &intent_outputs, fee_allocations)
     }
 
-    pub(crate) async fn broadcast_transaction_internal(
+    pub(crate) async fn broadcast_transaction_with_guard(
         &self,
         tx: Transaction,
+        guard: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<BroadcastOutcome, BroadcastFailure> {
         self.chain_source
             .broadcast_with_options(
@@ -278,9 +274,27 @@ impl CdkBdk {
                 None,
                 #[cfg(feature = "electrum")]
                 Some(std::sync::Arc::clone(&self.electrum_broadcast_client)),
-                None,
+                Some(crate::chain::BroadcastGuards {
+                    _batch: guard,
+                    _permit: None,
+                }),
             )
             .await
+    }
+
+    pub(crate) async fn defer_rejected_broadcast(
+        &self,
+        batch_id: Uuid,
+        failure: &BroadcastFailure,
+    ) {
+        // Rejections include temporary policy failures such as a high mempool minimum.
+        if failure.kind == BroadcastErrorKind::Rejected {
+            let retry_at = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+            self.rebroadcast_after
+                .lock()
+                .await
+                .insert(batch_id, retry_at);
+        }
     }
 
     async fn broadcast_transaction_with_budget(
@@ -288,7 +302,7 @@ impl CdkBdk {
         tx: Transaction,
         deadline: std::time::Instant,
         cancel_token: tokio_util::sync::CancellationToken,
-        permit: tokio::sync::OwnedSemaphorePermit,
+        guards: crate::chain::BroadcastGuards,
     ) -> Result<BroadcastOutcome, BroadcastFailure> {
         self.chain_source
             .broadcast_with_options(
@@ -297,7 +311,7 @@ impl CdkBdk {
                 Some(cancel_token),
                 #[cfg(feature = "electrum")]
                 Some(std::sync::Arc::clone(&self.electrum_broadcast_client)),
-                Some(permit),
+                Some(guards),
             )
             .await
     }
@@ -405,33 +419,24 @@ impl CdkBdk {
                         age_secs,
                         max_age.as_secs()
                     );
-                    if let Err(e) = self
+                    let intent_id = intent.intent_id;
+                    let quote_id_str = intent.quote_id.clone();
+                    match self
                         .storage
-                        .update_send_intent(
-                            &intent.intent_id,
-                            &crate::send::payment_intent::record::SendIntentState::Failed {
-                                reason: reason.clone(),
-                                created_at,
-                                failed_at: now,
-                            },
-                        )
+                        .fail_send_intent(&intent_id, None, reason.clone(), now)
                         .await
                     {
-                        tracing::error!(
-                            "Failed to mark expired intent {} failed: {}",
-                            intent.intent_id,
-                            e
-                        );
-                    }
-                    if let Ok(quote_id) = QuoteId::from_str(&intent.quote_id) {
-                        if let Err(err) = self
-                            .payment_sender
-                            .send(Event::PaymentFailed { quote_id, reason })
-                        {
+                        Ok(true) => {
+                            if let Ok(quote_id) = QuoteId::from_str(&quote_id_str) {
+                                self.emit_payment_failed(quote_id, reason);
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
                             tracing::error!(
-                                "Could not send payment failed event for intent {}: {}",
-                                intent.intent_id,
-                                err
+                                "Failed to mark expired intent {} failed: {}",
+                                intent_id,
+                                e
                             );
                         }
                     }
@@ -670,7 +675,15 @@ impl CdkBdk {
         let signed_batch =
             SendBatch::<batch_state::Signed>::reconstruct(batch_id, batched_intents.clone());
 
-        // 5. Persist Broadcast state BEFORE actually broadcasting (crash safety)
+        // 5. Persist Broadcast state BEFORE actually broadcasting (crash safety).
+        //    Hold the per-batch lifecycle lock across Broadcast persistence,
+        //    intent transitions, and the live network broadcast (moving the
+        //    owned guard into blocking workers) so conflict retirement cannot
+        //    retire the batch while this submission is still in flight, even if
+        //    shutdown drops the async caller future.
+        let batch_lock = self.batch_lifecycle_lock(batch_id).await;
+        let batch_guard = batch_lock.lock_owned().await;
+
         let broadcast_result = match signed_batch
             .mark_broadcast(
                 &self.storage,
@@ -688,6 +701,8 @@ impl CdkBdk {
                     batch_id,
                     e
                 );
+                drop(batch_guard);
+                self.release_batch_lifecycle_lock_entry(batch_id).await;
                 // The Signed batch is already durable. Recovery will promote
                 // it to Broadcast and retry the network send.
                 return Err(e);
@@ -702,25 +717,40 @@ impl CdkBdk {
         let txid_string = txid.to_string();
 
         for intent in broadcast_result.intents {
-            let assignment = assignment_by_intent.get(&intent.intent_id).ok_or_else(|| {
-                Error::BatchAssignmentMissing {
-                    batch_id,
-                    intent_id: intent.intent_id,
+            let assignment = match assignment_by_intent.get(&intent.intent_id) {
+                Some(assignment) => assignment,
+                None => {
+                    drop(batch_guard);
+                    self.release_batch_lifecycle_lock_entry(batch_id).await;
+                    return Err(Error::BatchAssignmentMissing {
+                        batch_id,
+                        intent_id: intent.intent_id,
+                    });
                 }
-            })?;
+            };
             let outpoint = OutPoint::new(txid, assignment.vout).to_string();
-            intent
+            if let Err(err) = intent
                 .mark_broadcast(
                     &self.storage,
                     txid_string.clone(),
                     outpoint,
                     assignment.fee_contribution_sat,
                 )
-                .await?;
+                .await
+            {
+                drop(batch_guard);
+                self.release_batch_lifecycle_lock_entry(batch_id).await;
+                return Err(err);
+            }
         }
 
-        // 7. Broadcast
-        match self.broadcast_transaction_internal(tx.clone()).await {
+        // 7. Broadcast (transfers `batch_guard` into the transport / blocking worker)
+        let send_result = self
+            .broadcast_transaction_with_guard(tx.clone(), batch_guard)
+            .await;
+        self.release_batch_lifecycle_lock_entry(batch_id).await;
+
+        match send_result {
             Ok(BroadcastOutcome::Accepted) => {}
             Ok(BroadcastOutcome::AlreadyKnown) => {
                 tracing::info!(
@@ -730,6 +760,7 @@ impl CdkBdk {
                 );
             }
             Err(failure) => {
+                self.defer_rejected_broadcast(batch_id, &failure).await;
                 self.log_broadcast_failure(
                     "Initial broadcast failed",
                     batch_id,
@@ -791,6 +822,277 @@ impl CdkBdk {
         self.cleanup_completed_batches().await
     }
 
+    pub(crate) fn find_confirmed_conflict_with_min_confs(
+        &self,
+        wallet: &Wallet,
+        tx: &Transaction,
+        min_confs: u32,
+    ) -> Option<Txid> {
+        if tx.input.is_empty() {
+            return None;
+        }
+
+        let txid = tx.compute_txid();
+        if wallet
+            .get_tx(txid)
+            .is_some_and(|wallet_tx| wallet_tx.chain_position.is_confirmed())
+        {
+            return None;
+        }
+
+        // Collect all outpoints spent by `tx` AND by any unconfirmed ancestor
+        // transactions in the wallet graph (including evicted/noncanonical
+        // ancestors whose full transaction remains in `tx_graph`), stopping at
+        // confirmed ancestors. This detects both direct conflicts and
+        // transitive conflicts where a parent batch's change was invalidated.
+        let mut ancestor_outpoints: HashSet<OutPoint> = HashSet::new();
+        let mut visited: HashSet<Txid> = HashSet::from([txid]);
+        let mut queue: std::collections::VecDeque<Txid> = std::collections::VecDeque::new();
+
+        for input in &tx.input {
+            ancestor_outpoints.insert(input.previous_output);
+            let parent_txid = input.previous_output.txid;
+            if visited.insert(parent_txid) {
+                queue.push_back(parent_txid);
+            }
+        }
+
+        while let Some(parent_txid) = queue.pop_front() {
+            if wallet
+                .get_tx(parent_txid)
+                .is_some_and(|wallet_tx| wallet_tx.chain_position.is_confirmed())
+            {
+                continue;
+            }
+            let Some(parent_tx) = wallet.tx_graph().get_tx(parent_txid) else {
+                continue;
+            };
+            for input in &parent_tx.input {
+                ancestor_outpoints.insert(input.previous_output);
+                let grandparent = input.previous_output.txid;
+                if visited.insert(grandparent) {
+                    queue.push_back(grandparent);
+                }
+            }
+        }
+
+        let tip = wallet.latest_checkpoint().block_id();
+        let tip_height = tip.height;
+        let required_confs = min_confs.max(1);
+
+        // Iterate `tx_graph().list_canonical_txs(...)` rather than
+        // `wallet.transactions()` so confirmed replacement transactions without
+        // wallet-owned inputs or outputs (stored by BDK's Bitcoin Core block
+        // apply because they conflicted with an indexed wallet transaction) are
+        // still detected.
+        for candidate in wallet.tx_graph().list_canonical_txs(
+            wallet.local_chain(),
+            tip,
+            bdk_wallet::chain::CanonicalizationParams::default(),
+        ) {
+            if visited.contains(&candidate.tx_node.txid) {
+                continue;
+            }
+
+            let ChainPosition::Confirmed { anchor, .. } = candidate.chain_position else {
+                continue;
+            };
+
+            if tip_height < anchor.block_id.height
+                || tip_height - anchor.block_id.height + 1 < required_confs
+            {
+                continue;
+            }
+
+            if candidate
+                .tx_node
+                .tx
+                .input
+                .iter()
+                .any(|input| ancestor_outpoints.contains(&input.previous_output))
+            {
+                return Some(candidate.tx_node.txid);
+            }
+        }
+
+        None
+    }
+
+    /// Detect a confirmed conflicting spend meeting the terminal failure
+    /// confirmation threshold (`num_confs.max(1)`).
+    pub(crate) fn find_confirmed_conflict(
+        &self,
+        wallet: &Wallet,
+        tx: &Transaction,
+    ) -> Option<Txid> {
+        self.find_confirmed_conflict_with_min_confs(wallet, tx, self.num_confs.max(1))
+    }
+
+    /// Detect any confirmed conflicting spend (1+ confirmations), used during
+    /// startup recovery to defer broadcast even when the conflict is below
+    /// `num_confs`.
+    pub(crate) fn find_any_confirmed_conflict(
+        &self,
+        wallet: &Wallet,
+        tx: &Transaction,
+    ) -> Option<Txid> {
+        self.find_confirmed_conflict_with_min_confs(wallet, tx, 1)
+    }
+
+    pub(crate) async fn fail_conflicted_batch(
+        &self,
+        batch_id: Uuid,
+        txid: Txid,
+        conflicting_txid: Txid,
+        assignments: &[BatchOutputAssignment],
+    ) -> Result<(), Error> {
+        let batch_lock = self.batch_lifecycle_lock(batch_id).await;
+        let _batch_guard = batch_lock.lock().await;
+
+        if !matches!(
+            self.storage.get_send_batch(&batch_id).await?,
+            Some(SendBatchRecord {
+                state: SendBatchState::Broadcast { .. },
+                ..
+            })
+        ) {
+            return Ok(());
+        }
+
+        let reason = format!(
+            "Batch transaction {txid} conflicted with confirmed transaction {conflicting_txid}"
+        );
+
+        tracing::warn!(
+            %batch_id,
+            %txid,
+            %conflicting_txid,
+            "Broadcast batch conflicted with a confirmed transaction; failing intents and evicting tx"
+        );
+
+        {
+            let mut wallet_with_db = self.wallet_with_db.lock().await;
+            let last_seen = wallet_with_db
+                .wallet
+                .tx_graph()
+                .get_tx_node(txid)
+                .and_then(|node| node.last_seen)
+                .unwrap_or(0);
+            let evict_time = crate::util::unix_now().max(last_seen.saturating_add(1));
+            let mut tx_update = bdk_wallet::chain::TxUpdate::default();
+            tx_update.evicted_ats.insert((txid, evict_time));
+            wallet_with_db
+                .wallet
+                .apply_update(bdk_wallet::Update {
+                    tx_update,
+                    ..Default::default()
+                })
+                .map_err(|err| Error::Wallet(err.to_string()))?;
+            wallet_with_db.persist()?;
+        }
+
+        // Atomically transition all member intents to `Failed`, clean up send
+        // outpoint indexes, write attempt tombstones, and delete the batch
+        // record in one KV transaction BEFORE emitting any `PaymentFailed`
+        // events. An interrupted retirement rolls back cleanly so a batch is
+        // never both exposed as failed and left eligible for rebroadcast.
+        let intent_ids: Vec<Uuid> = assignments.iter().map(|a| a.intent_id).collect();
+        let failed_quote_ids = self
+            .storage
+            .retire_conflicted_batch(
+                batch_id,
+                &intent_ids,
+                reason.clone(),
+                crate::util::unix_now(),
+            )
+            .await?;
+
+        // Enqueue all `PaymentFailed` events synchronously immediately after
+        // the atomic KV commit (before any further `.await`) so task
+        // cancellation cannot open a post-commit gap before notification.
+        for quote_id_str in failed_quote_ids {
+            if let Ok(quote_id) = QuoteId::from_str(&quote_id_str) {
+                self.emit_payment_failed(quote_id, reason.clone());
+            }
+        }
+
+        self.rebroadcast_after.lock().await.remove(&batch_id);
+
+        drop(_batch_guard);
+        drop(batch_lock);
+        self.release_batch_lifecycle_lock_entry(batch_id).await;
+
+        Ok(())
+    }
+
+    /// Detect `Broadcast` batches whose inputs have been spent by a confirmed
+    /// conflicting transaction, fail their pending intents, emit
+    /// `PaymentFailed`, and evict the dead transaction from the wallet graph.
+    #[tracing::instrument(skip_all)]
+    pub(crate) async fn reconcile_conflicted_batches(&self) -> Result<(), Error> {
+        let batches = self.storage.get_all_send_batches().await?;
+
+        let conflicted: Vec<(Uuid, Txid, Txid, Vec<BatchOutputAssignment>)> =
+            {
+                let wallet_with_db = self.wallet_with_db.lock().await;
+                batches
+                .into_iter()
+                .filter_map(|rec| {
+                    let SendBatchState::Broadcast {
+                        txid,
+                        tx_bytes,
+                        assignments,
+                        ..
+                    } = rec.state
+                    else {
+                        return None;
+                    };
+
+                    let tx = match bdk_wallet::bitcoin::consensus::deserialize::<Transaction>(
+                        &tx_bytes,
+                    ) {
+                        Ok(tx) => tx,
+                        Err(err) => {
+                            tracing::warn!(
+                                batch_id = %rec.batch_id,
+                                txid = %txid,
+                                "Skipping conflict check: failed to deserialize persisted tx: {err}"
+                            );
+                            return None;
+                        }
+                    };
+
+                    let conflicting_txid =
+                        self.find_confirmed_conflict(&wallet_with_db.wallet, &tx)?;
+                    Some((rec.batch_id, tx.compute_txid(), conflicting_txid, assignments))
+                })
+                .collect()
+            };
+
+        let mut first_err = None;
+        for (batch_id, txid, conflicting_txid, assignments) in conflicted {
+            if let Err(err) = self
+                .fail_conflicted_batch(batch_id, txid, conflicting_txid, &assignments)
+                .await
+            {
+                tracing::error!(
+                    %batch_id,
+                    %txid,
+                    %conflicting_txid,
+                    "Failed to retire conflicted batch: {err}"
+                );
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
     pub(crate) async fn cleanup_completed_batches(&self) -> Result<(), Error> {
         let batches = self.storage.get_all_send_batches().await?;
         let all_active_intents = self.storage.get_all_send_intents().await?;
@@ -813,6 +1115,9 @@ impl CdkBdk {
             if !has_active {
                 tracing::info!("Cleaning up completed batch {}", batch.batch_id);
                 self.storage.delete_send_batch(&batch.batch_id).await?;
+                self.rebroadcast_after.lock().await.remove(&batch.batch_id);
+                self.release_batch_lifecycle_lock_entry(batch.batch_id)
+                    .await;
             }
         }
         Ok(())
@@ -1169,6 +1474,55 @@ impl CdkBdk {
                 break;
             };
 
+            // A scan can outlive the batch. Recheck durable state and the chain
+            // under the same lock used by retirement before repairing or submitting.
+            let prepare = async {
+                let lock = self.batch_lifecycle_lock(batch_id).await;
+                let Ok(guard) = lock.try_lock_owned() else {
+                    return Ok::<_, Error>(None);
+                };
+                if self
+                    .rebroadcast_after
+                    .lock()
+                    .await
+                    .get(&batch_id)
+                    .is_some_and(|at| *at > tokio::time::Instant::now())
+                {
+                    return Ok(None);
+                }
+                if !matches!(
+                    self.storage.get_send_batch(&batch_id).await?,
+                    Some(SendBatchRecord {
+                        state: SendBatchState::Broadcast { .. },
+                        ..
+                    })
+                ) {
+                    return Ok(None);
+                }
+                let wallet = self.wallet_with_db.lock().await;
+                if self
+                    .find_any_confirmed_conflict(&wallet.wallet, &tx)
+                    .is_some()
+                {
+                    return Ok(None);
+                }
+                Ok(Some(guard))
+            };
+            let batch_guard = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => break,
+                result = tokio::time::timeout_at(deadline, prepare) => match result {
+                    Ok(Ok(Some(guard))) => guard,
+                    other => {
+                        if let Ok(Err(err)) = other {
+                            tracing::warn!(%batch_id, "Cannot recheck broadcast batch: {err}");
+                        }
+                        reached += 1;
+                        continue;
+                    }
+                }
+            };
+
             let repair_ok = tokio::select! {
                 biased;
                 _ = cancel_token.cancelled() => {
@@ -1227,7 +1581,7 @@ impl CdkBdk {
                         tx.clone(),
                         std_deadline,
                         cancel_token.clone(),
-                        permit,
+                        crate::chain::BroadcastGuards { _batch: batch_guard, _permit: Some(permit) },
                     ),
                 ) => {
                     match timed {
@@ -1290,8 +1644,9 @@ impl CdkBdk {
                     drop(wallet_with_db);
                 }
                 Err(failure) => {
+                    self.defer_rejected_broadcast(batch_id, &failure).await;
                     self.log_broadcast_failure("Rebroadcast failed", batch_id, &txid, &failure);
-                    // Swallow: next reconciliation tick will retry.
+                    // Swallow: next reconciliation tick will retry transient/unknown failures.
                 }
             }
         }
@@ -2490,6 +2845,50 @@ mod tests {
             server.abort();
         }
 
+        /// Expire the async waiter while the socket is still open. The blocking
+        /// worker must prevent retirement until it actually finishes.
+        #[cfg(feature = "electrum")]
+        #[tokio::test]
+        async fn timed_out_rebroadcast_keeps_batch_locked_until_worker_exits() {
+            use tokio::io::AsyncReadExt;
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (backend, _tmp) = build_test_instance_with_source_and_kv(
+                ChainSource::Electrum(crate::ElectrumConfig {
+                    url: format!("tcp://{}", listener.local_addr().unwrap()),
+                    batch_size: 10,
+                }),
+                Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap()),
+            )
+            .await;
+            let tx = build_wallet_relevant_send_tx(&backend).await;
+            let batch_id = Uuid::new_v4();
+            store_broadcast_batch(&backend, batch_id, &tx, None).await;
+            let lock = backend.batch_lifecycle_lock(batch_id).await;
+            let retry = tokio::spawn(async move {
+                backend
+                    .rebroadcast_stuck_batches(&CancellationToken::new())
+                    .await
+            });
+            let socket = tokio::time::timeout(Duration::from_secs(5), async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                socket.read_u8().await.unwrap();
+                socket
+            })
+            .await
+            .expect("worker submitted the transaction");
+
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(16)).await;
+            retry.await.unwrap().unwrap();
+            tokio::time::resume();
+            assert!(lock.try_lock().is_err());
+            drop(socket);
+            let _guard = tokio::time::timeout(Duration::from_secs(2), lock.lock())
+                .await
+                .expect("worker released batch lock");
+        }
+
         /// Blocking Electrum and Bitcoin RPC broadcast workers must enforce the
         /// tick deadline in the transport itself without internal retries.
         #[cfg(all(feature = "electrum", feature = "bitcoin-rpc"))]
@@ -2694,6 +3093,10 @@ mod tests {
                 let connections_after_short = connections.load(Ordering::SeqCst);
 
                 for _ in 0..3 {
+                    // Exercise connection reuse once the rejection delay expires.
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_secs(301)).await;
+                    tokio::time::resume();
                     backend
                         .rebroadcast_stuck_batches(&cancel)
                         .await
@@ -3130,6 +3533,1445 @@ mod tests {
                 .mark_broadcast(&storage, TEST_TXID.to_string(), repaired_outpoint, 500)
                 .await
                 .expect("sequential mark_broadcast with matching fields must be idempotent");
+        }
+
+        const TEST_RECIPIENT_ADDR: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+
+        async fn build_test_instance_full(
+            chain_source: ChainSource,
+            kv: Arc<
+                dyn cdk_common::database::KVStore<Err = cdk_common::database::Error> + Send + Sync,
+            >,
+            num_confs: u32,
+        ) -> (CdkBdk, tempfile::TempDir) {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let mnemonic = Mnemonic::from_str(
+                "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            )
+            .expect("mnemonic");
+
+            let fee_reserve = FeeReserve {
+                min_fee_reserve: Amount::new(1, CurrencyUnit::Sat).into(),
+                percent_fee_reserve: 0.02,
+            };
+
+            let backend = CdkBdk::new(
+                mnemonic,
+                Network::Regtest,
+                chain_source,
+                tmp.path().to_string_lossy().into_owned(),
+                fee_reserve,
+                kv,
+                None,
+                num_confs,
+                0,
+                546,
+                60,
+                Some(5),
+                None,
+            )
+            .expect("build CdkBdk test instance");
+
+            (backend, tmp)
+        }
+
+        async fn build_conflict_instance_with_esplora(
+            url: String,
+            num_confs: u32,
+        ) -> (CdkBdk, tempfile::TempDir) {
+            let kv = cdk_sqlite::mint::memory::empty()
+                .await
+                .expect("in-memory kv store");
+            build_test_instance_full(
+                ChainSource::Esplora(EsploraConfig {
+                    url,
+                    parallel_requests: 1,
+                }),
+                Arc::new(kv),
+                num_confs,
+            )
+            .await
+        }
+
+        async fn build_test_instance_with_confs(num_confs: u32) -> (CdkBdk, tempfile::TempDir) {
+            build_conflict_instance_with_esplora("http://127.0.0.1:1".to_string(), num_confs).await
+        }
+
+        #[derive(Clone)]
+        struct FaultInjectingKv {
+            inner: Arc<cdk_sqlite::mint::MintSqliteDatabase>,
+            fail_remove: Option<(&'static str, Arc<std::sync::atomic::AtomicBool>)>,
+        }
+
+        struct FaultInjectingTx {
+            inner: Box<
+                dyn cdk_common::database::KVStoreTransaction<cdk_common::database::Error>
+                    + Send
+                    + Sync,
+            >,
+            fail_remove: Option<(&'static str, Arc<std::sync::atomic::AtomicBool>)>,
+        }
+
+        #[async_trait::async_trait]
+        impl cdk_common::database::DbTransactionFinalizer for FaultInjectingTx {
+            type Err = cdk_common::database::Error;
+            async fn commit(self: Box<Self>) -> Result<(), Self::Err> {
+                self.inner.commit().await
+            }
+            async fn rollback(self: Box<Self>) -> Result<(), Self::Err> {
+                self.inner.rollback().await
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl cdk_common::database::KVStoreTransaction<cdk_common::database::Error> for FaultInjectingTx {
+            async fn kv_read(
+                &mut self,
+                p: &str,
+                s: &str,
+                k: &str,
+            ) -> Result<Option<Vec<u8>>, cdk_common::database::Error> {
+                self.inner.kv_read(p, s, k).await
+            }
+            async fn kv_write(
+                &mut self,
+                p: &str,
+                s: &str,
+                k: &str,
+                v: &[u8],
+            ) -> Result<(), cdk_common::database::Error> {
+                self.inner.kv_write(p, s, k, v).await
+            }
+            async fn kv_write_if_absent(
+                &mut self,
+                p: &str,
+                s: &str,
+                k: &str,
+                v: &[u8],
+            ) -> Result<bool, cdk_common::database::Error> {
+                self.inner.kv_write_if_absent(p, s, k, v).await
+            }
+            async fn kv_write_if_equals(
+                &mut self,
+                p: &str,
+                s: &str,
+                k: &str,
+                e: &[u8],
+                r: &[u8],
+            ) -> Result<bool, cdk_common::database::Error> {
+                self.inner.kv_write_if_equals(p, s, k, e, r).await
+            }
+            async fn kv_remove(
+                &mut self,
+                p: &str,
+                s: &str,
+                k: &str,
+            ) -> Result<(), cdk_common::database::Error> {
+                if let Some((ns, flag)) = &self.fail_remove {
+                    if s == *ns && flag.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Err(cdk_common::database::Error::Database(
+                            std::io::Error::other("injected kv_remove failure").into(),
+                        ));
+                    }
+                }
+                self.inner.kv_remove(p, s, k).await
+            }
+            async fn kv_list(
+                &mut self,
+                p: &str,
+                s: &str,
+            ) -> Result<Vec<String>, cdk_common::database::Error> {
+                self.inner.kv_list(p, s).await
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl cdk_common::database::KVStoreDatabase for FaultInjectingKv {
+            type Err = cdk_common::database::Error;
+            async fn kv_read(
+                &self,
+                p: &str,
+                s: &str,
+                k: &str,
+            ) -> Result<Option<Vec<u8>>, Self::Err> {
+                self.inner.kv_read(p, s, k).await
+            }
+            async fn kv_list(&self, p: &str, s: &str) -> Result<Vec<String>, Self::Err> {
+                self.inner.kv_list(p, s).await
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl cdk_common::database::KVStore for FaultInjectingKv {
+            async fn begin_transaction(
+                &self,
+            ) -> Result<
+                Box<dyn cdk_common::database::KVStoreTransaction<Self::Err> + Send + Sync>,
+                cdk_common::database::Error,
+            > {
+                Ok(Box::new(FaultInjectingTx {
+                    inner: self.inner.begin_transaction().await?,
+                    fail_remove: self.fail_remove.clone(),
+                }))
+            }
+        }
+
+        fn make_tx(
+            inputs: &[bdk_wallet::bitcoin::OutPoint],
+            outputs: &[(u64, ScriptBuf)],
+        ) -> super::Transaction {
+            use bdk_wallet::bitcoin::{Sequence, TxIn, Witness};
+
+            super::Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: inputs
+                    .iter()
+                    .copied()
+                    .map(|previous_output| TxIn {
+                        previous_output,
+                        script_sig: Default::default(),
+                        sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                        witness: Witness::new(),
+                    })
+                    .collect(),
+                output: outputs
+                    .iter()
+                    .map(|(sat, script_pubkey)| TxOut {
+                        value: BtcAmount::from_sat(*sat),
+                        script_pubkey: script_pubkey.clone(),
+                    })
+                    .collect(),
+            }
+        }
+
+        fn apply_next_block(
+            wallet: &mut bdk_wallet::PersistedWallet<bdk_wallet::rusqlite::Connection>,
+            txs: Vec<super::Transaction>,
+        ) {
+            let tip = wallet.latest_checkpoint().block_id();
+            let next_height = tip.height + 1;
+            let mut block = bdk_wallet::bitcoin::constants::genesis_block(Network::Regtest);
+            block.header.prev_blockhash = tip.hash;
+            block.header.nonce = next_height;
+            block.txdata = txs;
+            if let Some(merkle_root) = block.compute_merkle_root() {
+                block.header.merkle_root = merkle_root;
+            }
+            wallet
+                .apply_block_connected_to(&block, next_height, tip)
+                .expect("apply block");
+        }
+
+        async fn apply_reorg_empty_block(
+            backend: &CdkBdk,
+            parent_tip: bdk_wallet::chain::BlockId,
+            nonce: u32,
+        ) {
+            let mut wallet_with_db = backend.wallet_with_db.lock().await;
+            let mut reorg_block = bdk_wallet::bitcoin::constants::genesis_block(Network::Regtest);
+            reorg_block.header.prev_blockhash = parent_tip.hash;
+            reorg_block.header.nonce = nonce;
+            reorg_block.txdata = Vec::new();
+            wallet_with_db
+                .wallet
+                .apply_block_connected_to(&reorg_block, parent_tip.height + 1, parent_tip)
+                .expect("apply reorg block");
+            wallet_with_db.persist().expect("persist reorg");
+        }
+
+        async fn fund_confirmed_utxos(
+            backend: &CdkBdk,
+            amounts: &[u64],
+        ) -> (
+            Vec<bdk_wallet::bitcoin::OutPoint>,
+            bdk_wallet::chain::BlockId,
+        ) {
+            use bdk_wallet::bitcoin::hashes::Hash as _;
+            use bdk_wallet::bitcoin::{OutPoint, Txid};
+            use bdk_wallet::KeychainKind;
+
+            let mut wallet_with_db = backend.wallet_with_db.lock().await;
+            let script = wallet_with_db
+                .wallet
+                .reveal_next_address(KeychainKind::External)
+                .address
+                .script_pubkey();
+            let mut txs = Vec::with_capacity(amounts.len());
+            let mut ops = Vec::with_capacity(amounts.len());
+            for (i, &amount) in amounts.iter().enumerate() {
+                let tx = make_tx(
+                    &[OutPoint::new(Txid::all_zeros(), i as u32)],
+                    &[(amount, script.clone())],
+                );
+                ops.push(OutPoint::new(tx.compute_txid(), 0));
+                txs.push(tx);
+            }
+            apply_next_block(&mut wallet_with_db.wallet, txs);
+            let tip = wallet_with_db.wallet.latest_checkpoint().block_id();
+            wallet_with_db.persist().expect("persist funding block");
+            (ops, tip)
+        }
+
+        async fn setup_single_input_conflict(
+            backend: &CdkBdk,
+            apply_batch_unconfirmed: bool,
+            confirm_conflict: bool,
+        ) -> (
+            super::Transaction,
+            super::Transaction,
+            bdk_wallet::bitcoin::OutPoint,
+            bdk_wallet::chain::BlockId,
+            u64,
+        ) {
+            let (ops, pre_conflict_tip) = fund_confirmed_utxos(backend, &[30_000]).await;
+            let op = ops[0];
+            let batch_tx = make_tx(&[op], &[(25_000, ScriptBuf::new())]);
+            let conflicting_tx = make_tx(&[op], &[(24_000, ScriptBuf::new())]);
+            let seen_at = crate::util::unix_now();
+
+            let mut wallet_with_db = backend.wallet_with_db.lock().await;
+            if apply_batch_unconfirmed {
+                wallet_with_db
+                    .wallet
+                    .apply_unconfirmed_txs([(batch_tx.clone(), seen_at)]);
+            }
+            if confirm_conflict {
+                apply_next_block(&mut wallet_with_db.wallet, vec![conflicting_tx.clone()]);
+            } else {
+                wallet_with_db
+                    .wallet
+                    .apply_unconfirmed_txs([(conflicting_tx.clone(), seen_at)]);
+            }
+            wallet_with_db.persist().expect("persist conflict setup");
+            (batch_tx, conflicting_tx, op, pre_conflict_tip, seen_at)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        async fn store_awaiting_intent(
+            backend: &CdkBdk,
+            batch_id: Uuid,
+            intent_id: Uuid,
+            quote_id: &cdk_common::QuoteId,
+            txid: bdk_wallet::bitcoin::Txid,
+            vout: u32,
+            amount_sat: u64,
+            fee_sat: u64,
+        ) {
+            use crate::send::payment_intent::record::{SendIntentRecord, SendIntentState};
+            use crate::types::{PaymentMetadata, PaymentTier};
+
+            backend
+                .storage
+                .create_send_intent_if_absent(&SendIntentRecord {
+                    intent_id,
+                    quote_id: quote_id.to_string(),
+                    address: TEST_RECIPIENT_ADDR.to_string(),
+                    amount_sat,
+                    max_fee_amount_sat: 5_000,
+                    tier: PaymentTier::Immediate,
+                    metadata: PaymentMetadata::default(),
+                    state: SendIntentState::AwaitingConfirmation {
+                        batch_id,
+                        txid: txid.to_string(),
+                        outpoint: format!("{txid}:{vout}"),
+                        fee_contribution_sat: fee_sat,
+                        created_at: 1_700_000_000,
+                    },
+                })
+                .await
+                .expect("store awaiting intent");
+        }
+
+        async fn store_conflict_batch(
+            backend: &CdkBdk,
+            batch_id: Uuid,
+            tx: &super::Transaction,
+            assignments: Vec<BatchOutputAssignment>,
+            fee_sat: u64,
+        ) {
+            backend
+                .storage
+                .store_send_batch(&SendBatchRecord {
+                    batch_id,
+                    state: SendBatchState::Broadcast {
+                        txid: tx.compute_txid().to_string(),
+                        tx_bytes: consensus::serialize(tx),
+                        assignments,
+                        fee_sat,
+                    },
+                })
+                .await
+                .expect("store broadcast batch");
+        }
+
+        async fn store_single_intent_batch(
+            backend: &CdkBdk,
+            tx: &super::Transaction,
+            amount_sat: u64,
+            fee_sat: u64,
+        ) -> (Uuid, Uuid, cdk_common::QuoteId) {
+            let batch_id = Uuid::new_v4();
+            let intent_id = Uuid::new_v4();
+            let quote_id = cdk_common::QuoteId::new();
+            store_awaiting_intent(
+                backend,
+                batch_id,
+                intent_id,
+                &quote_id,
+                tx.compute_txid(),
+                0,
+                amount_sat,
+                fee_sat,
+            )
+            .await;
+            store_conflict_batch(
+                backend,
+                batch_id,
+                tx,
+                vec![BatchOutputAssignment {
+                    intent_id,
+                    vout: 0,
+                    fee_contribution_sat: fee_sat,
+                }],
+                fee_sat,
+            )
+            .await;
+            (batch_id, intent_id, quote_id)
+        }
+
+        async fn spawn_esplora_response_server(
+            status_line: &'static str,
+            response_body: &'static str,
+        ) -> (
+            String,
+            Arc<tokio::sync::Mutex<Vec<String>>>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
+
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock esplora");
+            let addr = listener.local_addr().expect("addr");
+            let broadcasts = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+            let broadcasts_clone = Arc::clone(&broadcasts);
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let rec = Arc::clone(&broadcasts_clone);
+                    tokio::spawn(async move {
+                        let mut raw = Vec::new();
+                        let mut chunk = [0u8; 2048];
+                        let header_end = loop {
+                            match stream.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => {
+                                    raw.extend_from_slice(&chunk[..n]);
+                                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        break pos + 4;
+                                    }
+                                }
+                            }
+                        };
+                        let header_str = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                        let content_length: usize = header_str
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        while raw.len() < header_end + content_length {
+                            match stream.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        let body =
+                            String::from_utf8_lossy(&raw[header_end..header_end + content_length])
+                                .into_owned();
+                        rec.lock().await.push(body);
+                        let resp = format!(
+                            "HTTP/1.1 {status_line}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            response_body.len(),
+                            response_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            (format!("http://{addr}"), broadcasts, server)
+        }
+
+        async fn spawn_recording_esplora_server() -> (
+            String,
+            Arc<tokio::sync::Mutex<Vec<String>>>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            spawn_esplora_response_server("200 OK", TEST_TXID).await
+        }
+
+        async fn next_payment_failed<S>(events: &mut S) -> (cdk_common::QuoteId, String)
+        where
+            S: futures::Stream<Item = cdk_common::payment::Event> + Unpin,
+        {
+            use futures::StreamExt;
+
+            let ev = tokio::time::timeout(Duration::from_secs(2), events.next())
+                .await
+                .expect("PaymentFailed event arrived")
+                .expect("stream open");
+            let cdk_common::payment::Event::PaymentFailed { quote_id, reason } = ev else {
+                panic!("expected PaymentFailed, got {ev:?}");
+            };
+            (quote_id, reason)
+        }
+
+        #[tokio::test]
+        async fn reconcile_conflicted_batches_fails_intents_and_frees_co_spent_utxos() {
+            use cdk_common::payment::{MintPayment, PaymentIdentifier};
+            use cdk_common::MeltQuoteState;
+
+            let (backend, tmp) = build_test_instance_with_confs(1).await;
+            let batch_seen_at = crate::util::unix_now();
+            let (ops, _) = fund_confirmed_utxos(&backend, &[30_000, 40_000]).await;
+            let (outpoint_1, outpoint_2) = (ops[0], ops[1]);
+            let batch_tx = make_tx(&[outpoint_1, outpoint_2], &[(65_000, ScriptBuf::new())]);
+            let conflicting_tx = make_tx(&[outpoint_1], &[(28_000, ScriptBuf::new())]);
+            {
+                let mut wallet_with_db = backend.wallet_with_db.lock().await;
+                wallet_with_db
+                    .wallet
+                    .apply_unconfirmed_txs([(batch_tx.clone(), batch_seen_at)]);
+                apply_next_block(&mut wallet_with_db.wallet, vec![conflicting_tx]);
+                wallet_with_db.persist().expect("persist wallet");
+            }
+
+            let batch_txid = batch_tx.compute_txid();
+            let (batch_id, _, quote_id) =
+                store_single_intent_batch(&backend, &batch_tx, 65_000, 5_000).await;
+
+            let mut events = backend
+                .wait_payment_event()
+                .await
+                .expect("subscribe to payment events");
+            backend
+                .reconcile_conflicted_batches()
+                .await
+                .expect("reconcile conflicted batches");
+
+            let status = backend
+                .check_outgoing_payment(&PaymentIdentifier::QuoteId(quote_id.clone()))
+                .await
+                .expect("check outgoing payment");
+            assert_eq!(status.status, MeltQuoteState::Failed);
+            assert!(backend
+                .storage
+                .get_send_batch(&batch_id)
+                .await
+                .unwrap()
+                .is_none());
+            assert!(backend
+                .storage
+                .get_quote_id_by_send_outpoint(&format!("{batch_txid}:0"))
+                .await
+                .unwrap()
+                .is_none());
+            assert_eq!(
+                backend
+                    .storage
+                    .get_failed_send_attempts_by_quote_id(&quote_id.to_string())
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(next_payment_failed(&mut events).await.0, quote_id);
+
+            {
+                let wallet_with_db = backend.wallet_with_db.lock().await;
+                let unspent: Vec<_> = wallet_with_db
+                    .wallet
+                    .list_unspent()
+                    .map(|utxo| utxo.outpoint)
+                    .collect();
+                assert!(!unspent.contains(&outpoint_1));
+                assert!(
+                    unspent.contains(&outpoint_2),
+                    "co-spent UTXO must become unspent again once dead batch is evicted"
+                );
+            }
+
+            // Reopen SQLite wallet and verify the eviction marker was persisted.
+            drop(backend);
+            let mut db = bdk_wallet::rusqlite::Connection::open(
+                tmp.path().join("bdk_wallet/bdk_wallet.sqlite"),
+            )
+            .expect("reopen bdk sqlite");
+            let reloaded = bdk_wallet::Wallet::load()
+                .load_wallet(&mut db)
+                .expect("reload bdk wallet")
+                .expect("wallet exists");
+            assert!(
+                reloaded
+                    .tx_graph()
+                    .get_last_evicted(batch_txid)
+                    .is_some_and(|evicted_at| evicted_at > batch_seen_at),
+                "eviction timestamp must be persisted for conflicted batch tx"
+            );
+        }
+
+        #[tokio::test]
+        async fn reconcile_conflicted_batches_waits_for_required_conflict_confirmations() {
+            use crate::send::payment_intent::record::SendIntentState;
+
+            let (url, broadcasts, server) = spawn_recording_esplora_server().await;
+            let (backend, _tmp) = build_conflict_instance_with_esplora(url, 2).await;
+            let (batch_tx, conflicting_tx, _, _, _) =
+                setup_single_input_conflict(&backend, false, false).await;
+            let (batch_id, intent_id, _) =
+                store_single_intent_batch(&backend, &batch_tx, 25_000, 500).await;
+
+            // 0 confirmations -> must NOT fail batch.
+            backend.reconcile_conflicted_batches().await.unwrap();
+            assert!(matches!(
+                backend
+                    .storage
+                    .get_send_intent(&intent_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                SendIntentState::AwaitingConfirmation { .. }
+            ));
+
+            // 1 confirmation (< num_confs = 2) -> must not fail AND must not rebroadcast.
+            {
+                let mut wallet_with_db = backend.wallet_with_db.lock().await;
+                apply_next_block(&mut wallet_with_db.wallet, vec![conflicting_tx]);
+                wallet_with_db.persist().expect("persist block");
+            }
+            backend.reconcile_conflicted_batches().await.unwrap();
+            backend
+                .rebroadcast_stuck_batches(&CancellationToken::new())
+                .await
+                .unwrap();
+            assert!(broadcasts.lock().await.is_empty());
+            assert!(matches!(
+                backend
+                    .storage
+                    .get_send_intent(&intent_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                SendIntentState::AwaitingConfirmation { .. }
+            ));
+
+            // 2 confirmations (== num_confs = 2) -> must now fail and delete batch.
+            {
+                let mut wallet_with_db = backend.wallet_with_db.lock().await;
+                apply_next_block(&mut wallet_with_db.wallet, Vec::new());
+                wallet_with_db.persist().expect("persist second block");
+            }
+            backend.reconcile_conflicted_batches().await.unwrap();
+            assert!(matches!(
+                backend
+                    .storage
+                    .get_send_intent(&intent_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                SendIntentState::Failed { .. }
+            ));
+            assert!(backend
+                .storage
+                .get_send_batch(&batch_id)
+                .await
+                .unwrap()
+                .is_none());
+            server.abort();
+        }
+
+        /// If conflict reconciliation fails a `Batched` intent concurrently
+        /// before `mark_broadcast`, `mark_broadcast` must refuse to overwrite
+        /// `Failed` back to `AwaitingConfirmation` or restore the outpoint index.
+        #[tokio::test]
+        async fn mark_broadcast_does_not_overwrite_concurrent_conflict_failure() {
+            use cdk_common::QuoteId;
+
+            use crate::send::payment_intent::record::SendIntentState;
+            use crate::send::payment_intent::SendIntent;
+            use crate::types::{PaymentMetadata, PaymentTier};
+
+            let (backend, _tmp) = build_test_instance_with_confs(1).await;
+            let (batch_tx, _, _, _, _) = setup_single_input_conflict(&backend, false, true).await;
+
+            let batch_id = Uuid::new_v4();
+            let batch_txid = batch_tx.compute_txid();
+            let outpoint = format!("{batch_txid}:0");
+
+            let batched = SendIntent::new(
+                &backend.storage,
+                QuoteId::new().to_string(),
+                TEST_RECIPIENT_ADDR.to_string(),
+                25_000,
+                5_000,
+                PaymentTier::Immediate,
+                PaymentMetadata::default(),
+            )
+            .await
+            .unwrap()
+            .assign_to_batch(&backend.storage, batch_id)
+            .await
+            .unwrap();
+            let intent_id = batched.intent_id;
+
+            store_conflict_batch(
+                &backend,
+                batch_id,
+                &batch_tx,
+                vec![BatchOutputAssignment {
+                    intent_id,
+                    vout: 0,
+                    fee_contribution_sat: 500,
+                }],
+                500,
+            )
+            .await;
+
+            backend.reconcile_conflicted_batches().await.unwrap();
+
+            let err = batched
+                .mark_broadcast(
+                    &backend.storage,
+                    batch_txid.to_string(),
+                    outpoint.clone(),
+                    500,
+                )
+                .await
+                .expect_err("stale mark_broadcast must not overwrite Failed intent");
+            assert!(matches!(err, crate::error::Error::Wallet(_)));
+            assert!(matches!(
+                backend
+                    .storage
+                    .get_send_intent(&intent_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                SendIntentState::Failed { .. }
+            ));
+            assert!(backend
+                .storage
+                .get_quote_id_by_send_outpoint(&outpoint)
+                .await
+                .unwrap()
+                .is_none());
+        }
+
+        /// Conflict retirement must be atomic across both KV storage failures
+        /// and BDK wallet persist failures (rolling back all intents and
+        /// emitting zero events on failure), and once retired a reorg or
+        /// restart must never rebroadcast the dead batch.
+        #[tokio::test]
+        async fn fail_conflicted_batch_is_atomic_across_storage_and_wallet_failures() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            use cdk_common::payment::MintPayment;
+            use cdk_common::QuoteId;
+            use futures::StreamExt;
+
+            use crate::send::payment_intent::record::SendIntentState;
+            use crate::storage::SEND_BATCH_NAMESPACE;
+
+            let (url, broadcasts, server) = spawn_recording_esplora_server().await;
+            let fail_remove = Arc::new(AtomicBool::new(true));
+            let kv = Arc::new(FaultInjectingKv {
+                inner: Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap()),
+                fail_remove: Some((SEND_BATCH_NAMESPACE, Arc::clone(&fail_remove))),
+            });
+            let (backend, tmp) = build_test_instance_full(
+                ChainSource::Esplora(EsploraConfig {
+                    url,
+                    parallel_requests: 1,
+                }),
+                kv,
+                1,
+            )
+            .await;
+
+            let (ops, pre_conflict_tip) = fund_confirmed_utxos(&backend, &[60_000]).await;
+            let op = ops[0];
+            let seen_at = crate::util::unix_now();
+            let batch_tx = make_tx(
+                &[op],
+                &[(25_000, ScriptBuf::new()), (25_000, ScriptBuf::new())],
+            );
+            let conflicting_tx = make_tx(&[op], &[(55_000, ScriptBuf::new())]);
+            {
+                let mut wallet_with_db = backend.wallet_with_db.lock().await;
+                wallet_with_db
+                    .wallet
+                    .apply_unconfirmed_txs([(batch_tx.clone(), seen_at)]);
+                apply_next_block(&mut wallet_with_db.wallet, vec![conflicting_tx]);
+                wallet_with_db.persist().expect("persist wallet");
+            }
+
+            let batch_id = Uuid::new_v4();
+            let batch_txid = batch_tx.compute_txid();
+            let (intent_1, intent_2) = (Uuid::new_v4(), Uuid::new_v4());
+            let (quote_1, quote_2) = (QuoteId::new(), QuoteId::new());
+            for (intent_id, quote_id, vout) in
+                [(intent_1, &quote_1, 0_u32), (intent_2, &quote_2, 1_u32)]
+            {
+                store_awaiting_intent(
+                    &backend, batch_id, intent_id, quote_id, batch_txid, vout, 25_000, 500,
+                )
+                .await;
+            }
+            store_conflict_batch(
+                &backend,
+                batch_id,
+                &batch_tx,
+                vec![
+                    BatchOutputAssignment {
+                        intent_id: intent_1,
+                        vout: 0,
+                        fee_contribution_sat: 500,
+                    },
+                    BatchOutputAssignment {
+                        intent_id: intent_2,
+                        vout: 1,
+                        fee_contribution_sat: 500,
+                    },
+                ],
+                1_000,
+            )
+            .await;
+
+            let mut events = backend.wait_payment_event().await.unwrap();
+
+            // 1. Wallet persist failure preserves batch & intents and emits nothing.
+            backend
+                .wallet_with_db
+                .lock()
+                .await
+                .db
+                .execute_batch("PRAGMA query_only = ON;")
+                .unwrap();
+            assert!(backend.reconcile_conflicted_batches().await.is_err());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), events.next())
+                    .await
+                    .is_err()
+            );
+            assert!(backend
+                .storage
+                .get_send_batch(&batch_id)
+                .await
+                .unwrap()
+                .is_some());
+            backend
+                .wallet_with_db
+                .lock()
+                .await
+                .db
+                .execute_batch("PRAGMA query_only = OFF;")
+                .unwrap();
+
+            // 2. KV batch-delete failure rolls back BOTH intents and emits nothing.
+            assert!(backend.reconcile_conflicted_batches().await.is_err());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), events.next())
+                    .await
+                    .is_err()
+            );
+            for intent_id in [intent_1, intent_2] {
+                assert!(matches!(
+                    backend
+                        .storage
+                        .get_send_intent(&intent_id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .state,
+                    SendIntentState::AwaitingConfirmation { .. }
+                ));
+            }
+            assert!(backend
+                .storage
+                .get_send_batch(&batch_id)
+                .await
+                .unwrap()
+                .is_some());
+
+            // 3. Clearing the fault retires atomically, persists eviction, and emits both events.
+            fail_remove.store(false, Ordering::SeqCst);
+            backend.reconcile_conflicted_batches().await.unwrap();
+            assert!(backend
+                .storage
+                .get_send_batch(&batch_id)
+                .await
+                .unwrap()
+                .is_none());
+            let emitted = std::collections::HashSet::from([
+                next_payment_failed(&mut events).await.0,
+                next_payment_failed(&mut events).await.0,
+            ]);
+            assert_eq!(emitted, std::collections::HashSet::from([quote_1, quote_2]));
+
+            // 4. Subsequent reorg/recovery must never rebroadcast the retired batch.
+            apply_reorg_empty_block(&backend, pre_conflict_tip, 9999).await;
+            backend
+                .rebroadcast_stuck_batches(&CancellationToken::new())
+                .await
+                .unwrap();
+            backend.recover_send_saga().await.unwrap();
+            assert!(broadcasts.lock().await.is_empty());
+
+            drop(backend);
+            let mut db = bdk_wallet::rusqlite::Connection::open(
+                tmp.path().join("bdk_wallet/bdk_wallet.sqlite"),
+            )
+            .unwrap();
+            let reloaded = bdk_wallet::Wallet::load()
+                .load_wallet(&mut db)
+                .unwrap()
+                .unwrap();
+            assert!(reloaded
+                .tx_graph()
+                .get_last_evicted(batch_txid)
+                .is_some_and(|evicted_at| evicted_at > seen_at));
+            server.abort();
+        }
+
+        /// Startup recovery must defer cached confirmed conflicts (for both
+        /// `Broadcast` and `Signed` batches) without terminally failing or
+        /// broadcasting, and post-reorg rebroadcast submits the deferred batch.
+        #[tokio::test]
+        async fn recover_send_saga_defers_cached_conflicts_and_rebroadcasts_after_reorg() {
+            use crate::send::payment_intent::record::{SendIntentRecord, SendIntentState};
+            use crate::types::{PaymentMetadata, PaymentTier};
+
+            for (is_signed, nonce) in [(false, 8888_u32), (true, 7777)] {
+                let (url, broadcasts, server) = spawn_recording_esplora_server().await;
+                let (backend, _tmp) = build_conflict_instance_with_esplora(url, 2).await;
+                let (batch_tx, _, _, pre_conflict_tip, _) =
+                    setup_single_input_conflict(&backend, true, true).await;
+
+                let batch_id = Uuid::new_v4();
+                let intent_id = Uuid::new_v4();
+                if is_signed {
+                    backend
+                        .storage
+                        .create_send_intent_if_absent(&SendIntentRecord {
+                            intent_id,
+                            quote_id: cdk_common::QuoteId::new().to_string(),
+                            address: TEST_RECIPIENT_ADDR.to_string(),
+                            amount_sat: 25_000,
+                            max_fee_amount_sat: 5_000,
+                            tier: PaymentTier::Immediate,
+                            metadata: PaymentMetadata::default(),
+                            state: SendIntentState::Batched {
+                                batch_id,
+                                created_at: 1_700_000_000,
+                            },
+                        })
+                        .await
+                        .unwrap();
+                    backend
+                        .storage
+                        .store_send_batch(&SendBatchRecord {
+                            batch_id,
+                            state: SendBatchState::Signed {
+                                tx_bytes: consensus::serialize(&batch_tx),
+                                assignments: vec![BatchOutputAssignment {
+                                    intent_id,
+                                    vout: 0,
+                                    fee_contribution_sat: 500,
+                                }],
+                                fee_sat: 500,
+                            },
+                        })
+                        .await
+                        .unwrap();
+                } else {
+                    store_conflict_batch(
+                        &backend,
+                        batch_id,
+                        &batch_tx,
+                        vec![BatchOutputAssignment {
+                            intent_id,
+                            vout: 0,
+                            fee_contribution_sat: 500,
+                        }],
+                        500,
+                    )
+                    .await;
+                }
+
+                // Startup recovery defers cached conflict without broadcasting.
+                backend.recover_send_saga().await.unwrap();
+                assert!(broadcasts.lock().await.is_empty());
+
+                // Below num_confs, reconcile + rebroadcast stay silent while conflict stands.
+                backend.reconcile_conflicted_batches().await.unwrap();
+                backend
+                    .rebroadcast_stuck_batches(&CancellationToken::new())
+                    .await
+                    .unwrap();
+                assert!(broadcasts.lock().await.is_empty());
+
+                // Reorg clears the conflict; post-reorg rebroadcast submits the deferred batch.
+                apply_reorg_empty_block(&backend, pre_conflict_tip, nonce).await;
+                backend.reconcile_conflicted_batches().await.unwrap();
+                backend
+                    .rebroadcast_stuck_batches(&CancellationToken::new())
+                    .await
+                    .unwrap();
+
+                let recorded = broadcasts.lock().await;
+                assert_eq!(recorded.len(), 1);
+                assert_eq!(recorded[0], consensus::encode::serialize_hex(&batch_tx));
+                server.abort();
+            }
+        }
+
+        /// A deterministically rejected recovery or deferred rebroadcast must
+        /// back off between attempts.
+        #[tokio::test]
+        async fn rejected_recovery_and_rebroadcast_back_off() {
+            let (url, broadcasts, server) = spawn_esplora_response_server(
+                "400 Bad Request",
+                "sendrawtransaction RPC error: dust",
+            )
+            .await;
+            let (backend, _tmp) = build_conflict_instance_with_esplora(url, 1).await;
+            let (ops, _) = fund_confirmed_utxos(&backend, &[30_000]).await;
+            let batch_tx = make_tx(&[ops[0]], &[(25_000, ScriptBuf::new())]);
+            let (batch_id, _, _) =
+                store_single_intent_batch(&backend, &batch_tx, 25_000, 500).await;
+
+            // 1. Recovery rejection suppresses immediate retries.
+            backend.recover_send_saga().await.unwrap();
+            assert_eq!(broadcasts.lock().await.len(), 1);
+            assert!(backend
+                .rebroadcast_after
+                .lock()
+                .await
+                .contains_key(&batch_id));
+            backend
+                .rebroadcast_stuck_batches(&CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(broadcasts.lock().await.len(), 1);
+
+            // 2. After expiry a second rejection renews the delay.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(301)).await;
+            tokio::time::resume();
+            backend
+                .rebroadcast_stuck_batches(&CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(broadcasts.lock().await.len(), 2);
+            assert!(backend
+                .rebroadcast_after
+                .lock()
+                .await
+                .contains_key(&batch_id));
+            backend
+                .rebroadcast_stuck_batches(&CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(broadcasts.lock().await.len(), 2);
+            server.abort();
+        }
+
+        /// Conflict retirement must serialize against an in-flight live
+        /// `build_sign_broadcast_batch` broadcast via the per-batch lifecycle
+        /// lock, never exposing `PaymentFailed` while the live broadcast is
+        /// still in progress.
+        #[tokio::test]
+        async fn live_broadcast_and_conflict_retirement_are_serialized_by_batch_lock() {
+            use cdk_common::payment::MintPayment;
+            use cdk_common::QuoteId;
+            use futures::StreamExt;
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
+
+            use crate::send::payment_intent::SendIntent;
+            use crate::types::{PaymentMetadata, PaymentTier};
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::spawn(async move {
+                let (mut entered_tx, mut release_rx) = (Some(entered_tx), Some(release_rx));
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("GET /fee-estimates") {
+                        let body = r#"{"1":2.0}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if req.starts_with("POST /tx") {
+                        if let Some(tx) = entered_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = release_rx.take() {
+                            let _ = rx.await;
+                        }
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            )
+                            .await;
+                        break;
+                    }
+                }
+            });
+
+            let (backend, _tmp) =
+                build_conflict_instance_with_esplora(format!("http://{addr}"), 1).await;
+            let backend = Arc::new(backend);
+            let (ops, _) = fund_confirmed_utxos(&backend, &[100_000]).await;
+            let quote_id = QuoteId::new();
+            let pending = SendIntent::new(
+                &backend.storage,
+                quote_id.to_string(),
+                TEST_RECIPIENT_ADDR.to_string(),
+                25_000,
+                10_000,
+                PaymentTier::Immediate,
+                PaymentMetadata::default(),
+            )
+            .await
+            .unwrap();
+
+            let mut events = backend.wait_payment_event().await.unwrap();
+            let live_backend = Arc::clone(&backend);
+            let live_handle = tokio::spawn(async move {
+                live_backend.build_sign_broadcast_batch(vec![pending]).await
+            });
+            entered_rx.await.unwrap();
+
+            {
+                let mut wallet_with_db = backend.wallet_with_db.lock().await;
+                let conflicting = make_tx(&[ops[0]], &[(95_000, ScriptBuf::new())]);
+                apply_next_block(&mut wallet_with_db.wallet, vec![conflicting]);
+                wallet_with_db.persist().unwrap();
+            }
+
+            let recon_backend = Arc::clone(&backend);
+            let recon_handle =
+                tokio::spawn(async move { recon_backend.reconcile_conflicted_batches().await });
+
+            assert!(
+                tokio::time::timeout(Duration::from_millis(120), events.next())
+                    .await
+                    .is_err()
+            );
+            assert!(!recon_handle.is_finished());
+
+            let _ = release_tx.send(());
+            live_handle.await.unwrap().unwrap();
+            recon_handle.await.unwrap().unwrap();
+            assert_eq!(next_payment_failed(&mut events).await.0, quote_id);
+            server.abort();
+        }
+
+        /// Both descendant batches spending conflicted unconfirmed change AND
+        /// non-wallet-relevant confirmed replacements (excluded by
+        /// `Wallet::transactions()`) must be detected via `tx_graph()` and
+        /// retired.
+        #[tokio::test]
+        async fn reconcile_conflicted_batches_detects_descendant_and_non_wallet_relevant_conflicts()
+        {
+            use bdk_wallet::bitcoin::hashes::Hash as _;
+            use bdk_wallet::bitcoin::{OutPoint, Txid};
+            use bdk_wallet::KeychainKind;
+            use cdk_common::payment::MintPayment;
+
+            use crate::send::payment_intent::record::SendIntentState;
+
+            // 1. Descendant batch spending unconfirmed change from a conflicted parent.
+            {
+                let (backend, _tmp) = build_test_instance_with_confs(1).await;
+                let (ops, _) = fund_confirmed_utxos(&backend, &[100_000]).await;
+                let (parent_tx, child_tx) = {
+                    let mut wallet_with_db = backend.wallet_with_db.lock().await;
+                    let change_script = wallet_with_db
+                        .wallet
+                        .reveal_next_address(KeychainKind::Internal)
+                        .address
+                        .script_pubkey();
+                    let parent_tx = make_tx(
+                        &[ops[0]],
+                        &[(25_000, ScriptBuf::new()), (70_000, change_script)],
+                    );
+                    let child_tx = make_tx(
+                        &[OutPoint::new(parent_tx.compute_txid(), 1)],
+                        &[(65_000, ScriptBuf::new())],
+                    );
+                    let conflicting = make_tx(&[ops[0]], &[(95_000, ScriptBuf::new())]);
+                    let now = crate::util::unix_now();
+                    wallet_with_db.wallet.apply_unconfirmed_txs([
+                        (parent_tx.clone(), now),
+                        (child_tx.clone(), now + 1),
+                    ]);
+                    apply_next_block(&mut wallet_with_db.wallet, vec![conflicting]);
+                    wallet_with_db.persist().unwrap();
+                    (parent_tx, child_tx)
+                };
+
+                let (parent_batch_id, parent_intent_id, parent_quote) =
+                    store_single_intent_batch(&backend, &parent_tx, 25_000, 500).await;
+                let (child_batch_id, child_intent_id, child_quote) =
+                    store_single_intent_batch(&backend, &child_tx, 25_000, 500).await;
+
+                let mut events = backend.wait_payment_event().await.unwrap();
+                backend.reconcile_conflicted_batches().await.unwrap();
+
+                for (batch_id, intent_id) in [
+                    (parent_batch_id, parent_intent_id),
+                    (child_batch_id, child_intent_id),
+                ] {
+                    assert!(backend
+                        .storage
+                        .get_send_batch(&batch_id)
+                        .await
+                        .unwrap()
+                        .is_none());
+                    assert!(matches!(
+                        backend
+                            .storage
+                            .get_send_intent(&intent_id)
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .state,
+                        SendIntentState::Failed { .. }
+                    ));
+                }
+                let emitted = std::collections::HashSet::from([
+                    next_payment_failed(&mut events).await.0,
+                    next_payment_failed(&mut events).await.0,
+                ]);
+                assert_eq!(
+                    emitted,
+                    std::collections::HashSet::from([parent_quote, child_quote])
+                );
+            }
+
+            // 2. Non-wallet-relevant confirmed replacement excluded by Wallet::transactions().
+            {
+                let (backend, _tmp) = build_test_instance_with_confs(1).await;
+                let (batch_tx, replacement_txid) = {
+                    let mut wallet_with_db = backend.wallet_with_db.lock().await;
+                    let wallet_script = wallet_with_db
+                        .wallet
+                        .reveal_next_address(KeychainKind::External)
+                        .address
+                        .script_pubkey();
+                    let external_op = OutPoint::new(Txid::from_slice(&[0x77; 32]).unwrap(), 0);
+                    let unconfirmed_parent = make_tx(&[external_op], &[(50_000, wallet_script)]);
+                    let batch_tx = make_tx(
+                        &[OutPoint::new(unconfirmed_parent.compute_txid(), 0)],
+                        &[(45_000, ScriptBuf::new())],
+                    );
+                    let replacement = make_tx(
+                        &[external_op],
+                        &[(49_000, ScriptBuf::from_bytes(vec![0x6a, 0x04, 1, 2, 3, 4]))],
+                    );
+                    let replacement_txid = replacement.compute_txid();
+                    let now = crate::util::unix_now();
+                    wallet_with_db.wallet.apply_unconfirmed_txs([
+                        (unconfirmed_parent, now),
+                        (batch_tx.clone(), now + 1),
+                    ]);
+
+                    let tip = wallet_with_db.wallet.latest_checkpoint().block_id();
+                    let next_height = tip.height + 1;
+                    let mut block = bdk_wallet::bitcoin::constants::genesis_block(Network::Regtest);
+                    block.header.prev_blockhash = tip.hash;
+                    block.header.nonce = tip.height + 555;
+                    block.txdata = vec![replacement.clone()];
+                    if let Some(merkle_root) = block.compute_merkle_root() {
+                        block.header.merkle_root = merkle_root;
+                    }
+                    let anchor = bdk_wallet::chain::ConfirmationBlockTime {
+                        block_id: bdk_wallet::chain::BlockId {
+                            height: next_height,
+                            hash: block.block_hash(),
+                        },
+                        confirmation_time: now + 600,
+                    };
+                    let mut tx_update = bdk_wallet::chain::TxUpdate::default();
+                    tx_update.txs.push(Arc::new(replacement));
+                    tx_update.anchors.insert((anchor, replacement_txid));
+                    wallet_with_db
+                        .wallet
+                        .apply_block(&block, next_height)
+                        .unwrap();
+                    wallet_with_db
+                        .wallet
+                        .apply_update(bdk_wallet::Update {
+                            tx_update,
+                            ..Default::default()
+                        })
+                        .unwrap();
+                    wallet_with_db.persist().unwrap();
+
+                    assert!(!wallet_with_db
+                        .wallet
+                        .transactions()
+                        .any(|t| t.tx_node.txid == replacement_txid));
+                    (batch_tx, replacement_txid)
+                };
+
+                let (batch_id, _, quote_id) =
+                    store_single_intent_batch(&backend, &batch_tx, 45_000, 500).await;
+                let mut events = backend.wait_payment_event().await.unwrap();
+                backend.reconcile_conflicted_batches().await.unwrap();
+
+                assert!(backend
+                    .storage
+                    .get_send_batch(&batch_id)
+                    .await
+                    .unwrap()
+                    .is_none());
+                let (emitted, reason) = next_payment_failed(&mut events).await;
+                assert_eq!(emitted, quote_id);
+                assert!(reason.contains(&replacement_txid.to_string()));
+            }
+        }
+
+        /// `PaymentFailed` events emitted before subscriber attachment (including
+        /// expired intents and >1,024 startup backlogs) must survive cancel +
+        /// resubscribe and bursts without loss, and `cleanup_completed_batches`
+        /// must prune completed batch lifecycle locks.
+        #[tokio::test]
+        async fn payment_failed_buffering_resubscribe_and_lock_pruning() {
+            use cdk_common::payment::MintPayment;
+            use cdk_common::QuoteId;
+            use futures::StreamExt;
+
+            use crate::send::payment_intent::record::{SendIntentRecord, SendIntentState};
+            use crate::types::{PaymentMetadata, PaymentTier};
+
+            let (backend, _tmp) = build_test_instance_with_confs(1).await;
+
+            // 1. Expired pending intent commits Failed and buffers before subscribe.
+            let expired_intent_id = Uuid::new_v4();
+            let expired_quote = QuoteId::new();
+            backend
+                .storage
+                .create_send_intent_if_absent(&SendIntentRecord {
+                    intent_id: expired_intent_id,
+                    quote_id: expired_quote.to_string(),
+                    address: TEST_RECIPIENT_ADDR.to_string(),
+                    amount_sat: 25_000,
+                    max_fee_amount_sat: 5_000,
+                    tier: PaymentTier::Immediate,
+                    metadata: PaymentMetadata::default(),
+                    state: SendIntentState::Pending { created_at: 1 },
+                })
+                .await
+                .unwrap();
+            backend.process_ready_intents().await.unwrap();
+            assert!(matches!(
+                backend
+                    .storage
+                    .get_send_intent(&expired_intent_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                SendIntentState::Failed { .. }
+            ));
+
+            // 2. >1,024 pre-subscribe backlog + cancel/resubscribe + burst.
+            let pre_quotes: Vec<QuoteId> = (0..1_100).map(|_| QuoteId::new()).collect();
+            let burst_quotes: Vec<QuoteId> = (0..500).map(|_| QuoteId::new()).collect();
+            for q in &pre_quotes {
+                backend.emit_payment_failed(q.clone(), "startup backlog".to_string());
+            }
+
+            let mut expected = vec![expired_quote];
+            expected.extend(pre_quotes);
+            expected.extend(burst_quotes.clone());
+
+            let mut delivered = Vec::with_capacity(expected.len());
+            let mut sub1 = backend.wait_payment_event().await.unwrap();
+            for _ in 0..50 {
+                delivered.push(next_payment_failed(&mut sub1).await.0);
+            }
+            backend.cancel_payment_event_stream();
+            assert!(tokio::time::timeout(Duration::from_secs(1), sub1.next())
+                .await
+                .unwrap()
+                .is_none());
+            drop(sub1);
+
+            for q in &burst_quotes[..250] {
+                backend.emit_payment_failed(q.clone(), "burst before sub2".to_string());
+            }
+            let mut sub2 = backend.wait_payment_event().await.unwrap();
+            for q in &burst_quotes[250..] {
+                backend.emit_payment_failed(q.clone(), "burst after sub2".to_string());
+            }
+            for _ in 50..expected.len() {
+                delivered.push(next_payment_failed(&mut sub2).await.0);
+            }
+            assert_eq!(delivered, expected);
+
+            // 3. Completed batch cleanup prunes its lifecycle lock entry.
+            let completed_batch_id = Uuid::new_v4();
+            let _ = backend.batch_lifecycle_lock(completed_batch_id).await;
+            assert!(backend
+                .batch_lifecycle_locks
+                .lock()
+                .await
+                .contains_key(&completed_batch_id));
+            backend
+                .storage
+                .store_send_batch(&SendBatchRecord {
+                    batch_id: completed_batch_id,
+                    state: SendBatchState::Broadcast {
+                        txid: TEST_TXID.to_string(),
+                        tx_bytes: valid_tx_bytes(),
+                        assignments: vec![BatchOutputAssignment {
+                            intent_id: Uuid::new_v4(),
+                            vout: 0,
+                            fee_contribution_sat: 500,
+                        }],
+                        fee_sat: 500,
+                    },
+                })
+                .await
+                .unwrap();
+            backend.cleanup_completed_batches().await.unwrap();
+            assert!(!backend
+                .batch_lifecycle_locks
+                .lock()
+                .await
+                .contains_key(&completed_batch_id));
         }
     }
 

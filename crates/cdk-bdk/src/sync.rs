@@ -70,6 +70,18 @@ impl CdkBdk {
         if cancel_token.is_cancelled() {
             return;
         }
+        tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return,
+            result = self.reconcile_conflicted_batches() => {
+                if let Err(e) = result {
+                    tracing::warn!(
+                        transient = e.is_transient(),
+                        "reconcile_conflicted_batches failed during reconciliation: {e}"
+                    );
+                }
+            }
+        }
         if let Err(e) = self.rebroadcast_stuck_batches(cancel_token).await {
             tracing::warn!(
                 transient = e.is_transient(),

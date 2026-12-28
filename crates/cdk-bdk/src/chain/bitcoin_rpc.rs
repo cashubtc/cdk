@@ -462,12 +462,12 @@ pub(crate) async fn broadcast_bitcoin_rpc_with_options(
     tx: Transaction,
     deadline: Option<std::time::Instant>,
     cancel_token: Option<CancellationToken>,
-    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    guards: Option<crate::chain::BroadcastGuards>,
 ) -> Result<BroadcastOutcome, BroadcastFailure> {
     let config = config.clone();
 
     tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+        let _guards = guards;
         if cancel_token
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled)
