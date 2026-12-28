@@ -542,6 +542,7 @@
 
         prFeatureTestCommands = [
           "cargo test --profile ci --lib -p cdk-sqlite --features sqlcipher"
+          "cargo test --profile ci -p cdk-sqlite --features prometheus"
           "cargo test --profile ci --bins -p cdk-cli --features sqlcipher,redb"
           "cargo test --profile ci --lib -p cdk-common --no-default-features --features wallet"
           "cargo test --profile ci --lib -p cdk-common --no-default-features --features mint"
@@ -1029,6 +1030,7 @@
             "-p cdk-redb"
             "-p cdk-sqlite"
             "-p cdk-sqlite --features sqlcipher"
+            "-p cdk-sqlite --features prometheus"
             "-p cdk-cli"
             "-p cdk-cli --features sqlcipher"
             "-p cdk-cli --features redb"
