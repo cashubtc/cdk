@@ -335,6 +335,7 @@ mod tests {
                 max_amount: None,
                 options: None,
                 method_name: None,
+                bolt12_options: None,
             }),
         )
         .await

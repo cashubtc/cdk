@@ -192,20 +192,36 @@ impl PaymentMethodService for MintRPCServer {
         request: Request<crate::payment_method::UpdateMintMethodRequest>,
     ) -> Result<Response<crate::payment_method::UpdateMintMethodResponse>, Status> {
         let request = request.into_inner();
+        let parsed_method = PaymentMethod::from_str(&request.method).ok();
 
-        if request.options.is_some()
-            && PaymentMethod::from_str(&request.method).is_ok_and(|method| !method.is_bolt11())
-        {
-            return Err(Status::invalid_argument(
-                "Options can only be set on the bolt11 method".to_string(),
-            ));
-        }
-
-        let options = request
-            .options
-            .map(|options| cdk::nuts::nut04::MintMethodOptions::Bolt11 {
-                description: options.description,
-            });
+        let options = match (request.options, request.bolt12_options) {
+            (Some(_), Some(_)) => {
+                return Err(Status::invalid_argument(
+                    "Cannot set both options and bolt12_options".to_string(),
+                ));
+            }
+            (Some(options), None) => {
+                if parsed_method.as_ref().is_some_and(|m| !m.is_bolt11()) {
+                    return Err(Status::invalid_argument(
+                        "Options can only be set on the bolt11 method".to_string(),
+                    ));
+                }
+                Some(cdk::nuts::nut04::MintMethodOptions::Bolt11 {
+                    description: options.description,
+                })
+            }
+            (None, Some(options)) => {
+                if parsed_method.as_ref().is_some_and(|m| !m.is_bolt12()) {
+                    return Err(Status::invalid_argument(
+                        "Bolt12 options can only be set on the bolt12 method".to_string(),
+                    ));
+                }
+                Some(cdk::nuts::nut04::MintMethodOptions::Bolt12 {
+                    description: options.description,
+                })
+            }
+            (None, None) => None,
+        };
 
         let settings = self
             .set_mint_method(
@@ -278,13 +294,17 @@ impl PaymentMethodService for MintRPCServer {
 
 impl From<MintMethodSettings> for crate::payment_method::UpdateMintMethodResponse {
     fn from(settings: MintMethodSettings) -> Self {
-        let options = settings.options.and_then(|options| match options {
-            cdk::nuts::nut04::MintMethodOptions::Bolt11 { description }
-            | cdk::nuts::nut04::MintMethodOptions::Bolt12 { description } => {
-                Some(crate::payment_method::Bolt11MintMethodOptions { description })
-            }
-            _ => None,
-        });
+        let (options, bolt12_options) = match settings.options {
+            Some(cdk::nuts::nut04::MintMethodOptions::Bolt11 { description }) => (
+                Some(crate::payment_method::Bolt11MintMethodOptions { description }),
+                None,
+            ),
+            Some(cdk::nuts::nut04::MintMethodOptions::Bolt12 { description }) => (
+                Some(crate::payment_method::Bolt11MintMethodOptions { description }),
+                Some(crate::payment_method::Bolt12MintMethodOptions { description }),
+            ),
+            _ => (None, None),
+        };
 
         Self {
             unit: settings.unit.to_string(),
@@ -293,6 +313,7 @@ impl From<MintMethodSettings> for crate::payment_method::UpdateMintMethodRespons
             max_amount: settings.max_amount.map(u64::from),
             options,
             method_name: settings.method_name,
+            bolt12_options,
         }
     }
 }
@@ -321,7 +342,7 @@ mod tests {
     use cdk_common::nut00::KnownMethod;
     use tonic::Code;
 
-    use super::super::test_utils::create_test_rpc_server;
+    use super::super::test_utils::{create_test_rpc_server, create_test_rpc_server_with_bolt12};
     use super::*;
 
     #[test]
@@ -345,23 +366,57 @@ mod tests {
             response.options,
             Some(crate::payment_method::Bolt11MintMethodOptions { description: true })
         );
+        assert_eq!(
+            response.bolt12_options,
+            Some(crate::payment_method::Bolt12MintMethodOptions { description: true })
+        );
         assert_eq!(response.method_name.as_deref(), Some("Bolt12"));
+    }
+
+    fn mint_method_request(
+        method: &str,
+        min_amount: Option<u64>,
+        max_amount: Option<u64>,
+        options: Option<bool>,
+        bolt12_options: Option<bool>,
+    ) -> Request<crate::payment_method::UpdateMintMethodRequest> {
+        Request::new(crate::payment_method::UpdateMintMethodRequest {
+            unit: "sat".to_owned(),
+            method: method.to_owned(),
+            min_amount,
+            max_amount,
+            options: options
+                .map(|description| crate::payment_method::Bolt11MintMethodOptions { description }),
+            method_name: None,
+            bolt12_options: bolt12_options
+                .map(|description| crate::payment_method::Bolt12MintMethodOptions { description }),
+        })
+    }
+
+    async fn stored_mint_settings(
+        server: &MintRPCServer,
+        method: KnownMethod,
+    ) -> MintMethodSettings {
+        server
+            .mint
+            .mint_info()
+            .await
+            .unwrap()
+            .nuts
+            .nut04
+            .get_settings(&CurrencyUnit::Sat, &PaymentMethod::Known(method))
+            .unwrap()
     }
 
     #[tokio::test]
     async fn test_payment_method_service_update_mint_method_keeps_omitted_settings() {
         let server = create_test_rpc_server().await;
 
+        // Flip BOLT11 description from the backend's initial `true` to `false`
+        // so the test proves the request options were actually applied.
         let response = PaymentMethodService::update_mint_method(
             &server,
-            Request::new(crate::payment_method::UpdateMintMethodRequest {
-                unit: "sat".to_owned(),
-                method: "bolt11".to_owned(),
-                min_amount: Some(1),
-                max_amount: Some(1_000),
-                options: Some(crate::payment_method::Bolt11MintMethodOptions { description: true }),
-                method_name: None,
-            }),
+            mint_method_request("bolt11", Some(1), Some(1_000), Some(false), None),
         )
         .await
         .unwrap()
@@ -373,19 +428,13 @@ mod tests {
         assert_eq!(response.max_amount, Some(1_000));
         assert_eq!(
             response.options,
-            Some(crate::payment_method::Bolt11MintMethodOptions { description: true })
+            Some(crate::payment_method::Bolt11MintMethodOptions { description: false })
         );
+        assert_eq!(response.bolt12_options, None);
 
         let response = PaymentMethodService::update_mint_method(
             &server,
-            Request::new(crate::payment_method::UpdateMintMethodRequest {
-                unit: "sat".to_owned(),
-                method: "bolt11".to_owned(),
-                min_amount: None,
-                max_amount: Some(5_000),
-                options: None,
-                method_name: None,
-            }),
+            mint_method_request("bolt11", None, Some(5_000), None, None),
         )
         .await
         .unwrap()
@@ -395,73 +444,158 @@ mod tests {
         assert_eq!(response.max_amount, Some(5_000));
         assert_eq!(
             response.options,
-            Some(crate::payment_method::Bolt11MintMethodOptions { description: true })
+            Some(crate::payment_method::Bolt11MintMethodOptions { description: false })
         );
+        assert_eq!(response.bolt12_options, None);
 
-        let settings = server
-            .mint
-            .mint_info()
-            .await
-            .unwrap()
-            .nuts
-            .nut04
-            .get_settings(
-                &CurrencyUnit::Sat,
-                &PaymentMethod::Known(KnownMethod::Bolt11),
-            )
-            .unwrap();
+        let settings = stored_mint_settings(&server, KnownMethod::Bolt11).await;
         assert_eq!(settings.min_amount, Some(Amount::from(1)));
         assert_eq!(settings.max_amount, Some(Amount::from(5_000)));
+        assert_eq!(
+            settings.options,
+            Some(cdk::nuts::nut04::MintMethodOptions::Bolt11 { description: false })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_payment_method_service_update_bolt12_description_and_preserves_omitted() {
+        let server = create_test_rpc_server_with_bolt12().await;
+
+        // Disable BOLT12 description
+        let response = PaymentMethodService::update_mint_method(
+            &server,
+            mint_method_request("bolt12", Some(10), Some(2_000), None, Some(false)),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+
+        assert_eq!(response.method, "bolt12");
+        assert_eq!(
+            response.bolt12_options,
+            Some(crate::payment_method::Bolt12MintMethodOptions { description: false })
+        );
+        assert_eq!(
+            response.options,
+            Some(crate::payment_method::Bolt11MintMethodOptions { description: false })
+        );
+        assert_eq!(
+            stored_mint_settings(&server, KnownMethod::Bolt12)
+                .await
+                .options,
+            Some(cdk::nuts::nut04::MintMethodOptions::Bolt12 { description: false })
+        );
+
+        // Omitted bolt12_options preserves description: false
+        let response = PaymentMethodService::update_mint_method(
+            &server,
+            mint_method_request("bolt12", None, Some(5_000), None, None),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+
+        assert_eq!(response.min_amount, Some(10));
+        assert_eq!(response.max_amount, Some(5_000));
+        assert_eq!(
+            response.bolt12_options,
+            Some(crate::payment_method::Bolt12MintMethodOptions { description: false })
+        );
+
+        // Re-enable BOLT12 description (case-insensitive method name)
+        let response = PaymentMethodService::update_mint_method(
+            &server,
+            mint_method_request("BOLT12", None, None, None, Some(true)),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+
+        assert_eq!(
+            response.bolt12_options,
+            Some(crate::payment_method::Bolt12MintMethodOptions { description: true })
+        );
+        assert_eq!(
+            stored_mint_settings(&server, KnownMethod::Bolt12)
+                .await
+                .options,
+            Some(cdk::nuts::nut04::MintMethodOptions::Bolt12 { description: true })
+        );
     }
 
     #[tokio::test]
     async fn test_payment_method_service_update_mint_method_rejects_unknown_pair() {
         let server = create_test_rpc_server().await;
 
-        let error = PaymentMethodService::update_mint_method(
-            &server,
-            Request::new(crate::payment_method::UpdateMintMethodRequest {
-                unit: "sat".to_owned(),
-                method: "bolt12".to_owned(),
-                min_amount: None,
-                max_amount: None,
-                options: None,
-                method_name: None,
-            }),
-        )
-        .await
-        .expect_err("method without a payment processor should be rejected");
+        for bolt12_options in [None, Some(true)] {
+            let error = PaymentMethodService::update_mint_method(
+                &server,
+                mint_method_request("bolt12", None, None, None, bolt12_options),
+            )
+            .await
+            .expect_err("method without a payment processor should be rejected");
 
-        // The message separates this from the options guard, which must not
-        // fire on a request that carries no options
-        assert_eq!(error.code(), Code::InvalidArgument);
-        assert_eq!(error.message(), "Unit payment method pair is not supported");
+            // The message separates this from the options guard, which must not
+            // fire on a request that carries no options.
+            assert_eq!(error.code(), Code::InvalidArgument);
+            assert_eq!(error.message(), "Unit payment method pair is not supported");
+        }
     }
 
     #[tokio::test]
     async fn test_payment_method_service_rejects_options_on_non_bolt11_method() {
-        let server = create_test_rpc_server().await;
+        let server = create_test_rpc_server_with_bolt12().await;
 
-        let error = PaymentMethodService::update_mint_method(
-            &server,
-            Request::new(crate::payment_method::UpdateMintMethodRequest {
-                unit: "sat".to_owned(),
-                method: "onchain".to_owned(),
-                min_amount: None,
-                max_amount: None,
-                options: Some(crate::payment_method::Bolt11MintMethodOptions { description: true }),
-                method_name: None,
-            }),
-        )
-        .await
-        .expect_err("bolt11 options on an onchain method should be rejected");
+        let invalid_mint_cases = [
+            (
+                "onchain",
+                Some(true),
+                None,
+                "Options can only be set on the bolt11 method",
+            ),
+            (
+                "bolt12",
+                Some(true),
+                None,
+                "Options can only be set on the bolt11 method",
+            ),
+            (
+                "bolt11",
+                None,
+                Some(true),
+                "Bolt12 options can only be set on the bolt12 method",
+            ),
+            (
+                "onchain",
+                None,
+                Some(true),
+                "Bolt12 options can only be set on the bolt12 method",
+            ),
+            (
+                "bolt11",
+                Some(true),
+                Some(true),
+                "Cannot set both options and bolt12_options",
+            ),
+            (
+                "bolt12",
+                Some(true),
+                Some(true),
+                "Cannot set both options and bolt12_options",
+            ),
+        ];
 
-        // The processor check also rejects this pair; the message shows the guard fired
-        assert_eq!(error.code(), Code::InvalidArgument);
-        assert_eq!(
-            error.message(),
-            "Options can only be set on the bolt11 method"
-        );
+        for (method, options, bolt12_options, expected_message) in invalid_mint_cases {
+            let error = PaymentMethodService::update_mint_method(
+                &server,
+                mint_method_request(method, None, None, options, bolt12_options),
+            )
+            .await
+            .expect_err("invalid option combination should be rejected");
+
+            assert_eq!(error.code(), Code::InvalidArgument);
+            assert_eq!(error.message(), expected_message);
+        }
 
         let error = PaymentMethodService::update_melt_method(
             &server,
