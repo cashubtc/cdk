@@ -536,7 +536,7 @@ impl<'a> MintSaga<'a, Initial> {
     ) -> Result<MintSaga<'a, Prepared>, Error> {
         let mut quote_info = self
             .wallet
-            .localstore
+            .store()
             .get_mint_quote(quote_id)
             .await?
             .ok_or(Error::UnknownQuote)?;
@@ -557,7 +557,7 @@ impl<'a> MintSaga<'a, Initial> {
 
             quote_info = self
                 .wallet
-                .localstore
+                .store()
                 .get_mint_quote(quote_id)
                 .await?
                 .ok_or(Error::UnknownQuote)?;
@@ -615,7 +615,7 @@ impl<'a> MintSaga<'a, Initial> {
         for quote_id in quote_ids {
             let quote = self
                 .wallet
-                .localstore
+                .store()
                 .get_mint_quote(quote_id)
                 .await?
                 .ok_or(Error::UnknownQuote)?;
@@ -649,7 +649,7 @@ impl<'a> MintSaga<'a, Initial> {
 
                 let refreshed = self
                     .wallet
-                    .localstore
+                    .store()
                     .get_mint_quote(&quote.id)
                     .await?
                     .ok_or(Error::UnknownQuote)?;

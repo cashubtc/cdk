@@ -698,14 +698,10 @@ impl Wallet {
     /// Returns mint quotes that are not expired and not yet issued.
     #[instrument(skip(self))]
     pub async fn get_active_mint_quotes(&self) -> Result<Vec<MintQuote>, Error> {
-        let mut mint_quotes = self.localstore.get_mint_quotes().await?;
+        let mut mint_quotes = self.store().get_mint_quotes().await?;
         let unix_time = unix_time();
-        mint_quotes.retain(|quote| {
-            quote.mint_url == self.mint_url
-                && quote.unit == self.unit
-                && quote.state != MintQuoteState::Issued
-                && quote.expiry > unix_time
-        });
+        mint_quotes
+            .retain(|quote| quote.state != MintQuoteState::Issued && quote.expiry > unix_time);
         Ok(mint_quotes)
     }
 
@@ -717,9 +713,7 @@ impl Wallet {
     /// checking with the mint if expired quotes can still be minted.
     #[instrument(skip(self))]
     pub async fn get_unissued_mint_quotes(&self) -> Result<Vec<MintQuote>, Error> {
-        let mut pending_quotes = self.localstore.get_unissued_mint_quotes().await?;
-        pending_quotes.retain(|quote| quote.mint_url == self.mint_url && quote.unit == self.unit);
-        Ok(pending_quotes)
+        self.store().get_unissued_mint_quotes().await
     }
 
     /// Mint

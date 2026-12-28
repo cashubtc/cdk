@@ -756,7 +756,7 @@ impl<'a> PreparedMelt<'a> {
         let wallet = saga.wallet;
         let metadata = self.metadata;
         let db_saga = wallet
-            .localstore
+            .store()
             .get_saga(&operation_id)
             .await?
             .ok_or(Error::Custom("Saga not found".to_string()))?;
@@ -1192,20 +1192,18 @@ impl Wallet {
     pub async fn finalize_pending_melts(&self) -> Result<Vec<FinalizedMelt>, Error> {
         use cdk_common::wallet::{MeltSagaState, WalletSagaState};
 
-        let sagas = self.localstore.get_incomplete_sagas().await?;
+        let sagas = self.store().get_incomplete_sagas().await?;
 
         // Filter to only melt sagas for this wallet in states that need checking
         let melt_sagas: Vec<_> = sagas
             .into_iter()
             .filter(|s| {
-                s.mint_url == self.mint_url
-                    && s.unit == self.unit
-                    && matches!(
-                        &s.state,
-                        WalletSagaState::Melt(
-                            MeltSagaState::MeltRequested | MeltSagaState::PaymentPending
-                        )
+                matches!(
+                    &s.state,
+                    WalletSagaState::Melt(
+                        MeltSagaState::MeltRequested | MeltSagaState::PaymentPending
                     )
+                )
             })
             .collect();
 
@@ -1489,7 +1487,7 @@ impl Wallet {
         operation_id: Uuid,
         original_err: Error,
     ) -> Result<FinalizedMelt, Error> {
-        let saga = match self.localstore.get_saga(&operation_id).await? {
+        let saga = match self.store().get_saga(&operation_id).await? {
             Some(saga) => saga,
             None => return Err(original_err),
         };
@@ -1571,23 +1569,22 @@ impl Wallet {
 
     /// Get all active melt quotes from the wallet
     pub async fn get_active_melt_quotes(&self) -> Result<Vec<MeltQuote>, Error> {
-        let quotes = self.localstore.get_melt_quotes().await?;
+        let quotes = self.store().get_melt_quotes().await?;
         Ok(quotes
             .into_iter()
             .filter(|q| {
-                q.unit == self.unit
-                    && (q.state == MeltQuoteState::Pending
-                        || (q.state == MeltQuoteState::Unpaid && q.expiry > unix_time()))
+                q.state == MeltQuoteState::Pending
+                    || (q.state == MeltQuoteState::Unpaid && q.expiry > unix_time())
             })
             .collect())
     }
 
     /// Get pending melt quotes
     pub async fn get_pending_melt_quotes(&self) -> Result<Vec<MeltQuote>, Error> {
-        let quotes = self.localstore.get_melt_quotes().await?;
+        let quotes = self.store().get_melt_quotes().await?;
         Ok(quotes
             .into_iter()
-            .filter(|q| q.unit == self.unit && q.state == MeltQuoteState::Pending)
+            .filter(|q| q.state == MeltQuoteState::Pending)
             .collect())
     }
 

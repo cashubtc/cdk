@@ -278,7 +278,7 @@ impl<'a> MeltSaga<'a, Initial> {
     async fn load_quote(&self, quote_id: &str) -> Result<MeltQuote, Error> {
         let quote_info = self
             .wallet
-            .localstore
+            .store()
             .get_melt_quote(quote_id)
             .await?
             .ok_or(Error::UnknownQuote)?;
