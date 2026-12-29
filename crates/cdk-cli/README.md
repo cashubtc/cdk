@@ -228,6 +228,9 @@ cdk-cli melt --mint-url http://127.0.0.1:8085 --invoice <bolt11_invoice>
 # Pay an amountless invoice non-interactively (amount in sats)
 cdk-cli melt --mint-url http://127.0.0.1:8085 --invoice <amountless_bolt11_invoice> --amount 1000
 
+# Custom method (omit --request to enter it interactively)
+cdk-cli --unit ora melt --method branch --request '<branch_request>'
+
 # Specify mint and payment method
 cdk-cli melt --mint-url http://127.0.0.1:8085 --method bolt11
 
@@ -245,6 +248,11 @@ cdk-cli melt --mpp --invoice <bolt11_invoice> \
   --mpp-split http://mint1.example.com=500 \
   --mpp-split http://mint2.example.com=700
 ```
+
+For custom methods, use a mint that advertises the method for the selected
+unit. Supply `--amount` in that unit if the method requires it. Use `--extra`
+for additional JSON fields, for example `--extra '{"reference":"order-42"}'`.
+The fields `method`, `request`, `unit`, and `amount` are reserved.
 
 ### Payment Requests
 
