@@ -132,9 +132,9 @@ mod tests {
         use std::sync::Arc;
 
         use cdk_common::database::MintDatabase;
-        use cdk_sql_common::pool::Pool;
+        use cdk_sql_common::database::SqlBackend;
         use cdk_sql_common::stmt::{query, Column};
-        use cdk_sqlite::{MintSqliteDatabase, SqliteConnectionManager};
+        use cdk_sqlite::{MintSqliteDatabase, SqliteBackend, SqliteConfig};
 
         use crate::mint::MintBuilder;
 
@@ -142,9 +142,10 @@ mod tests {
             "cdk-accounting-worker-{}.sqlite",
             uuid::Uuid::new_v4()
         ));
-        let db = Arc::new(MintSqliteDatabase::new(path.clone()).await.unwrap());
-        let pool = Pool::<SqliteConnectionManager>::new(path.clone().into());
-        let conn = pool.get().await.unwrap();
+        let config = SqliteConfig::file(&path).unwrap();
+        let db = Arc::new(MintSqliteDatabase::new(config.clone()).await.unwrap());
+        let backend = SqliteBackend::new(config).unwrap();
+        let conn = backend.acquire().await.unwrap();
         let mint = MintBuilder::new(db.clone())
             .with_keyset_accounting(KeysetAccountingConfig {
                 interval: Duration::from_secs(60),
@@ -155,14 +156,14 @@ mod tests {
             .unwrap();
         query("INSERT INTO keyset_accounting (event_id, keyset_id, total_issued)
             VALUES ('1', 'keyset', 1), ('2', 'keyset', 2), ('3', 'keyset', 4), ('4', 'keyset', 8), ('5', 'keyset', 16)")
-            .unwrap().execute(&*conn).await.unwrap();
+            .unwrap().execute(&conn).await.unwrap();
         mint.start().await.unwrap();
         for expected in [31, 70] {
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     if query("SELECT total_issued FROM keyset_amounts WHERE keyset_id = 'keyset'")
                         .unwrap()
-                        .pluck(&*conn)
+                        .pluck(&conn)
                         .await
                         .unwrap()
                         == Some(Column::Integer(expected))
@@ -177,7 +178,7 @@ mod tests {
             assert_eq!(
                 query("SELECT COUNT(*) FROM keyset_accounting")
                     .unwrap()
-                    .pluck(&*conn)
+                    .pluck(&conn)
                     .await
                     .unwrap(),
                 Some(Column::Integer(0))
@@ -185,7 +186,7 @@ mod tests {
             // The worker has finished its initial pass. Commit more than one
             // batch before stopping, while its next timer is still far away.
             query("INSERT INTO keyset_accounting (event_id, keyset_id, total_issued) VALUES ('7', 'keyset', 1), ('8', 'keyset', 2), ('9', 'keyset', 4)")
-                .unwrap().execute(&*conn).await.unwrap();
+                .unwrap().execute(&conn).await.unwrap();
             tokio::time::timeout(Duration::from_secs(5), mint.stop())
                 .await
                 .unwrap()
@@ -193,7 +194,7 @@ mod tests {
             assert_eq!(
                 query("SELECT COUNT(*) FROM keyset_accounting")
                     .unwrap()
-                    .pluck(&*conn)
+                    .pluck(&conn)
                     .await
                     .unwrap(),
                 Some(Column::Integer(0))
@@ -201,19 +202,19 @@ mod tests {
             assert_eq!(
                 query("SELECT total_issued FROM keyset_amounts WHERE keyset_id = 'keyset'")
                     .unwrap()
-                    .pluck(&*conn)
+                    .pluck(&conn)
                     .await
                     .unwrap(),
                 Some(Column::Integer(expected + 7))
             );
             if expected == 31 {
-                query("INSERT INTO keyset_accounting (event_id, keyset_id, total_issued) VALUES ('6', 'keyset', 32)").unwrap().execute(&*conn).await.unwrap();
+                query("INSERT INTO keyset_accounting (event_id, keyset_id, total_issued) VALUES ('6', 'keyset', 32)").unwrap().execute(&conn).await.unwrap();
                 mint.start().await.unwrap();
             }
         }
         db.close().await.unwrap();
         drop(conn);
-        pool.close().await.unwrap();
+        backend.close().await.unwrap();
         std::fs::remove_file(path).unwrap();
     }
 
@@ -276,9 +277,9 @@ mod tests {
         use std::sync::Arc;
 
         use cdk_common::database::MintDatabase;
-        use cdk_sql_common::pool::Pool;
+        use cdk_sql_common::database::SqlBackend;
         use cdk_sql_common::stmt::{query, Column};
-        use cdk_sqlite::{MintSqliteDatabase, SqliteConnectionManager};
+        use cdk_sqlite::{MintSqliteDatabase, SqliteBackend, SqliteConfig};
 
         use crate::mint::MintBuilder;
 
@@ -286,9 +287,10 @@ mod tests {
             "cdk-accounting-stuck-op-{}.sqlite",
             uuid::Uuid::new_v4()
         ));
-        let db = Arc::new(MintSqliteDatabase::new(path.clone()).await.unwrap());
-        let pool = Pool::<SqliteConnectionManager>::new(path.clone().into());
-        let conn = pool.get().await.unwrap();
+        let config = SqliteConfig::file(&path).unwrap();
+        let db = Arc::new(MintSqliteDatabase::new(config.clone()).await.unwrap());
+        let backend = SqliteBackend::new(config).unwrap();
+        let conn = backend.acquire().await.unwrap();
         let mint = MintBuilder::new(db.clone())
             .with_keyset_accounting(KeysetAccountingConfig {
                 interval: Duration::from_secs(60),
@@ -302,7 +304,7 @@ mod tests {
         tokio::task::yield_now().await;
         query("INSERT INTO keyset_accounting (event_id, keyset_id, total_issued) VALUES ('1', 'keyset', 5)")
             .unwrap()
-            .execute(&*conn)
+            .execute(&conn)
             .await
             .unwrap();
 
@@ -312,7 +314,7 @@ mod tests {
         assert_eq!(
             query("SELECT COUNT(*) FROM keyset_accounting")
                 .unwrap()
-                .pluck(&*conn)
+                .pluck(&conn)
                 .await
                 .unwrap(),
             Some(Column::Integer(1)),
@@ -325,7 +327,7 @@ mod tests {
         assert_eq!(
             query("SELECT COUNT(*) FROM keyset_accounting")
                 .unwrap()
-                .pluck(&*conn)
+                .pluck(&conn)
                 .await
                 .unwrap(),
             Some(Column::Integer(0)),
@@ -334,7 +336,7 @@ mod tests {
 
         db.close().await.unwrap();
         drop(conn);
-        pool.close().await.unwrap();
+        backend.close().await.unwrap();
         std::fs::remove_file(path).unwrap();
     }
 }

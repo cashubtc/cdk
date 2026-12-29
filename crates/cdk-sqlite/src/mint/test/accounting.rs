@@ -1,36 +1,41 @@
 //! SQLite accounting upgrade, restart and atomicity coverage.
 
+use std::path::Path;
 use std::str::FromStr;
 
 use cdk_common::database::{MintDatabase, MintSignaturesDatabase};
 use cdk_common::{Amount, BlindSignature, Id, SecretKey};
-use cdk_sql_common::pool::Pool;
+use cdk_sql_common::database::SqlBackend;
 use cdk_sql_common::stmt::{query, Column};
 
 use super::MintSqliteDatabase;
-use crate::common::{Config, SqliteConnectionManager};
+use crate::{SqliteBackend, SqliteConfig};
+
+fn test_config(path: &Path) -> SqliteConfig {
+    let config = SqliteConfig::file(path).expect("valid path");
+    #[cfg(feature = "sqlcipher")]
+    let config = config.with_password("test".parse().expect("non-empty key"));
+    config
+}
 
 #[tokio::test]
 async fn accounting_upgrade_restart_and_overflow_retry() {
     let path = std::env::temp_dir().join(format!("cdk-accounting-{}.sqlite", uuid::Uuid::new_v4()));
-    #[cfg(not(feature = "sqlcipher"))]
-    let config: Config = (&path).into();
-    #[cfg(feature = "sqlcipher")]
-    let config: Config = (path.clone(), "test".parse().expect("non-empty key")).into();
+    let config = test_config(&path);
     let db = MintSqliteDatabase::new(config.clone()).await.unwrap();
-    let pool = Pool::<SqliteConnectionManager>::new(config.clone());
-    let conn = pool.get().await.unwrap();
+    let backend = SqliteBackend::new(config.clone()).unwrap();
+    let conn = backend.acquire().await.unwrap();
     query(
         "DROP VIEW keyset_accounting_totals; DROP TABLE keyset_accounting;
         INSERT INTO keyset_amounts (keyset_id, total_issued, total_redeemed, fee_collected)
         VALUES ('00916bbf7ef91a36', 1099511627776, 100, 3)",
     )
     .unwrap()
-    .batch(&*conn)
+    .batch(&conn)
     .await
     .unwrap();
     query(include_str!("../../../../cdk-sql-common/src/mint/migrations/sqlite/20261118000000_add_keyset_accounting.sql"))
-        .unwrap().batch(&*conn).await.unwrap();
+        .unwrap().batch(&conn).await.unwrap();
     let id = Id::from_str("00916bbf7ef91a36").unwrap();
     let mut tx = db.begin_transaction().await.unwrap();
     tx.add_blind_signatures(
@@ -56,7 +61,7 @@ async fn accounting_upgrade_restart_and_overflow_retry() {
     assert_eq!(
         query("SELECT fee_collected FROM keyset_accounting_totals")
             .unwrap()
-            .pluck(&*conn)
+            .pluck(&conn)
             .await
             .unwrap(),
         Some(Column::Integer(3))
@@ -64,13 +69,13 @@ async fn accounting_upgrade_restart_and_overflow_retry() {
 
     query("INSERT INTO keyset_amounts (keyset_id, total_issued) VALUES ('a', 10), ('z', 9223372036854775807);
         INSERT INTO keyset_accounting (event_id, keyset_id, total_issued) VALUES ('0', 'z', 1), ('a', 'a', 1)")
-        .unwrap().batch(&*conn).await.unwrap();
+        .unwrap().batch(&conn).await.unwrap();
     // An overflowing keyset with an earlier event_id must not block healthy keysets, even at batch_size = 1.
     assert_eq!(db.flush_keyset_accounting(1).await.unwrap(), 1);
     assert_eq!(
         query("SELECT total_issued FROM keyset_amounts WHERE keyset_id = 'a'")
             .unwrap()
-            .pluck(&*conn)
+            .pluck(&conn)
             .await
             .unwrap(),
         Some(Column::Integer(11))
@@ -78,7 +83,7 @@ async fn accounting_upgrade_restart_and_overflow_retry() {
     assert_eq!(
         query("SELECT COUNT(*) FROM keyset_accounting")
             .unwrap()
-            .pluck(&*conn)
+            .pluck(&conn)
             .await
             .unwrap(),
         Some(Column::Integer(1))
@@ -90,12 +95,12 @@ async fn accounting_upgrade_restart_and_overflow_retry() {
     query("UPDATE keyset_amounts SET total_issued = 9223372036854775802 WHERE keyset_id = 'z';
         DELETE FROM keyset_accounting WHERE event_id = '0';
         INSERT INTO keyset_accounting (event_id, keyset_id, total_issued) VALUES ('1', 'z', 3), ('2', 'z', 4), ('3', 'a', 2)")
-        .unwrap().batch(&*conn).await.unwrap();
+        .unwrap().batch(&conn).await.unwrap();
     assert_eq!(db.flush_keyset_accounting(10).await.unwrap(), 2);
     assert_eq!(
         query("SELECT total_issued FROM keyset_amounts WHERE keyset_id = 'a'")
             .unwrap()
-            .pluck(&*conn)
+            .pluck(&conn)
             .await
             .unwrap(),
         Some(Column::Integer(13))
@@ -103,7 +108,7 @@ async fn accounting_upgrade_restart_and_overflow_retry() {
     assert_eq!(
         query("SELECT total_issued FROM keyset_amounts WHERE keyset_id = 'z'")
             .unwrap()
-            .pluck(&*conn)
+            .pluck(&conn)
             .await
             .unwrap(),
         Some(Column::Integer(9_223_372_036_854_775_805))
@@ -111,7 +116,7 @@ async fn accounting_upgrade_restart_and_overflow_retry() {
     assert_eq!(
         query("SELECT COUNT(*) FROM keyset_accounting")
             .unwrap()
-            .pluck(&*conn)
+            .pluck(&conn)
             .await
             .unwrap(),
         Some(Column::Integer(1))
@@ -121,14 +126,14 @@ async fn accounting_upgrade_restart_and_overflow_retry() {
     // Once headroom is restored, the retained event flushes cleanly.
     query("UPDATE keyset_amounts SET total_issued = 0 WHERE keyset_id = 'z'")
         .unwrap()
-        .execute(&*conn)
+        .execute(&conn)
         .await
         .unwrap();
     assert_eq!(db.flush_keyset_accounting(10).await.unwrap(), 1);
     assert_eq!(
         query("SELECT total_issued FROM keyset_amounts WHERE keyset_id = 'z'")
             .unwrap()
-            .pluck(&*conn)
+            .pluck(&conn)
             .await
             .unwrap(),
         Some(Column::Integer(4))
@@ -136,7 +141,7 @@ async fn accounting_upgrade_restart_and_overflow_retry() {
     assert!(db.flush_keyset_accounting(0).await.is_err());
     db.close().await.unwrap();
     drop(conn);
-    pool.close().await.unwrap();
+    backend.close().await.unwrap();
     std::fs::remove_file(path).unwrap();
 }
 
@@ -150,10 +155,7 @@ async fn spent_proof_accounting_rejects_overflow_without_float_promotion() {
         "cdk-accounting-proof-overflow-{}.sqlite",
         uuid::Uuid::new_v4()
     ));
-    #[cfg(not(feature = "sqlcipher"))]
-    let config: Config = (&path).into();
-    #[cfg(feature = "sqlcipher")]
-    let config: Config = (path.clone(), "test".parse().expect("non-empty key")).into();
+    let config = test_config(&path);
     let db = MintSqliteDatabase::new(config).await.unwrap();
     let id = Id::from_str("00916bbf7ef91a36").unwrap();
     let proofs = vec![
@@ -198,13 +200,10 @@ async fn accounting_batch_exceeds_sqlite_parameter_limit() {
         "cdk-accounting-large-batch-{}.sqlite",
         uuid::Uuid::new_v4()
     ));
-    #[cfg(not(feature = "sqlcipher"))]
-    let config: Config = (&path).into();
-    #[cfg(feature = "sqlcipher")]
-    let config: Config = (path.clone(), "test".parse().expect("non-empty key")).into();
+    let config = test_config(&path);
     let db = MintSqliteDatabase::new(config.clone()).await.unwrap();
-    let pool = Pool::<SqliteConnectionManager>::new(config);
-    let conn = pool.get().await.unwrap();
+    let backend = SqliteBackend::new(config).unwrap();
+    let conn = backend.acquire().await.unwrap();
     query(
         "WITH RECURSIVE events(n) AS (
         SELECT 1 UNION ALL SELECT n + 1 FROM events WHERE n < :events
@@ -213,7 +212,7 @@ async fn accounting_batch_exceeds_sqlite_parameter_limit() {
     )
     .unwrap()
     .bind("events", i64::try_from(EVENTS).unwrap())
-    .execute(&*conn)
+    .execute(&conn)
     .await
     .unwrap();
 
@@ -223,7 +222,7 @@ async fn accounting_batch_exceeds_sqlite_parameter_limit() {
         WHEN OLD.event_id = '999' BEGIN SELECT RAISE(ABORT, 'accounting deletion failed'); END",
     )
     .unwrap()
-    .batch(&*conn)
+    .batch(&conn)
     .await
     .unwrap();
     let error = db
@@ -234,13 +233,13 @@ async fn accounting_batch_exceeds_sqlite_parameter_limit() {
     // This write waits for rollback of every earlier delete and totals update.
     query("DROP TRIGGER reject_accounting_delete")
         .unwrap()
-        .execute(&*conn)
+        .execute(&conn)
         .await
         .unwrap();
     assert_eq!(
         query("SELECT COUNT(*) FROM keyset_accounting")
             .unwrap()
-            .pluck(&*conn)
+            .pluck(&conn)
             .await
             .unwrap(),
         Some(Column::Integer(EVENTS as i64))
@@ -248,7 +247,7 @@ async fn accounting_batch_exceeds_sqlite_parameter_limit() {
     assert_eq!(
         query("SELECT COUNT(*) FROM keyset_amounts")
             .unwrap()
-            .pluck(&*conn)
+            .pluck(&conn)
             .await
             .unwrap(),
         Some(Column::Integer(0))
@@ -258,7 +257,7 @@ async fn accounting_batch_exceeds_sqlite_parameter_limit() {
     assert_eq!(
         query("SELECT COUNT(*) FROM keyset_accounting")
             .unwrap()
-            .pluck(&*conn)
+            .pluck(&conn)
             .await
             .unwrap(),
         Some(Column::Integer(0))
@@ -271,7 +270,7 @@ async fn accounting_batch_exceeds_sqlite_parameter_limit() {
 
     db.close().await.unwrap();
     drop(conn);
-    pool.close().await.unwrap();
+    backend.close().await.unwrap();
     std::fs::remove_file(path).unwrap();
 }
 
@@ -283,13 +282,10 @@ async fn overflowing_keyset_does_not_fail_totals_reads_for_healthy_keysets() {
         "cdk-accounting-overflow-read-{}.sqlite",
         uuid::Uuid::new_v4()
     ));
-    #[cfg(not(feature = "sqlcipher"))]
-    let config: Config = (&path).into();
-    #[cfg(feature = "sqlcipher")]
-    let config: Config = (path.clone(), "test".parse().expect("non-empty key")).into();
+    let config = test_config(&path);
     let db = MintSqliteDatabase::new(config.clone()).await.unwrap();
-    let pool = Pool::<SqliteConnectionManager>::new(config);
-    let conn = pool.get().await.unwrap();
+    let backend = SqliteBackend::new(config).unwrap();
+    let conn = backend.acquire().await.unwrap();
 
     let healthy = Id::from_str("00916bbf7ef91a36").unwrap();
     let over_i64 = Id::from_str("00916bbf7ef91a37").unwrap();
@@ -306,7 +302,7 @@ async fn overflowing_keyset_does_not_fail_totals_reads_for_healthy_keysets() {
             ('e4', '00916bbf7ef91a38', 9223372036854775807, 0, 0);",
     )
     .unwrap()
-    .batch(&*conn)
+    .batch(&conn)
     .await
     .unwrap();
 
@@ -317,7 +313,7 @@ async fn overflowing_keyset_does_not_fail_totals_reads_for_healthy_keysets() {
          ORDER BY keyset_id",
     )
     .unwrap()
-    .fetch_all(&*conn)
+    .fetch_all(&conn)
     .await
     .unwrap();
     assert_eq!(rows.len(), 3);
@@ -366,7 +362,7 @@ async fn overflowing_keyset_does_not_fail_totals_reads_for_healthy_keysets() {
 
     db.close().await.unwrap();
     drop(conn);
-    pool.close().await.unwrap();
+    backend.close().await.unwrap();
     std::fs::remove_file(path).unwrap();
 }
 
@@ -378,17 +374,14 @@ async fn idle_sqlite_flush_does_not_take_write_lock() {
         "cdk-accounting-idle-lock-{}.sqlite",
         uuid::Uuid::new_v4()
     ));
-    #[cfg(not(feature = "sqlcipher"))]
-    let config: Config = (&path).into();
-    #[cfg(feature = "sqlcipher")]
-    let config: Config = (path.clone(), "test".parse().expect("non-empty key")).into();
+    let config = test_config(&path);
     let db = MintSqliteDatabase::new(config.clone()).await.unwrap();
-    let pool = Pool::<SqliteConnectionManager>::new(config);
-    let holder = pool.get().await.unwrap();
+    let backend = SqliteBackend::new(config).unwrap();
+    let holder = backend.acquire().await.unwrap();
 
     query("BEGIN IMMEDIATE")
         .unwrap()
-        .execute(&*holder)
+        .execute(&holder)
         .await
         .unwrap();
     let flushed = tokio::time::timeout(Duration::from_secs(1), db.flush_keyset_accounting(10))
@@ -396,10 +389,10 @@ async fn idle_sqlite_flush_does_not_take_write_lock() {
         .expect("idle flush must not wait for SQLite write lock")
         .unwrap();
     assert_eq!(flushed, 0);
-    query("ROLLBACK").unwrap().execute(&*holder).await.unwrap();
+    query("ROLLBACK").unwrap().execute(&holder).await.unwrap();
 
     db.close().await.unwrap();
     drop(holder);
-    pool.close().await.unwrap();
+    backend.close().await.unwrap();
     std::fs::remove_file(path).unwrap();
 }
