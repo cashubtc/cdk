@@ -18,7 +18,7 @@ use crate::{
     unpack_into,
 };
 
-pub(crate) fn sql_row_to_keyset_info(row: Vec<Column>) -> Result<MintKeySetInfo, Error> {
+fn sql_row_to_keyset_info(row: Vec<Column>) -> Result<MintKeySetInfo, Error> {
     unpack_into!(
         let (
             id,
