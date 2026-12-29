@@ -398,10 +398,7 @@ impl Wallet {
             .lock()
             .await;
 
-        let metadata = self
-            .metadata_cache
-            .load(&self.localstore, &self.client)
-            .await?;
+        let metadata = self.metadata_cache.load_cached(&self.localstore).await?;
         if Instant::now() < *cooldown_until || !self.token_has_unknown_keyset(token, &metadata) {
             return Ok(metadata);
         }
@@ -1583,6 +1580,21 @@ mod tests {
                 "mint_down: {mint_down}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn unknown_keyset_refreshes_once_when_saved_keysets_are_expired() {
+        let RotatedMint {
+            wallet,
+            mock,
+            keyset_b,
+            ..
+        } = wallet_before_keyset_rotation(nut02::KeySetVersion::Version01, CurrencyUnit::Sat).await;
+        wallet.set_metadata_cache_ttl(Some(Duration::ZERO));
+        mock.set_keysets_unavailable(true);
+
+        assert!(wallet.token_proofs(&token_on(keyset_b)).await.is_err());
+        assert_eq!(mock.keyset_list_requests.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
