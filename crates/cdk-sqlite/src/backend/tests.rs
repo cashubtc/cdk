@@ -4,12 +4,15 @@ use std::sync::{mpsc, Arc};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use cdk_sql_common::database::{DatabaseExecutor, SqlBackend};
+use cdk_common::database::Error;
+use cdk_sql_common::database::{DatabaseExecutor, SqlBackend, SqlConnection, SqlTransaction};
 use cdk_sql_common::stmt::query;
+use cdk_sql_common::value::Value;
 use tokio::runtime::Builder;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
+use crate::test_utils::TestTempDir;
 use crate::{SqliteBackend, SqliteConfig};
 
 fn without_runtime<F>(future: F) -> F::Output
@@ -97,8 +100,111 @@ fn statement_without_runtime_returns_error_and_keeps_connection_usable() {
         runtime
             .block_on(conn.pluck(query("SELECT 1").unwrap()))
             .unwrap(),
-        Some(cdk_sql_common::value::Value::Integer(1))
+        Some(Value::Integer(1))
     );
+}
+
+#[test]
+fn transaction_without_runtime_returns_error_and_keeps_connection_usable() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let backend = SqliteBackend::new(SqliteConfig::memory()).unwrap();
+    let conn = runtime.block_on(backend.acquire()).unwrap();
+
+    let error = without_runtime(conn.begin_transaction()).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::Internal(ref message)
+                if message == "SQLite operations require a Tokio runtime"
+        ),
+        "unexpected error: {error}"
+    );
+
+    runtime.block_on(async {
+        let tx = backend.begin_transaction().await.unwrap();
+        assert_eq!(
+            tx.pluck(query("SELECT 1").unwrap()).await.unwrap(),
+            Some(Value::Integer(1))
+        );
+        tx.commit().await.unwrap();
+        backend.close().await.unwrap();
+    });
+
+    // Also verify the contended path checks for a runtime before touching
+    // Tokio's timer.
+    let dir = TestTempDir::new("cdk-sqlite-no-runtime");
+    let file_backend =
+        SqliteBackend::new(SqliteConfig::file(dir.path().join("tx.sqlite")).expect("valid path"))
+            .unwrap();
+    let (held_tx, second) = runtime.block_on(async {
+        let held_tx = file_backend.begin_transaction().await.unwrap();
+        let second = file_backend.acquire().await.unwrap();
+        (held_tx, second)
+    });
+
+    let error = without_runtime(second.begin_transaction()).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::Internal(ref message)
+                if message == "SQLite operations require a Tokio runtime"
+        ),
+        "unexpected error: {error}"
+    );
+
+    runtime.block_on(async {
+        held_tx.commit().await.unwrap();
+        file_backend
+            .begin_transaction()
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        file_backend.close().await.unwrap();
+    });
+}
+
+#[test]
+fn uncontended_transaction_succeeds_without_tokio_time_driver() {
+    let dir = TestTempDir::new("cdk-sqlite-no-timer");
+    let timed_runtime = Builder::new_current_thread().enable_time().build().unwrap();
+    let backend = SqliteBackend::new(
+        SqliteConfig::file(dir.path().join("no-timer.sqlite")).expect("valid path"),
+    )
+    .unwrap();
+    let conn = timed_runtime.block_on(async {
+        let conn = backend.acquire().await.unwrap();
+        conn.batch(query("CREATE TABLE test (id INTEGER PRIMARY KEY)").unwrap())
+            .await
+            .unwrap();
+        conn
+    });
+
+    // Acquiring from Deadpool requires the time driver, but starting and
+    // committing an uncontended transaction on an already-acquired connection
+    // must take the `try_lock_owned` fast path without constructing a timer.
+    let timerless_runtime = Builder::new_current_thread().build().unwrap();
+    timerless_runtime.block_on(async {
+        let tx = conn.begin_transaction().await.unwrap();
+        tx.execute(query("INSERT INTO test VALUES (1)").unwrap())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    });
+    drop(timerless_runtime);
+
+    timed_runtime.block_on(async {
+        let conn = backend.acquire().await.unwrap();
+        assert_eq!(
+            conn.pluck(query("SELECT COUNT(*) FROM test").unwrap())
+                .await
+                .unwrap(),
+            Some(Value::Integer(1))
+        );
+        drop(conn);
+        backend.close().await.unwrap();
+    });
 }
 
 #[test]

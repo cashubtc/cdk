@@ -7,7 +7,7 @@ use std::time::Duration;
 use deadpool::managed::{self, Metrics, RecycleError, RecycleResult};
 use sqlite_thin::{ffi, Connection, OptionalExtension, SqliteError};
 use tokio::runtime::Handle;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, OwnedMutexGuard, Semaphore};
 
 use crate::common::{cant_open, open_file, DatabaseFile, Location, SqliteConfig};
 use crate::sqlcipher_key::SqlcipherKey;
@@ -91,7 +91,11 @@ impl Drop for OpenGuard {
 #[derive(Debug)]
 struct Closer {
     conn: Arc<Mutex<Option<Connection>>>,
-    // Dropped after `Drop::drop` has closed the connection.
+    // Dropped after `Drop::drop` closes the connection, so the next pooled
+    // writer waits until SQLite has rolled back and released its write lock.
+    write_guard: Option<OwnedMutexGuard<()>>,
+    // Dropped after `Drop::drop` has closed the connection and released any
+    // held write guard.
     open: OpenGuard,
 }
 
@@ -165,6 +169,15 @@ impl SqliteHandle {
     fn is_poisoned(&self) -> bool {
         self.conn().is_poisoned()
     }
+
+    /// Close this handle, holding `write_guard` until the physical SQLite
+    /// connection has closed and released its write lock.
+    pub(crate) fn close_with_write_guard(mut self, write_guard: Option<OwnedMutexGuard<()>>) {
+        if let Some(closer) = self.closer.as_mut() {
+            closer.write_guard = write_guard;
+        }
+        drop(self);
+    }
 }
 
 impl Drop for SqliteHandle {
@@ -216,6 +229,19 @@ impl Manager {
     pub(crate) async fn wait_closed(&self) {
         self.open.wait_closed().await;
     }
+
+    #[cfg(test)]
+    pub(crate) fn lock_closing(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.open
+            .closing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_count(&self) -> usize {
+        *self.open.count()
+    }
 }
 
 fn configure_connection(
@@ -262,6 +288,7 @@ fn open_connection(
     // `OpenConnections::closing` instead of racing `backend.close()`.
     let closer = Closer {
         conn: Arc::new(Mutex::new(Some(conn))),
+        write_guard: None,
         open,
     };
     {
