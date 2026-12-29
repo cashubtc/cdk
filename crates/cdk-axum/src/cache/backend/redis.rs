@@ -6,14 +6,15 @@ use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
-use crate::cache::{HttpCacheKey, HttpCacheStorage};
+use crate::cache::{CacheLookup, HttpCacheKey, HttpCacheStorage};
 
 /// Upper bound on one cache call, reconnection included.
 ///
 /// The clients' response timeout covers a single attempt. After a dropped
 /// connection, calls wait on the client's reconnection with backoff, which can
-/// take minutes. A lookup that times out counts as a miss. A write that times
-/// out is retried in the background, because its request has already committed.
+/// take minutes. A lookup that times out is [`CacheLookup::Unavailable`]. A
+/// write that times out is retried in the background, because its request has
+/// already committed.
 const REDIS_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Pause between attempts to write a response Redis did not take.
@@ -179,14 +180,21 @@ impl HttpCacheStorage for HttpCacheRedis {
     }
 
     async fn get(&self, key: &HttpCacheKey) -> Option<Vec<u8>> {
+        match self.lookup(key).await {
+            CacheLookup::Hit(value) => Some(value),
+            CacheLookup::Miss | CacheLookup::Unavailable => None,
+        }
+    }
+
+    async fn lookup(&self, key: &HttpCacheKey) -> CacheLookup {
         if let Some(value) = self.pending.get(key) {
-            return Some(value);
+            return CacheLookup::Hit(value);
         }
 
         let mut db_key = self.prefix.clone().unwrap_or_default();
         db_key.extend(&**key);
 
-        let result = match &self.client {
+        let result: Result<redis::RedisResult<Option<Vec<u8>>>, _> = match &self.client {
             RedisClient::Single(conn) => {
                 tokio::time::timeout(REDIS_CALL_TIMEOUT, conn.clone().get(db_key)).await
             }
@@ -195,14 +203,15 @@ impl HttpCacheStorage for HttpCacheRedis {
             }
         };
         match result {
-            Ok(Ok(value)) => value,
+            Ok(Ok(Some(value))) => CacheLookup::Hit(value),
+            Ok(Ok(None)) => CacheLookup::Miss,
             Ok(Err(err)) => {
                 tracing::error!("Failed to get value from redis: {}", err);
-                None
+                CacheLookup::Unavailable
             }
             Err(_) => {
                 tracing::error!("Timed out getting value from redis");
-                None
+                CacheLookup::Unavailable
             }
         }
     }

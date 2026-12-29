@@ -23,6 +23,17 @@ mod config;
 pub use self::backend::*;
 pub use self::config::{Backend, Config};
 
+/// Result of a cache lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheLookup {
+    /// The cache holds a response.
+    Hit(Vec<u8>),
+    /// The cache holds no response.
+    Miss,
+    /// The cache did not answer, so it may still hold a response.
+    Unavailable,
+}
+
 #[async_trait::async_trait]
 /// Cache storage for the HTTP cache.
 pub trait HttpCacheStorage {
@@ -31,6 +42,15 @@ pub trait HttpCacheStorage {
 
     /// Get a value from the cache.
     async fn get(&self, key: &HttpCacheKey) -> Option<Vec<u8>>;
+
+    /// Get a value from the cache, telling a miss from a cache that did not
+    /// answer. Storage that can be unreachable should override this.
+    async fn lookup(&self, key: &HttpCacheKey) -> CacheLookup {
+        match self.get(key).await {
+            Some(value) => CacheLookup::Hit(value),
+            None => CacheLookup::Miss,
+        }
+    }
 
     /// Set a value in the cache.
     async fn set(&self, key: HttpCacheKey, value: Vec<u8>);
@@ -294,6 +314,12 @@ impl HttpCache {
         self.storage.get(key).await
     }
 
+    /// Look up raw serialized bytes, telling a miss from a cache that did not
+    /// answer.
+    pub async fn lookup_raw(self: &Arc<Self>, key: &HttpCacheKey) -> CacheLookup {
+        self.storage.lookup(key).await
+    }
+
     /// Store pre-serialized bytes directly in the cache without re-serializing.
     pub async fn set_raw(self: &Arc<Self>, key: HttpCacheKey, bytes: Vec<u8>) {
         self.storage.set(key, bytes).await;
@@ -330,7 +356,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::config::{Backend, Config};
-    use super::{HttpCache, RedisConfig};
+    use super::{CacheLookup, HttpCache, RedisConfig};
 
     #[tokio::test]
     async fn redis_single_node_set_get_roundtrip() {
@@ -487,5 +513,35 @@ mod tests {
         .await
         .expect("the response reaches Redis after the outage");
         assert_eq!(replayed, b"committed");
+    }
+
+    /// A stored response must not look like a miss while Redis is down.
+    #[tokio::test]
+    async fn redis_outage_is_not_a_cache_miss() {
+        let (url, down) = interruptible_redis().await;
+        let cache = single_node_cache(url).await;
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time since the epoch")
+            .as_nanos()
+            .to_string();
+        let key = cache.calculate_key(&unique).expect("key");
+        assert_eq!(cache.lookup_raw(&key).await, CacheLookup::Miss);
+
+        cache.set_raw(key.clone(), b"committed".to_vec()).await;
+        let hit = CacheLookup::Hit(b"committed".to_vec());
+        assert_eq!(cache.lookup_raw(&key).await, hit);
+
+        down.send_replace(true);
+        assert_eq!(cache.lookup_raw(&key).await, CacheLookup::Unavailable);
+
+        down.send_replace(false);
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while cache.lookup_raw(&key).await != hit {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the response is served again after the outage");
     }
 }
