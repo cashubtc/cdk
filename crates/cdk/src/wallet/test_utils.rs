@@ -1130,6 +1130,8 @@ impl MintConnector for MockMintConnector {
 
     async fn get_mint_keysets(&self) -> Result<KeysetResponse, Error> {
         self.keyset_list_requests.fetch_add(1, Ordering::Relaxed);
+        // Let other tasks run mid-request, as a real request does
+        tokio::task::yield_now().await;
         self.check_keysets_available()?;
         let keysets = self.keysets.lock().unwrap();
 

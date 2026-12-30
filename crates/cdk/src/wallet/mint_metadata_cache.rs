@@ -475,6 +475,10 @@ pub struct MintMetadataCache {
     /// Mutex to ensure only one fetch operation runs at a time
     /// Other callers wait for the lock, then re-read the updated cache
     fetch_lock: Arc<Mutex<()>>,
+
+    /// Until then, tokens with unknown keysets do not trigger a fetch.
+    /// Locked during such a fetch, so that other tokens wait for its result.
+    pub(super) unknown_keyset_cooldown_until: Arc<Mutex<Instant>>,
 }
 
 impl std::fmt::Debug for MintMetadataCache {
@@ -545,6 +549,7 @@ impl MintMetadataCache {
             ttl: Arc::new(RwLock::new(Some(DEFAULT_METADATA_CACHE_TTL))),
             db_sync_versions: Arc::new(Default::default()),
             fetch_lock: Arc::new(Mutex::new(())),
+            unknown_keyset_cooldown_until: Arc::new(Mutex::new(Instant::now())),
         }
     }
 

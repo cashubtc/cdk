@@ -1,13 +1,18 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use cdk_common::amount::{FeeAndAmounts, KeysetFeeAndAmounts};
 use cdk_common::wallet::KeysetLoadPolicy;
 use tracing::instrument;
+use web_time::Instant;
 
-use crate::nuts::{Id, KeySet, KeySetInfo, Keys, Proofs, Token};
+use crate::nuts::{nut00, nut02, Id, KeySet, KeySetInfo, Keys, Proofs, Token};
 use crate::wallet::mint_metadata_cache::{MintMetadata, RefreshOutcome};
 use crate::{ensure_cdk, Error, Wallet};
+
+const UNKNOWN_KEYSET_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
+const UNKNOWN_KEYSET_FAILED_REFRESH_COOLDOWN: Duration = Duration::from_secs(15);
 
 #[derive(Debug)]
 pub(crate) struct KeysetSnapshot {
@@ -358,25 +363,85 @@ impl Wallet {
     /// any keyset can be decoded and redeemed. Uses keyset info directly
     /// from metadata (not full key material), so keysets whose keys were
     /// not persisted can still be resolved.
+    ///
+    /// Refetches the keysets if a token from this wallet's mint uses an unsaved
+    /// keyset, unless another such token did so recently. Fails if the refetch fails.
     #[instrument(skip(self, token))]
     pub(crate) async fn token_proofs(&self, token: &Token) -> Result<Proofs, Error> {
-        let metadata = self
+        let (mut metadata, refresh_outcome) = self
             .metadata_cache
-            .load(&self.localstore, &self.client)
+            .load_with_refresh_status(&self.localstore, &self.client)
             .await?;
 
-        let keysets: Vec<KeySetInfo> = metadata
+        if self.token_has_unknown_keyset(token, &metadata) {
+            match refresh_outcome {
+                RefreshOutcome::NotAttempted => {
+                    metadata = self.refresh_for_unknown_keyset(token).await?;
+                }
+                RefreshOutcome::Succeeded => {}
+                RefreshOutcome::Failed(err) => return Err(err),
+            }
+        }
+
+        let keysets = self.unit_keyset_infos(&metadata);
+        ensure_cdk!(!keysets.is_empty(), Error::UnknownKeySet);
+
+        Ok(token.proofs(&keysets)?)
+    }
+
+    /// Waits for any refresh another token started, then refreshes only if the
+    /// keyset is still unknown and the cooldown is over.
+    async fn refresh_for_unknown_keyset(&self, token: &Token) -> Result<Arc<MintMetadata>, Error> {
+        let mut cooldown_until = self
+            .metadata_cache
+            .unknown_keyset_cooldown_until
+            .lock()
+            .await;
+
+        let metadata = self.metadata_cache.load_cached(&self.localstore).await?;
+        if Instant::now() < *cooldown_until || !self.token_has_unknown_keyset(token, &metadata) {
+            return Ok(metadata);
+        }
+
+        let refreshed = self
+            .metadata_cache
+            .load_from_mint(&self.localstore, &self.client)
+            .await;
+        let cooldown = match refreshed {
+            Ok(_) => UNKNOWN_KEYSET_REFRESH_COOLDOWN,
+            Err(_) => UNKNOWN_KEYSET_FAILED_REFRESH_COOLDOWN,
+        };
+        *cooldown_until = Instant::now() + cooldown;
+        refreshed
+    }
+
+    /// Whether `token` is from this wallet's mint and uses a keyset missing from `metadata`.
+    fn token_has_unknown_keyset(&self, token: &Token, metadata: &MintMetadata) -> bool {
+        if !token
+            .mint_url()
+            .is_ok_and(|mint_url| mint_url == self.mint_url)
+        {
+            return false;
+        }
+
+        // A v2 short ID needs its keyset to decode; a v1 ID decodes either way
+        match token.proofs(&self.unit_keyset_infos(metadata)) {
+            Ok(proofs) => proofs
+                .iter()
+                .any(|proof| !metadata.keysets.contains_key(&proof.keyset_id)),
+            Err(nut00::Error::NUT02(nut02::Error::UnknownShortKeysetId)) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Keyset info for every keyset of this wallet's unit, active or not.
+    fn unit_keyset_infos(&self, metadata: &MintMetadata) -> Vec<KeySetInfo> {
+        metadata
             .keysets
             .values()
             .filter(|ks| ks.unit == self.unit)
             .map(|ks| (**ks).clone())
-            .collect();
-
-        if keysets.is_empty() {
-            return Err(Error::UnknownKeySet);
-        }
-
-        Ok(token.proofs(&keysets)?)
+            .collect()
     }
 
     /// Get keyset fees and amounts for all keysets
@@ -495,15 +560,20 @@ fn select_active_keyset(keysets: &[Arc<KeySetInfo>]) -> Result<&Arc<KeySetInfo>,
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
+    use cdk_common::mint_url::MintUrl;
+    use futures::future::join_all;
+
     use super::*;
-    use crate::nuts::{CurrencyUnit, Token};
+    use crate::nuts::{CurrencyUnit, Proof, SecretKey, SpendingConditions, Token};
     use crate::wallet::test_utils::{
         create_test_db, create_test_wallet_with_mock, make_expired_keyset, make_inactive_keyset,
         test_keyset, test_mint_url, test_proof, MockMintConnector,
     };
+    use crate::Amount;
 
     async fn wallet_with_keysets(keysets: Vec<KeySet>) -> Wallet {
         let db = create_test_db().await;
@@ -1319,5 +1389,349 @@ mod tests {
             refreshed[0].input_fee_ppk, 999,
             "expected fresh data from mint, got stale cache/db data"
         );
+    }
+
+    /// A wallet opened with only keyset A saved, as the CLI is for every command.
+    /// The mint has since added keyset B, signs with it, and made A inactive.
+    struct RotatedMint {
+        wallet: Wallet,
+        mock: Arc<MockMintConnector>,
+        keyset_a: Id,
+        keyset_b: Id,
+    }
+
+    const KEYSET_VERSIONS: [nut02::KeySetVersion; 2] = [
+        nut02::KeySetVersion::Version00,
+        nut02::KeySetVersion::Version01,
+    ];
+
+    /// Give `keyset` an ID of `version` derived from its keys.
+    fn with_id_version(mut keyset: KeySet, version: nut02::KeySetVersion) -> KeySet {
+        keyset.id = match version {
+            nut02::KeySetVersion::Version00 => Id::v1_from_keys(&keyset.keys),
+            nut02::KeySetVersion::Version01 => Id::v2_from_data(
+                &keyset.keys,
+                &keyset.unit,
+                keyset.input_fee_ppk,
+                keyset.final_expiry,
+            ),
+        };
+        keyset
+    }
+
+    fn token_on(keyset_id: Id) -> Token {
+        Token::new(
+            test_mint_url(),
+            vec![test_proof(keyset_id, 2)],
+            None,
+            CurrencyUnit::Sat,
+        )
+    }
+
+    /// Keyset A is in `unit_a`; the wallet and keyset B are in sats.
+    async fn wallet_before_keyset_rotation(
+        version: nut02::KeySetVersion,
+        unit_a: CurrencyUnit,
+    ) -> RotatedMint {
+        let mut keyset_a = with_id_version(
+            KeySet {
+                unit: unit_a,
+                ..test_keyset()
+            },
+            version,
+        );
+
+        let db = create_test_db().await;
+        db.add_mint(test_mint_url(), None)
+            .await
+            .expect("mint should be stored");
+        db.add_keys(keyset_a.clone())
+            .await
+            .expect("keys should be stored");
+        db.add_mint_keysets(test_mint_url(), vec![keyset_info(&keyset_a)])
+            .await
+            .expect("keyset should be stored");
+
+        let mock = Arc::new(MockMintConnector::new());
+        let wallet = create_test_wallet_with_mock(db, mock.clone()).await;
+
+        mock.enable_mint_signing();
+        let signing_keyset = mock.keysets.lock().unwrap()[0].clone();
+        let keyset_b = with_id_version(signing_keyset, version);
+
+        keyset_a.active = Some(false);
+        mock.set_mint_keys_response(Ok(vec![keyset_a.clone(), keyset_b.clone()]));
+
+        RotatedMint {
+            wallet,
+            mock,
+            keyset_a: keyset_a.id,
+            keyset_b: keyset_b.id,
+        }
+    }
+
+    #[tokio::test]
+    async fn receive_token_from_keyset_added_after_last_fetch() {
+        for version in KEYSET_VERSIONS {
+            let RotatedMint {
+                wallet, keyset_b, ..
+            } = wallet_before_keyset_rotation(version, CurrencyUnit::Sat).await;
+
+            let received = wallet
+                .receive(&token_on(keyset_b).to_string(), Default::default())
+                .await
+                .unwrap_or_else(|e| panic!("{version}: receive should succeed: {e}"));
+            assert_eq!(received, Amount::from(2));
+        }
+    }
+
+    /// The wallet has no keyset in its unit when the token arrives.
+    #[tokio::test]
+    async fn receive_token_from_keyset_in_unit_added_after_last_fetch() {
+        for version in KEYSET_VERSIONS {
+            let RotatedMint {
+                wallet, keyset_b, ..
+            } = wallet_before_keyset_rotation(version, CurrencyUnit::Usd).await;
+
+            let received = wallet
+                .receive(&token_on(keyset_b).to_string(), Default::default())
+                .await
+                .unwrap_or_else(|e| panic!("{version}: receive should succeed: {e}"));
+            assert_eq!(received, Amount::from(2));
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_refresh_is_returned_only_for_unknown_keyset() {
+        for version in KEYSET_VERSIONS {
+            let RotatedMint {
+                wallet,
+                mock,
+                keyset_a,
+                keyset_b,
+            } = wallet_before_keyset_rotation(version, CurrencyUnit::Sat).await;
+            mock.set_keysets_unavailable(true);
+
+            let err = wallet
+                .receive(&token_on(keyset_b).to_string(), Default::default())
+                .await
+                .expect_err("keyset B cannot be fetched");
+            assert!(
+                matches!(err, Error::HttpError(Some(503), _)),
+                "{version}: expected the mint's error, got {err}"
+            );
+            assert_eq!(mock.keyset_list_requests.load(Ordering::Relaxed), 1);
+
+            // Expire the saved keysets so loading them tries the mint and fails
+            wallet.set_metadata_cache_ttl(Some(Duration::ZERO));
+            wallet
+                .token_proofs(&token_on(keyset_a))
+                .await
+                .unwrap_or_else(|e| panic!("{version}: saved keyset A should decode: {e}"));
+        }
+    }
+
+    /// A token can name any keyset, so all unknown keysets share one cooldown.
+    #[tokio::test]
+    async fn unknown_keyset_refreshes_at_most_once_per_cooldown() {
+        for mint_down in [false, true] {
+            let RotatedMint { wallet, mock, .. } =
+                wallet_before_keyset_rotation(nut02::KeySetVersion::Version01, CurrencyUnit::Sat)
+                    .await;
+            mock.set_keysets_unavailable(mint_down);
+
+            for byte in ["ab", "cd"] {
+                let made_up =
+                    Id::from_str(&format!("01{}", byte.repeat(32))).expect("valid keyset id");
+                assert!(wallet.token_proofs(&token_on(made_up)).await.is_err());
+            }
+            assert_eq!(
+                mock.keyset_list_requests.load(Ordering::Relaxed),
+                1,
+                "mint_down: {mint_down}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_tokens_share_one_unknown_keyset_refresh() {
+        for mint_down in [false, true] {
+            let RotatedMint {
+                wallet,
+                mock,
+                keyset_a,
+                keyset_b,
+            } = wallet_before_keyset_rotation(nut02::KeySetVersion::Version01, CurrencyUnit::Sat)
+                .await;
+            // Load the saved keysets first so every call reaches the refresh together
+            wallet
+                .token_proofs(&token_on(keyset_a))
+                .await
+                .expect("saved keyset A should decode");
+            mock.set_keysets_unavailable(mint_down);
+
+            let token = token_on(keyset_b);
+            let results = join_all((0..3).map(|_| wallet.token_proofs(&token))).await;
+
+            assert!(results.iter().all(|result| result.is_err() == mint_down));
+            assert_eq!(
+                mock.keyset_list_requests.load(Ordering::Relaxed),
+                1,
+                "mint_down: {mint_down}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_keyset_refreshes_once_when_saved_keysets_are_expired() {
+        let RotatedMint {
+            wallet,
+            mock,
+            keyset_b,
+            ..
+        } = wallet_before_keyset_rotation(nut02::KeySetVersion::Version01, CurrencyUnit::Sat).await;
+        wallet.set_metadata_cache_ttl(Some(Duration::ZERO));
+        mock.set_keysets_unavailable(true);
+
+        assert!(wallet.token_proofs(&token_on(keyset_b)).await.is_err());
+        assert_eq!(mock.keyset_list_requests.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn unknown_keyset_refreshes_again_after_cooldown() {
+        let RotatedMint {
+            wallet,
+            mock,
+            keyset_b,
+            ..
+        } = wallet_before_keyset_rotation(nut02::KeySetVersion::Version01, CurrencyUnit::Sat).await;
+
+        mock.set_keysets_unavailable(true);
+        assert!(wallet.token_proofs(&token_on(keyset_b)).await.is_err());
+        mock.set_keysets_unavailable(false);
+
+        // End the cooldown without waiting for it
+        *wallet
+            .metadata_cache
+            .unknown_keyset_cooldown_until
+            .lock()
+            .await = Instant::now();
+        wallet
+            .token_proofs(&token_on(keyset_b))
+            .await
+            .expect("keyset B should be fetched");
+    }
+
+    #[tokio::test]
+    async fn routine_fetch_does_not_start_unknown_keyset_cooldown() {
+        let RotatedMint {
+            wallet,
+            mock,
+            keyset_a,
+            keyset_b,
+        } = wallet_before_keyset_rotation(nut02::KeySetVersion::Version01, CurrencyUnit::Sat).await;
+
+        // Fetch while the mint has only keyset A, then let it add B
+        let rotated = mock.keysets.lock().unwrap().clone();
+        mock.keysets.lock().unwrap().retain(|ks| ks.id == keyset_a);
+        wallet
+            .keysets(KeysetLoadPolicy::Refresh)
+            .await
+            .expect("keysets should load");
+        mock.set_mint_keys_response(Ok(rotated));
+
+        wallet
+            .token_proofs(&token_on(keyset_b))
+            .await
+            .expect("keyset B should be fetched");
+    }
+
+    #[tokio::test]
+    async fn verify_token_p2pk_never_contacts_mint_for_unknown_keyset() {
+        let RotatedMint {
+            wallet,
+            mock,
+            keyset_b,
+            ..
+        } = wallet_before_keyset_rotation(nut02::KeySetVersion::Version01, CurrencyUnit::Sat).await;
+
+        let locked_to = SpendingConditions::new_p2pk(SecretKey::generate().public_key(), None);
+        let other_key = SpendingConditions::new_p2pk(SecretKey::generate().public_key(), None);
+        let proof = Proof {
+            secret: locked_to.clone().try_into().expect("valid conditions"),
+            ..test_proof(keyset_b, 2)
+        };
+        let other_mint_url =
+            MintUrl::from_str("https://other-mint.example.com").expect("valid mint url");
+
+        for encode in [Token::to_v3_string, Token::to_string] {
+            let token_from = |mint_url| {
+                let token = Token::new(mint_url, vec![proof.clone()], None, CurrencyUnit::Sat);
+                Token::from_str(&encode(&token)).expect("valid token")
+            };
+            let token = token_from(test_mint_url());
+            let other_mint_token = token_from(other_mint_url.clone());
+
+            wallet
+                .verify_token_p2pk(&token, locked_to.clone())
+                .await
+                .expect("matching conditions should pass");
+            assert!(matches!(
+                wallet.verify_token_p2pk(&token, other_key.clone()).await,
+                Err(Error::P2PKConditionsNotMet(_))
+            ));
+            assert!(matches!(
+                wallet
+                    .verify_token_p2pk(&other_mint_token, locked_to.clone())
+                    .await,
+                Err(Error::IncorrectWallet(_))
+            ));
+        }
+
+        assert_eq!(mock.mint_info_requests.load(Ordering::Relaxed), 0);
+        assert_eq!(mock.keyset_list_requests.load(Ordering::Relaxed), 0);
+        assert!(mock.get_mint_keyset_requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn token_proofs_does_not_refresh_for_known_keyset() {
+        let RotatedMint {
+            wallet,
+            mock,
+            keyset_a,
+            ..
+        } = wallet_before_keyset_rotation(nut02::KeySetVersion::Version01, CurrencyUnit::Sat).await;
+
+        wallet
+            .token_proofs(&token_on(keyset_a))
+            .await
+            .expect("token should decode");
+        assert_eq!(mock.keyset_list_requests.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn token_proofs_does_not_refresh_for_token_from_other_mint() {
+        let RotatedMint {
+            wallet, keyset_b, ..
+        } = wallet_before_keyset_rotation(nut02::KeySetVersion::Version01, CurrencyUnit::Sat).await;
+
+        let other_mint_url =
+            MintUrl::from_str("https://other-mint.example.com").expect("valid mint url");
+        let token = Token::new(
+            other_mint_url,
+            vec![test_proof(keyset_b, 2)],
+            None,
+            CurrencyUnit::Sat,
+        );
+
+        // Refreshing would wrongly resolve the short ID to keyset B on this wallet's mint
+        let err = wallet
+            .token_proofs(&token)
+            .await
+            .expect_err("short id should stay unknown");
+        assert!(matches!(
+            err,
+            Error::NUT00(nut00::Error::NUT02(nut02::Error::UnknownShortKeysetId))
+        ));
     }
 }
