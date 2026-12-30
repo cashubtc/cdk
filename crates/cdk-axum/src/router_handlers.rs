@@ -3,7 +3,7 @@ use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Json, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use cdk::error::ErrorResponse;
+use cdk::error::{ErrorCode, ErrorResponse};
 use cdk::mint::MintServer;
 use cdk::nuts::nut21::{Method, ProtectedEndpoint, RoutePath};
 use cdk::nuts::{
@@ -13,6 +13,7 @@ use cdk::nuts::{
 use tracing::instrument;
 
 use crate::auth::AuthHeader;
+use crate::cache::CacheLookup;
 use crate::ws::main_websocket;
 use crate::MintState;
 
@@ -53,10 +54,13 @@ macro_rules! post_cache_wrapper {
                         .map(IntoResponse::into_response);
                 }
             };
-            if let Some(cached_bytes) = mint_state.cache.get_raw(&cache_key).await {
+            let lookup = mint_state.cache.lookup_raw(&cache_key).await;
+            if let $crate::cache::CacheLookup::Hit(cached_bytes) = lookup {
                 return Ok($crate::router_handlers::json_bytes_response(cached_bytes));
             }
-            let response = $handler(auth, state, payload).await?;
+            let response = $handler(auth, state, payload)
+                .await
+                .map_err(|err| $crate::router_handlers::uncached_error(&lookup, err))?;
             match serde_json::to_vec(response.deref()) {
                 Ok(bytes) => {
                     mint_state.cache.set_raw(cache_key, bytes.clone()).await;
@@ -1101,5 +1105,39 @@ where
         "mint returning error response",
     );
     // Per NUT-00 spec: "In case of an error, mints respond with the HTTP status code 400"
-    (StatusCode::BAD_REQUEST, Json(err_response)).into_response()
+    let code = err_response.code;
+    let mut response = (StatusCode::BAD_REQUEST, Json(err_response)).into_response();
+    // For `uncached_error`, which only sees the response.
+    response.extensions_mut().insert(code);
+    response
+}
+
+/// Error for a cacheable request that failed after `lookup`.
+///
+/// A replay of a committed request fails as already done when the cache cannot
+/// answer it. Clients take that as final and give up on outputs the mint has
+/// signed, so while the cache is unavailable, answer with a retryable error.
+pub(crate) fn uncached_error(lookup: &CacheLookup, error: Response) -> Response {
+    let already_done = matches!(
+        error.extensions().get::<ErrorCode>(),
+        Some(
+            ErrorCode::TokenAlreadySpent
+                | ErrorCode::BlindedMessageAlreadySigned
+                | ErrorCode::TokensAlreadyIssued
+                | ErrorCode::InvoiceAlreadyPaid
+        )
+    );
+    if *lookup != CacheLookup::Unavailable || !already_done {
+        return error;
+    }
+
+    tracing::warn!("Replay cache unavailable for a request that may have committed");
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(ErrorResponse::new(
+            ErrorCode::Unknown(50000),
+            "Replay cache unavailable, retry later".to_string(),
+        )),
+    )
+        .into_response()
 }

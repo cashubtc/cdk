@@ -188,6 +188,25 @@ impl Wallet {
                     )))
                 }
                 MeltQuoteState::Pending | MeltQuoteState::Unknown => {
+                    // A status check returns the persisted quote when recovery
+                    // has to wait. Keep a confirmed pending state visible there.
+                    if quote_status.state() == MeltQuoteState::Pending {
+                        let owner = saga_id.to_string();
+                        if let Some(mut quote) =
+                            self.localstore.get_melt_quote(&data.quote_id).await?
+                        {
+                            if quote.used_by_operation.as_deref() == Some(owner.as_str())
+                                && quote.state == MeltQuoteState::Unpaid
+                            {
+                                quote.state = MeltQuoteState::Pending;
+                                match self.localstore.add_melt_quote(quote).await {
+                                    Ok(()) | Err(cdk_common::database::Error::ConcurrentUpdate) => {
+                                    }
+                                    Err(err) => return Err(err.into()),
+                                }
+                            }
+                        }
+                    }
                     // Still pending or unknown - skip and retry later
                     tracing::info!("Melt saga {} - payment pending/unknown, skipping", saga_id);
                     Ok(None)
@@ -509,6 +528,18 @@ impl Wallet {
     /// Compensate a melt saga by releasing proofs and the melt quote.
     async fn compensate_melt(&self, saga_id: &uuid::Uuid) -> Result<(), Error> {
         self.mark_transaction_failed(*saga_id).await?;
+
+        // An earlier recovery pass may have stored the quote as pending. The
+        // saga is gone after this, so nothing would correct that later.
+        let owner = saga_id.to_string();
+        for mut quote in self.localstore.get_melt_quotes().await? {
+            if quote.used_by_operation.as_deref() == Some(owner.as_str())
+                && quote.state == MeltQuoteState::Pending
+            {
+                quote.state = MeltQuoteState::Unpaid;
+                self.localstore.add_melt_quote(quote).await?;
+            }
+        }
 
         // Release melt quote (best-effort, continue on error)
         if let Err(e) = (ReleaseMeltQuote {
@@ -2192,5 +2223,88 @@ mod tests {
         let transactions = db.list_transactions(None, None, None).await.unwrap();
         assert_eq!(transactions.len(), 1);
         assert_eq!(transactions[0].status, TransactionStatus::Pending);
+    }
+
+    /// A pass that finds the payment pending stores that on the quote. When the
+    /// payment then fails, no saga is left to correct it, so compensation must.
+    #[tokio::test]
+    async fn test_recover_melt_failed_after_pending_clears_pending_quote() {
+        for failed_state in [MeltQuoteState::Unpaid, MeltQuoteState::Failed] {
+            let db = create_test_db().await;
+            let mint_url = test_mint_url();
+            let saga_id = uuid::Uuid::new_v4();
+            let quote_id = format!("test_melt_quote_{}", uuid::Uuid::new_v4());
+
+            let proof_info =
+                test_proof_info(test_keyset_id(), 100, mint_url.clone(), State::Unspent);
+            let proof_y = proof_info.y;
+            db.update_proofs(vec![proof_info], vec![]).await.unwrap();
+            db.reserve_proofs(vec![proof_y], &saga_id).await.unwrap();
+            db.add_saga(WalletSaga::new(
+                saga_id,
+                WalletSagaState::Melt(MeltSagaState::MeltRequested),
+                Amount::from(100),
+                mint_url,
+                CurrencyUnit::Sat,
+                OperationData::Melt(MeltOperationData {
+                    quote_id: quote_id.clone(),
+                    amount: Amount::from(100),
+                    fee_reserve: Amount::from(10),
+                    counter_start: None,
+                    counter_end: None,
+                    change_amount: None,
+                    metadata: HashMap::new(),
+                    final_proof_ys: Some(vec![proof_y]),
+                    change_blinded_messages: None,
+                }),
+            ))
+            .await
+            .unwrap();
+            let mut melt_quote = test_melt_quote();
+            melt_quote.id = quote_id.clone();
+            db.add_melt_quote(melt_quote).await.unwrap();
+            db.reserve_melt_quote(&quote_id, &saga_id).await.unwrap();
+
+            let mock_client = Arc::new(MockMintConnector::new());
+            let wallet = create_test_wallet_with_mock(db.clone(), mock_client.clone()).await;
+            let report_state = |state| {
+                mock_client.set_melt_quote_status_response(Ok(MeltQuoteBolt11Response {
+                    quote: quote_id.clone(),
+                    state,
+                    expiry: 9999999999,
+                    fee_reserve: Amount::from(10),
+                    amount: Amount::from(100),
+                    request: Some("lnbc100...".to_string()),
+                    payment_preimage: None,
+                    change: None,
+                    unit: Some(CurrencyUnit::Sat),
+                    method: PaymentMethod::BOLT11,
+                }))
+            };
+
+            report_state(MeltQuoteState::Pending);
+            let report = wallet.recover_incomplete_sagas().await.unwrap();
+            assert_eq!(report.skipped, 1);
+            assert_eq!(wallet.get_pending_melt_quotes().await.unwrap().len(), 1);
+
+            report_state(failed_state);
+            let report = wallet.recover_incomplete_sagas().await.unwrap();
+            assert_eq!(report.compensated, 1);
+
+            let quote = db.get_melt_quote(&quote_id).await.unwrap().unwrap();
+            assert_eq!(
+                quote.state,
+                MeltQuoteState::Unpaid,
+                "mint reported {failed_state:?}"
+            );
+            assert_eq!(quote.used_by_operation, None);
+            assert!(wallet.get_pending_melt_quotes().await.unwrap().is_empty());
+            assert!(db.get_saga(&saga_id).await.unwrap().is_none());
+            let unspent = db
+                .get_proofs(None, None, Some(vec![State::Unspent]), None)
+                .await
+                .unwrap();
+            assert_eq!(unspent.len(), 1);
+        }
     }
 }

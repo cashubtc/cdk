@@ -26,7 +26,8 @@ use serde_json::Value;
 use tracing::instrument;
 
 use crate::auth::AuthHeader;
-use crate::router_handlers::into_response;
+use crate::cache::CacheLookup;
+use crate::router_handlers::{into_response, uncached_error};
 use crate::MintState;
 
 const PREFER_HEADER_KEY: &str = "Prefer";
@@ -449,11 +450,14 @@ pub async fn cache_post_mint_custom(
         .cache
         .calculate_key(&("mint", method.as_str(), &payload));
 
-    if let Some(ref key) = cache_key {
-        if let Some(cached_bytes) = mint_state.cache.get_raw(key).await {
-            return Ok(crate::router_handlers::json_bytes_response(cached_bytes));
-        }
+    let lookup = match cache_key {
+        Some(ref key) => mint_state.cache.lookup_raw(key).await,
+        None => CacheLookup::Miss,
+    };
+    if let CacheLookup::Hit(cached_bytes) = lookup {
+        return Ok(crate::router_handlers::json_bytes_response(cached_bytes));
     }
+    let into_uncached_response = |err| uncached_error(&lookup, into_response(err));
 
     mint_state
         .mint
@@ -462,14 +466,14 @@ pub async fn cache_post_mint_custom(
             &ProtectedEndpoint::new(Method::Post, RoutePath::Mint(method.clone())),
         )
         .await
-        .map_err(into_response)?;
+        .map_err(into_uncached_response)?;
 
     let payment_method = PaymentMethod::from(method.as_str());
     let result = mint_state
         .mint
         .post_mint(&payment_method, payload)
         .await
-        .map_err(into_response)?;
+        .map_err(into_uncached_response)?;
 
     match cache_key {
         Some(cache_key) => match serde_json::to_vec(&result) {
@@ -509,11 +513,14 @@ pub async fn cache_post_melt_custom(
         .cache
         .calculate_key(&("melt", method.as_str(), &parsed_payload));
 
-    if let Some(ref key) = cache_key {
-        if let Some(cached_bytes) = mint_state.cache.get_raw(key).await {
-            return Ok(crate::router_handlers::json_bytes_response(cached_bytes));
-        }
+    let lookup = match cache_key {
+        Some(ref key) => mint_state.cache.lookup_raw(key).await,
+        None => CacheLookup::Miss,
+    };
+    if let CacheLookup::Hit(cached_bytes) = lookup {
+        return Ok(crate::router_handlers::json_bytes_response(cached_bytes));
     }
+    let into_uncached_response = |err| uncached_error(&lookup, into_response(err));
 
     mint_state
         .mint
@@ -522,12 +529,12 @@ pub async fn cache_post_melt_custom(
             &ProtectedEndpoint::new(Method::Post, RoutePath::Melt(method.clone())),
         )
         .await
-        .map_err(into_response)?;
+        .map_err(into_uncached_response)?;
 
     let payment_method = PaymentMethod::from(method.as_str());
     let result = process_melt_request(prefer, &mint_state, &payment_method, parsed_payload)
         .await
-        .map_err(into_response)?;
+        .map_err(into_uncached_response)?;
 
     match cache_key {
         Some(cache_key) => match melt_quote_response_to_json_bytes(&result) {
@@ -593,11 +600,14 @@ pub async fn cache_post_batch_mint(
         .cache
         .calculate_key(&("mint_batch", method.as_str(), &payload));
 
-    if let Some(ref key) = cache_key {
-        if let Some(cached_bytes) = mint_state.cache.get_raw(key).await {
-            return Ok(crate::router_handlers::json_bytes_response(cached_bytes));
-        }
+    let lookup = match cache_key {
+        Some(ref key) => mint_state.cache.lookup_raw(key).await,
+        None => CacheLookup::Miss,
+    };
+    if let CacheLookup::Hit(cached_bytes) = lookup {
+        return Ok(crate::router_handlers::json_bytes_response(cached_bytes));
     }
+    let into_uncached_response = |err| uncached_error(&lookup, into_response(err));
 
     mint_state
         .mint
@@ -606,14 +616,14 @@ pub async fn cache_post_batch_mint(
             &ProtectedEndpoint::new(Method::Post, RoutePath::Mint(method.clone())),
         )
         .await
-        .map_err(into_response)?;
+        .map_err(into_uncached_response)?;
 
     let payment_method = PaymentMethod::from(method.as_str());
     let result = mint_state
         .mint
         .post_batch_mint(&payment_method, payload)
         .await
-        .map_err(into_response)?;
+        .map_err(into_uncached_response)?;
 
     match cache_key {
         Some(cache_key) => match serde_json::to_vec(&result) {
@@ -649,7 +659,7 @@ mod tests {
     use cdk_fake_wallet::FakeWallet;
 
     use super::*;
-    use crate::cache::HttpCache;
+    use crate::cache::{HttpCache, HttpCacheKey, HttpCacheStorage};
     use crate::ws::{WsConnectionLimiter, WsLimits};
 
     fn create_test_request(prefer_header: Option<&str>) -> Request<()> {
@@ -1644,6 +1654,117 @@ mod tests {
         .await;
         assert_error_response(
             spent_bat_miss.expect_err("uncached melt with spent BAT must fail"),
+            cdk::Error::TokenAlreadySpent,
+        )
+        .await;
+    }
+
+    /// Cache storage that never answers.
+    struct UnavailableCache;
+
+    #[async_trait::async_trait]
+    impl HttpCacheStorage for UnavailableCache {
+        fn set_expiration_times(&mut self, _cache_ttl: Duration, _cache_tti: Duration) {}
+
+        async fn get(&self, _key: &HttpCacheKey) -> Option<Vec<u8>> {
+            None
+        }
+
+        async fn lookup(&self, _key: &HttpCacheKey) -> CacheLookup {
+            CacheLookup::Unavailable
+        }
+
+        async fn set(&self, _key: HttpCacheKey, _value: Vec<u8>) {}
+    }
+
+    /// Asserts a replay was answered with an error clients retry, instead of
+    /// one that makes them give up on outputs the mint has signed.
+    async fn assert_retryable(response: Response) {
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let error: cdk::error::ErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert!(!cdk::Error::from(error).is_definitive_failure());
+    }
+
+    #[tokio::test]
+    async fn replays_are_retryable_while_the_cache_is_unavailable() {
+        let mut state = create_test_state().await;
+        state.cache = Arc::new(HttpCache::new(
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            Some(Box::new(UnavailableCache)),
+        ));
+
+        let mint_request = MintRequest {
+            quote: create_paid_bolt11_quote(&state).await,
+            outputs: outputs_for_amount(&state, 2),
+            signature: None,
+        };
+        let mint = || {
+            cache_post_mint_custom(
+                AuthHeader::None,
+                State(state.clone()),
+                Path("bolt11".to_string()),
+                Json(mint_request.clone()),
+            )
+        };
+        mint().await.expect("a new mint runs without the cache");
+        assert_retryable(mint().await.expect_err("the mint has been issued")).await;
+
+        let swap_request = cdk::nuts::SwapRequest::new(
+            mint_sat_proofs(&state, &[2]).await,
+            outputs_for_amount(&state, 2),
+        );
+        let swap = || {
+            crate::router_handlers::cache_post_swap(
+                AuthHeader::None,
+                State(state.clone()),
+                Json(swap_request.clone()),
+            )
+        };
+        swap().await.expect("a new swap runs without the cache");
+        assert_retryable(swap().await.expect_err("the swap has committed")).await;
+
+        // Other errors are final, whether or not the cache answers.
+        let unpaid = cache_post_mint_custom(
+            AuthHeader::None,
+            State(state.clone()),
+            Path("bolt11".to_string()),
+            Json(MintRequest {
+                quote: QuoteId::new(),
+                outputs: outputs_for_amount(&state, 2),
+                signature: None,
+            }),
+        )
+        .await;
+        assert_error_response(
+            unpaid.expect_err("the quote does not exist"),
+            cdk::Error::UnknownQuote,
+        )
+        .await;
+    }
+
+    /// With a cache that answers, a double spend is still reported as such.
+    #[tokio::test]
+    async fn double_spend_is_final_when_the_cache_answers() {
+        let state = create_test_state().await;
+        let proofs = mint_sat_proofs(&state, &[2]).await;
+        let swap = |outputs| {
+            crate::router_handlers::cache_post_swap(
+                AuthHeader::None,
+                State(state.clone()),
+                Json(cdk::nuts::SwapRequest::new(proofs.clone(), outputs)),
+            )
+        };
+        swap(outputs_for_amount(&state, 2))
+            .await
+            .expect("the first swap");
+        assert_error_response(
+            swap(outputs_for_amount(&state, 2))
+                .await
+                .expect_err("the proofs are spent"),
             cdk::Error::TokenAlreadySpent,
         )
         .await;
