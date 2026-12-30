@@ -292,16 +292,18 @@ async fn main() -> Result<()> {
         builder.build().await?
     };
 
-    let wallets = wallet_repository.get_wallets().await;
+    if should_recover_incomplete_sagas(&args.command) {
+        let wallets = wallet_repository.get_wallets().await;
 
-    for wallet in wallets {
-        // Recover from incomplete operations (required after wallet creation)
-        let recovery = wallet.recover_incomplete_sagas().await?;
-        if !recovery.is_empty() {
-            println!(
-                "Recovered {} operations, {} compensated, {} skipped, {} failed",
-                recovery.recovered, recovery.compensated, recovery.skipped, recovery.failed
-            );
+        for wallet in wallets {
+            // Recover from incomplete operations (required after wallet creation)
+            let recovery = wallet.recover_incomplete_sagas().await?;
+            if !recovery.is_empty() {
+                println!(
+                    "Recovered {} operations, {} compensated, {} skipped, {} failed",
+                    recovery.recovered, recovery.compensated, recovery.skipped, recovery.failed
+                );
+            }
         }
     }
 
@@ -453,6 +455,10 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn should_recover_incomplete_sagas(command: &Commands) -> bool {
+    !matches!(command, Commands::Send(sub_command_args) if sub_command_args.is_offline())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,5 +550,17 @@ mod tests {
             panic!("redb cannot use the password");
         };
         assert!(!error.to_string().contains("pass-value"), "{error}");
+    }
+
+    #[test]
+    fn offline_send_skips_startup_saga_recovery() {
+        let offline = Cli::parse_from(["cdk-cli", "send", "--offline", "-a", "8"]);
+        assert!(!should_recover_incomplete_sagas(&offline.command));
+
+        let online = Cli::parse_from(["cdk-cli", "send", "-a", "8"]);
+        assert!(should_recover_incomplete_sagas(&online.command));
+
+        let balance = Cli::parse_from(["cdk-cli", "balance"]);
+        assert!(should_recover_incomplete_sagas(&balance.command));
     }
 }
