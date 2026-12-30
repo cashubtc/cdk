@@ -49,7 +49,7 @@ pub(crate) async fn process_melt_saga_outcome(
     pubsub: &PubSubManager,
     mint: &Mint,
 ) -> Result<(), Error> {
-    let Some(mut lease) = MeltLease::claim(db, quote, &mint.operations).await? else {
+    let Some(lease) = MeltLease::claim(db, quote, &mint.operations).await? else {
         return Ok(());
     };
     let result = lease
@@ -656,11 +656,11 @@ mod tests {
             .unwrap();
 
         let operation_id = assert_single_melt_saga_operation_id(&mint).await;
-        let (payment_saga, decision) = setup_saga
+        let payment_saga = setup_saga
             .attempt_internal_settlement(&melt_request)
             .await
             .unwrap();
-        let _confirmed_saga = payment_saga.make_payment(decision).await.unwrap();
+        let _confirmed_saga = payment_saga.make_payment().await.unwrap();
 
         let mut quote = mint
             .localstore
@@ -1078,11 +1078,11 @@ mod tests {
             .unwrap();
 
         let operation_id = assert_single_melt_saga_operation_id(&mint).await;
-        let (payment_saga, decision) = setup_saga
+        let payment_saga = setup_saga
             .attempt_internal_settlement(&melt_request)
             .await
             .unwrap();
-        let confirmed_saga = match payment_saga.make_payment(decision).await.unwrap() {
+        let confirmed_saga = match payment_saga.make_payment().await.unwrap() {
             crate::mint::melt::melt_saga::PaymentOutcome::Confirmed(confirmed_saga) => {
                 confirmed_saga
             }
@@ -1348,7 +1348,7 @@ mod tests {
 
         // Internal settlement commits: credits the mint quote and moves the
         // saga to PaymentAttempted, but does NOT finalize (proofs Pending).
-        let (payment_saga, _decision) = setup_saga
+        let payment_saga = setup_saga
             .attempt_internal_settlement(&melt_request)
             .await
             .unwrap();
