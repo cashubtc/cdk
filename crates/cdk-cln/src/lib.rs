@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bitcoin::hashes::sha256;
@@ -15,7 +15,7 @@ use cdk_common::common::FeeReserve;
 use cdk_common::database::DynKVStore;
 use cdk_common::nuts::{CurrencyUnit, MeltOptions, MeltQuoteState};
 use cdk_common::payment::{
-    self, Bolt11IncomingPaymentOptions, Bolt12IncomingPaymentOptions,
+    self, ActivePaymentEventStream, Bolt11IncomingPaymentOptions, Bolt12IncomingPaymentOptions,
     CreateIncomingPaymentResponse, Event, IncomingPaymentOptions, MakePaymentResponse, MintPayment,
     OutgoingPaymentOptions, PaymentIdentifier, PaymentQuoteResponse, SettingsResponse,
     WaitPaymentResponse,
@@ -33,7 +33,7 @@ use cln_rpc::model::responses::{
 use cln_rpc::primitives::{Amount as CLN_Amount, AmountOrAny, Sha256};
 use cln_rpc::ClnRpc;
 use error::Error;
-use futures::{Stream, StreamExt};
+use futures::Stream;
 use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 use uuid::Uuid;
@@ -58,7 +58,7 @@ pub struct Cln {
     fee_reserve: FeeReserve,
     expose_private_channels: bool,
     bolt12: bool,
-    wait_invoice_cancel_token: CancellationToken,
+    wait_invoice_cancel_token: Arc<Mutex<CancellationToken>>,
     wait_invoice_is_active: Arc<AtomicBool>,
     kv_store: DynKVStore,
 }
@@ -85,7 +85,7 @@ impl Cln {
             fee_reserve,
             expose_private_channels,
             bolt12: true,
-            wait_invoice_cancel_token: CancellationToken::new(),
+            wait_invoice_cancel_token: Arc::new(Mutex::new(CancellationToken::new())),
             wait_invoice_is_active: Arc::new(AtomicBool::new(false)),
             kv_store,
         })
@@ -127,7 +127,12 @@ impl MintPayment for Cln {
 
     /// Cancel payment event stream
     fn cancel_payment_event_stream(&self) {
-        self.wait_invoice_cancel_token.cancel()
+        let mut cancel_token = self
+            .wait_invoice_cancel_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cancel_token.cancel();
+        *cancel_token = CancellationToken::new();
     }
 
     #[instrument(skip_all)]
@@ -138,6 +143,12 @@ impl MintPayment for Cln {
             "CLN: Starting wait_any_incoming_payment with socket: {:?}",
             self.rpc_socket
         );
+
+        let cancel_token = self
+            .wait_invoice_cancel_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
 
         let last_pay_index = self.get_last_pay_index().await?.inspect(|&idx| {
             tracing::info!("CLN: Found last payment index: {}", idx);
@@ -158,23 +169,16 @@ impl MintPayment for Cln {
         tracing::debug!("CLN: Creating stream processing pipeline");
         let kv_store = self.kv_store.clone();
         let stream = futures::stream::unfold(
-            (
-                cln_client,
-                last_pay_index,
-                self.wait_invoice_cancel_token.clone(),
-                Arc::clone(&self.wait_invoice_is_active),
-                kv_store,
-            ),
-            |(mut cln_client, mut last_pay_idx, cancel_token, is_active, kv_store)| async move {
-                // Set the stream as active
-                is_active.store(true, Ordering::SeqCst);
-                tracing::debug!("CLN: Stream is now active, waiting for invoice events with lastpay_index: {:?}", last_pay_idx);
+            (cln_client, last_pay_index, cancel_token, kv_store),
+            |(mut cln_client, mut last_pay_idx, cancel_token, kv_store)| async move {
+                tracing::debug!(
+                    "CLN: Stream is now active, waiting for invoice events with lastpay_index: {:?}",
+                    last_pay_idx
+                );
 
                 loop {
                     tokio::select! {
                         _ = cancel_token.cancelled() => {
-                            // Set the stream as inactive
-                            is_active.store(false, Ordering::SeqCst);
                             tracing::info!("CLN: Invoice stream cancelled");
                             // End the stream
                             return None;
@@ -306,13 +310,12 @@ impl MintPayment for Cln {
                             tracing::info!("CLN: Created WaitPaymentResponse with amount {} msats", amount_msats.msat());
                             let event = Event::PaymentReceived(response);
 
-                            break Some((event, (cln_client, last_pay_idx, cancel_token, is_active, kv_store)));
+                            break Some((event, (cln_client, last_pay_idx, cancel_token, kv_store)));
                                 }
                                 Err(e) => {
                                     tracing::warn!("CLN: Error fetching invoice, closing payment event stream: {e}");
                                     // ClnRpc cannot reconnect a broken socket. Let the
                                     // supervisor create a fresh stream with backoff.
-                                    is_active.store(false, Ordering::SeqCst);
                                     return None;
                                 }
                             }
@@ -320,11 +323,13 @@ impl MintPayment for Cln {
                     }
                 }
             },
-        )
-        .boxed();
+        );
 
         tracing::info!("CLN: Successfully initialized invoice stream");
-        Ok(stream)
+        Ok(ActivePaymentEventStream::boxed(
+            stream,
+            Arc::clone(&self.wait_invoice_is_active),
+        ))
     }
 
     #[instrument(skip_all)]
@@ -1426,7 +1431,7 @@ mod tests {
         KVStoreTransaction,
     };
     use cdk_common::payment::Bolt11OutgoingPaymentOptions;
-    use futures::SinkExt;
+    use futures::{SinkExt, StreamExt};
     use tokio::net::{UnixListener, UnixStream};
     use tokio_util::codec::Framed;
 
@@ -1740,7 +1745,7 @@ mod tests {
             },
             expose_private_channels: false,
             bolt12: true,
-            wait_invoice_cancel_token: CancellationToken::new(),
+            wait_invoice_cancel_token: Arc::new(Mutex::new(CancellationToken::new())),
             wait_invoice_is_active: Arc::new(AtomicBool::new(false)),
             kv_store,
         }
@@ -1867,6 +1872,76 @@ mod tests {
         })
         .await
         .expect("payment stream recovery must complete promptly");
+    }
+
+    #[tokio::test]
+    async fn payment_event_stream_resumes_after_drop_and_cancel() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let socket = TestRpcSocket::new();
+            let listener = UnixListener::bind(&socket.0).unwrap();
+            let mut cln = test_cln_with_memory_kv();
+            cln.rpc_socket = socket.0.clone();
+            let mut tx = cln.kv_store.begin_transaction().await.unwrap();
+            tx.kv_write(
+                CLN_KV_PRIMARY_NAMESPACE,
+                CLN_KV_SECONDARY_NAMESPACE,
+                LAST_PAY_INDEX_KV_KEY,
+                b"0",
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+
+            async fn subscribe_and_receive(
+                cln: &Cln,
+                listener: &UnixListener,
+                last_pay_index: u64,
+            ) -> (
+                Pin<Box<dyn Stream<Item = Event> + Send>>,
+                Framed<UnixStream, cln_rpc::codec::JsonCodec>,
+            ) {
+                let mut stream = cln.wait_payment_event().await.unwrap();
+                assert!(cln.is_payment_event_stream_active());
+                let (connection, _) = listener.accept().await.unwrap();
+                let mut connection = Framed::new(connection, cln_rpc::codec::JsonCodec::default());
+                let (event, ()) = tokio::join!(
+                    stream.next(),
+                    send_paid_invoice(&mut connection, last_pay_index)
+                );
+                assert!(matches!(event, Some(Event::PaymentReceived(_))));
+                assert_eq!(
+                    cln.get_last_pay_index().await.unwrap(),
+                    Some(last_pay_index + 1)
+                );
+                (stream, connection)
+            }
+
+            // First subscription: receive a payment, then drop the stream before
+            // cancelling (matching SupervisedStream shutdown order).
+            let (stream, connection) = subscribe_and_receive(&cln, &listener, 0).await;
+            drop(stream);
+            drop(connection);
+            assert!(
+                !cln.is_payment_event_stream_active(),
+                "dropping the stream must clear the active flag"
+            );
+            cln.cancel_payment_event_stream();
+
+            // Second subscription after cancel must use a renewed token and
+            // deliver subsequent payments.
+            let (mut stream, connection) = subscribe_and_receive(&cln, &listener, 1).await;
+
+            // Cancelling while live ends the current stream, and a third
+            // subscription still receives payments.
+            cln.cancel_payment_event_stream();
+            assert!(stream.next().await.is_none());
+            assert!(!cln.is_payment_event_stream_active());
+            drop(connection);
+
+            let (_stream, _connection) = subscribe_and_receive(&cln, &listener, 2).await;
+        })
+        .await
+        .expect("payment stream restart must complete promptly");
     }
 
     fn test_invoice() -> Bolt11Invoice {

@@ -6,9 +6,12 @@
 use cdk_common::mint::{MeltFinalizationData, MeltQuote, MeltSagaState, Saga, SagaStateEnum};
 use cdk_common::nuts::MeltQuoteState;
 use cdk_common::payment::MakePaymentResponse;
+#[cfg(test)]
 use tracing::instrument;
 
-use crate::mint::melt::lease::{check_melt_lease, MeltLease};
+use crate::mint::melt::lease::check_melt_lease;
+#[cfg(test)]
+use crate::mint::melt::lease::MeltLease;
 use crate::mint::subscription::PubSubManager;
 use crate::mint::Mint;
 use crate::Error;
@@ -40,6 +43,7 @@ use crate::Error;
 ///
 /// # Returns
 /// Ok(()) on success, or an error if processing fails
+#[cfg(test)]
 #[instrument(skip_all)]
 pub(crate) async fn process_melt_saga_outcome(
     saga: &Saga,
@@ -196,6 +200,15 @@ async fn persist_permanent_payment_failure(
         .get_melt_quote(&quote.id)
         .await?
         .ok_or(Error::UnknownQuote)?;
+    if current_quote.state == MeltQuoteState::Paid {
+        tracing::warn!(
+            "Ignoring permanent payment failure for melt quote {} because quote is already Paid (saga {})",
+            quote.id,
+            stale_saga.operation_id
+        );
+        tx.rollback().await?;
+        return Ok(());
+    }
     if current_quote.request_lookup_id.as_ref() != Some(&payment_response.payment_lookup_id) {
         tx.update_melt_quote_request_lookup_id(
             &mut current_quote,

@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet};
+use std::future::IntoFuture;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use cdk_common::mint::MeltQuote;
+use cdk_common::mint::{MeltQuote, MeltSagaState, SagaStateEnum};
 use cdk_common::nut00::KnownMethod;
 use cdk_common::nuts::{CurrencyUnit, MeltQuoteState, Proofs};
 use cdk_common::payment::{
@@ -13,7 +14,7 @@ use cdk_common::payment::{
     MintPayment, OutgoingPaymentOptions, PaymentIdentifier, PaymentQuoteResponse, SettingsResponse,
     WaitPaymentResponse,
 };
-use cdk_common::{Amount, MeltQuoteBolt11Request, PaymentMethod, ProofsMethods};
+use cdk_common::{Amount, MeltQuoteBolt11Request, PaymentMethod, ProofsMethods, QuoteId};
 use cdk_fake_wallet::{create_fake_invoice, FakeInvoiceDescription, FakeWallet};
 use futures::Stream;
 
@@ -31,6 +32,8 @@ struct NoEventPendingBackend {
     strip_quote_lookup_id: bool,
     amount_mismatch_dispatch_error: bool,
     stall_status_checks: AtomicBool,
+    /// Notified when `check_outgoing_payment` stalls on `stall_status_checks`.
+    status_check_stalled: tokio::sync::Notify,
     /// While set, `make_payment` never returns.
     stall_dispatch: AtomicBool,
     stall_stop: AtomicBool,
@@ -38,6 +41,9 @@ struct NoEventPendingBackend {
     /// Notified when a `make_payment` call has been received.
     dispatch_reached: tokio::sync::Notify,
     spent_msat: Option<u64>,
+    check_errors_remaining: AtomicUsize,
+    unknown_checks_remaining: AtomicUsize,
+    events: tokio::sync::broadcast::Sender<Event>,
 }
 
 impl NoEventPendingBackend {
@@ -46,6 +52,7 @@ impl NoEventPendingBackend {
             min_fee_reserve: 1.into(),
             percent_fee_reserve: 1.0,
         };
+        let (events, _) = tokio::sync::broadcast::channel(128);
 
         Self {
             inner: FakeWallet::new(
@@ -62,12 +69,47 @@ impl NoEventPendingBackend {
             strip_quote_lookup_id: false,
             amount_mismatch_dispatch_error: false,
             stall_status_checks: AtomicBool::new(false),
+            status_check_stalled: tokio::sync::Notify::new(),
             stall_dispatch: AtomicBool::new(false),
             stall_stop: AtomicBool::new(false),
             release_stop: tokio::sync::Notify::new(),
             dispatch_reached: tokio::sync::Notify::new(),
             spent_msat: None,
+            check_errors_remaining: AtomicUsize::new(0),
+            unknown_checks_remaining: AtomicUsize::new(0),
+            events,
         }
+    }
+
+    fn emit_event(&self, event: Event) {
+        let _ = self.events.send(event);
+    }
+
+    fn emit_payment_successful(
+        &self,
+        quote: &MeltQuote,
+        preimage: &str,
+        total_spent: Amount<CurrencyUnit>,
+    ) {
+        self.emit_event(Event::PaymentSuccessful {
+            quote_id: quote.id.clone(),
+            details: MakePaymentResponse {
+                payment_lookup_id: quote
+                    .request_lookup_id
+                    .clone()
+                    .expect("bolt11 quote has lookup id"),
+                payment_proof: Some(preimage.to_string()),
+                status: MeltQuoteState::Paid,
+                total_spent,
+            },
+        });
+    }
+
+    fn emit_payment_failed(&self, quote_id: &QuoteId, reason: &str) {
+        self.emit_event(Event::PaymentFailed {
+            quote_id: quote_id.clone(),
+            reason: reason.to_string(),
+        });
     }
 
     /// Simulates backends (e.g. bolt12) that cannot provide a lookup id at
@@ -151,7 +193,16 @@ impl MintPayment for NoEventPendingBackend {
     async fn wait_payment_event(
         &self,
     ) -> Result<Pin<Box<dyn Stream<Item = Event> + Send>>, Self::Err> {
-        Ok(Box::pin(futures::stream::pending()))
+        let rx = self.events.subscribe();
+        Ok(Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+            loop {
+                match rx.recv().await {
+                    Ok(event) => return Some((event, rx)),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        })))
     }
 
     fn is_payment_event_stream_active(&self) -> bool {
@@ -174,32 +225,32 @@ impl MintPayment for NoEventPendingBackend {
         payment_identifier: &PaymentIdentifier,
     ) -> Result<MakePaymentResponse, Self::Err> {
         if self.stall_status_checks.load(Ordering::SeqCst) {
+            self.status_check_stalled.notify_one();
             return futures::future::pending().await;
         }
+        let attempts = self.status_checks.fetch_add(1, Ordering::SeqCst) + 1;
+        let status = if attempts < self.settle_after_checks {
+            MeltQuoteState::Pending
+        } else if crate::test_helpers::mint::take_counter(&self.check_errors_remaining) {
+            return Err(payment::Error::Custom(
+                "transient backend status lookup error".to_string(),
+            ));
+        } else if crate::test_helpers::mint::take_counter(&self.unknown_checks_remaining) {
+            MeltQuoteState::Unknown
+        } else {
+            self.final_status.unwrap_or(MeltQuoteState::Pending)
+        };
+
         let mut response = self
             .inner
             .check_outgoing_payment(payment_identifier)
             .await?;
-        let attempts = self.status_checks.fetch_add(1, Ordering::SeqCst) + 1;
-        if attempts < self.settle_after_checks {
-            response.status = MeltQuoteState::Pending;
-            response.payment_proof = None;
-            response.total_spent = Amount::new(0, CurrencyUnit::Sat);
-            return Ok(response);
-        }
-
-        let Some(final_status) = self.final_status else {
-            response.status = MeltQuoteState::Pending;
-            response.payment_proof = None;
-            response.total_spent = Amount::new(0, CurrencyUnit::Sat);
-            return Ok(response);
-        };
-
-        response.status = final_status;
-        if let Some(spent_msat) = self.spent_msat {
-            response.total_spent = Amount::new(spent_msat, CurrencyUnit::Msat);
-        }
-        if final_status != MeltQuoteState::Paid {
+        response.status = status;
+        if status == MeltQuoteState::Paid {
+            if let Some(spent_msat) = self.spent_msat {
+                response.total_spent = Amount::new(spent_msat, CurrencyUnit::Msat);
+            }
+        } else {
             response.payment_proof = None;
             response.total_spent = Amount::new(0, CurrencyUnit::Sat);
         }
@@ -225,6 +276,24 @@ where
         + Sync
         + 'static,
 {
+    build_pending_test_mint_with_signatory(db, backend, |signatory| signatory).await
+}
+
+async fn build_pending_test_mint_with_signatory<DB, F>(
+    db: Arc<DB>,
+    backend: Arc<dyn MintPayment<Err = payment::Error> + Send + Sync>,
+    wrap_signatory: F,
+) -> Result<Arc<Mint>, Error>
+where
+    DB: cdk_common::database::MintDatabase<cdk_common::database::Error>
+        + cdk_common::database::MintKeysDatabase<Err = cdk_common::database::Error>
+        + Send
+        + Sync
+        + 'static,
+    F: FnOnce(
+        Arc<dyn cdk_signatory::signatory::Signatory + Send + Sync>,
+    ) -> Arc<dyn cdk_signatory::signatory::Signatory + Send + Sync>,
+{
     let mut mint_builder = MintBuilder::new(db.clone());
 
     mint_builder
@@ -237,11 +306,23 @@ where
         .await?;
 
     let mnemonic = bip39::Mnemonic::generate(12).map_err(|e| Error::Custom(e.to_string()))?;
+    let db_signatory = Arc::new(
+        cdk_signatory::db_signatory::DbSignatory::new(
+            db,
+            &mnemonic.to_seed_normalized(""),
+            mint_builder.supported_units().clone(),
+            HashMap::new(),
+        )
+        .await?,
+    );
+    let signatory = wrap_signatory(Arc::new(cdk_signatory::embedded::Service::new(
+        db_signatory,
+    )));
     let mint = mint_builder
         .with_name("test mint".to_string())
         .with_description("test mint for async melt tests".to_string())
         .with_urls(vec!["https://test-mint".to_string()])
-        .build_with_seed(db.clone(), &mnemonic.to_seed_normalized(""))
+        .build_with_signatory(signatory)
         .await?;
 
     mint.set_quote_ttl(QuoteTTL::new(10000, 10000)).await?;
@@ -592,8 +673,6 @@ async fn pending_melt_wait_resolves_via_external_successful_event() {
 
     // Simulate an async event arriving while the wait loop is running.
     let event_mint = Arc::clone(&mint);
-    let event_localstore = mint.localstore();
-    let event_pubsub = mint.pubsub_manager();
     let event_quote_id = quote.id.clone();
     let total_spent = quote.amount();
     let lookup_id = PaymentIdentifier::CustomId(quote.id.to_string());
@@ -606,14 +685,9 @@ async fn pending_melt_wait_resolves_via_external_successful_event() {
             status: MeltQuoteState::Paid,
             total_spent,
         };
-        Mint::handle_successful_melt_payment_event(
-            &event_mint,
-            &event_localstore,
-            &event_pubsub,
-            &event_quote_id,
-            payment_result,
-        )
-        .await
+        event_mint
+            .handle_successful_melt_payment_event(&event_quote_id, payment_result)
+            .await
     });
 
     let response = pending.await.unwrap();
@@ -640,6 +714,30 @@ async fn pending_melt_wait_resolves_via_external_successful_event() {
         sagas.is_empty(),
         "saga should be deleted after successful finalization"
     );
+}
+
+#[tokio::test]
+async fn pending_melt_failure_event_releases_proofs_without_wallet_polling() {
+    // Dispatch verification sees Pending; the failure event's authoritative
+    // recheck sees Failed. No wallet quote poll is needed to release the funds.
+    let backend = Arc::new(NoEventPendingBackend::new(2, Some(MeltQuoteState::Failed)));
+    let f = setup_pending_melt(backend, false).await;
+
+    for _ in 0..2 {
+        // Replayed terminal events must be harmless after compensation.
+        f.mint
+            .handle_failed_melt_payment_event(&f.quote.id)
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(f.pending.await.unwrap().state(), MeltQuoteState::Unpaid);
+    assert_eq!(
+        stored_melt_quote(&f.mint, &f.quote.id).await.state,
+        MeltQuoteState::Unpaid
+    );
+    assert_melt_cleanup(&f.mint, &f.quote.id, &f.input_ys, None).await;
+    f.mint.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -1581,4 +1679,868 @@ async fn stop_releases_status_check_waiting_for_the_quote_lock() {
         .unwrap();
     assert_eq!(report.aborted, 0);
     assert_eq!(mint.operations.active(), 0);
+}
+
+async fn wait_within<F>(msg: &str, future: F) -> F::Output
+where
+    F: IntoFuture,
+{
+    tokio::time::timeout(Duration::from_secs(5), future)
+        .await
+        .expect(msg)
+}
+
+async fn stored_melt_quote(mint: &Arc<Mint>, quote_id: &QuoteId) -> MeltQuote {
+    mint.localstore()
+        .get_melt_quote(quote_id)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn assert_change_sum(
+    change: Option<&Vec<cdk_common::nuts::BlindSignature>>,
+    expected: u64,
+    msg: &str,
+) {
+    let change = change.expect(msg);
+    assert_eq!(
+        Amount::try_sum(change.iter().map(|sig| sig.amount)).unwrap(),
+        Amount::from(expected)
+    );
+}
+
+async fn wait_for_unlocked_payment_pending(
+    mint: &Arc<Mint>,
+    quote_id: &QuoteId,
+) -> (uuid::Uuid, MeltQuote) {
+    wait_within("pending melt should reach unlocked PaymentPending", async {
+        loop {
+            if let Some(saga) = mint
+                .localstore()
+                .get_melt_saga_by_quote_id(quote_id)
+                .await
+                .unwrap()
+            {
+                if saga.state == SagaStateEnum::Melt(MeltSagaState::PaymentPending) {
+                    let current = stored_melt_quote(mint, quote_id).await;
+                    if !current.is_locked() {
+                        break (saga.operation_id, current);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+}
+
+async fn assert_melt_cleanup(
+    mint: &Arc<Mint>,
+    quote_id: &QuoteId,
+    input_ys: &[cdk_common::nuts::PublicKey],
+    expected_proof_state: Option<cdk_common::State>,
+) {
+    let states = mint.localstore().get_proofs_states(input_ys).await.unwrap();
+    assert!(states.iter().all(|state| *state == expected_proof_state));
+    assert!(mint
+        .localstore()
+        .get_melt_saga_by_quote_id(quote_id)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+async fn set_melt_saga_state(
+    mint: &Arc<Mint>,
+    saga_op_id: &uuid::Uuid,
+    state: MeltSagaState,
+    clear_finalization_data: bool,
+) {
+    let mut tx = mint.localstore().begin_transaction().await.unwrap();
+    let mut saga = tx
+        .get_saga_for_update(saga_op_id)
+        .await
+        .unwrap()
+        .expect("saga exists");
+    let target = SagaStateEnum::Melt(state);
+    if clear_finalization_data {
+        tx.update_acquired_saga_with_finalization_data(&mut saga, target, None)
+            .await
+            .unwrap();
+    } else {
+        tx.update_acquired_saga(&mut saga, target).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn pending_mpp_settlement_event_calculates_change_from_local_shard_spend() {
+    let backend = Arc::new(NoEventPendingBackend::new(usize::MAX, None));
+    let mint = create_pending_test_mint(Arc::clone(&backend) as _)
+        .await
+        .unwrap();
+
+    // Full invoice is 100_000 sat, while this mint only contributes a 3_000 sat NUT-15 shard.
+    let fake_description = FakeInvoiceDescription {
+        pay_invoice_state: MeltQuoteState::Paid,
+        check_payment_state: MeltQuoteState::Paid,
+        pay_err: false,
+        check_err: false,
+    };
+    let invoice = create_fake_invoice(
+        100_000_000,
+        serde_json::to_string(&fake_description).expect("fake invoice description"),
+    );
+    let quote_response = mint
+        .get_melt_quote(cdk_common::melt::MeltQuoteRequest::Bolt11(
+            MeltQuoteBolt11Request {
+                request: invoice,
+                unit: CurrencyUnit::Sat,
+                options: Some(cdk_common::nuts::MeltOptions::Mpp {
+                    mpp: cdk_common::nuts::Mpp {
+                        amount: Amount::from(3_000_000),
+                    },
+                }),
+            },
+        ))
+        .await
+        .expect("partial MPP melt quote should be created");
+    let quote = mint
+        .localstore()
+        .get_melt_quote(quote_response.quote().expect("single-quote method"))
+        .await
+        .unwrap()
+        .expect("quote exists");
+
+    let proofs = mint_test_proofs(&mint, Amount::from(6_000)).await.unwrap();
+    let (outputs, _) =
+        crate::test_helpers::mint::create_test_blinded_messages(&mint, Amount::from(4_095))
+            .await
+            .unwrap();
+    let pending = mint
+        .melt(&cdk_common::nuts::MeltRequest::new(
+            quote.id.clone(),
+            proofs,
+            Some(outputs),
+        ))
+        .await
+        .unwrap();
+    wait_for_unlocked_payment_pending(&mint, &quote.id).await;
+
+    // Deliver local shard spend (3_000_250 msat -> 3_001 sat ceil) via live event stream.
+    backend.emit_payment_successful(
+        &quote,
+        "mpp-shard-preimage",
+        Amount::new(3_000_250, CurrencyUnit::Msat),
+    );
+
+    let response = wait_within("MPP melt should finalize via event stream", pending)
+        .await
+        .unwrap();
+    assert_eq!(response.state(), MeltQuoteState::Paid);
+    assert_change_sum(response.change(), 2_999, "MPP shard should return change");
+    mint.stop().await.unwrap();
+}
+
+struct PendingMeltFixture {
+    mint: Arc<Mint>,
+    quote: MeltQuote,
+    saga_op_id: uuid::Uuid,
+    input_ys: Vec<cdk_common::nuts::PublicKey>,
+    pending: crate::mint::PendingMelt,
+}
+
+struct FailingBlindSignatory {
+    inner: Arc<dyn cdk_signatory::signatory::Signatory + Send + Sync>,
+    fail_remaining: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl cdk_signatory::signatory::Signatory for FailingBlindSignatory {
+    fn name(&self) -> String {
+        self.inner.name()
+    }
+
+    async fn blind_sign(
+        &self,
+        blinded_messages: Vec<cdk_common::nuts::BlindedMessage>,
+        admission: cdk_common::work_pool::Admission,
+    ) -> Result<Vec<cdk_common::nuts::BlindSignature>, cdk_common::Error> {
+        if crate::test_helpers::mint::take_counter(&self.fail_remaining) {
+            return Err(cdk_common::Error::Internal);
+        }
+        self.inner.blind_sign(blinded_messages, admission).await
+    }
+
+    async fn verify_proofs(&self, proofs: Proofs) -> Result<(), cdk_common::Error> {
+        self.inner.verify_proofs(proofs).await
+    }
+
+    async fn keysets(
+        &self,
+    ) -> Result<cdk_signatory::signatory::SignatoryKeysets, cdk_common::Error> {
+        self.inner.keysets().await
+    }
+
+    async fn subscribe_keysets(
+        &self,
+    ) -> Result<
+        tokio::sync::watch::Receiver<cdk_signatory::signatory::SignatoryKeysets>,
+        cdk_common::Error,
+    > {
+        self.inner.subscribe_keysets().await
+    }
+
+    async fn rotate_keyset(
+        &self,
+        args: cdk_signatory::signatory::RotateKeyArguments,
+    ) -> Result<cdk_signatory::signatory::SignatoryKeySet, cdk_common::Error> {
+        self.inner.rotate_keyset(args).await
+    }
+
+    async fn reconstruct_dleq(
+        &self,
+        args: Vec<cdk_signatory::signatory::ReconstructDleqArguments>,
+    ) -> Result<Vec<cdk_common::nuts::BlindSignature>, cdk_common::Error> {
+        self.inner.reconstruct_dleq(args).await
+    }
+}
+
+async fn setup_pending_melt_with_mint(mint: Arc<Mint>, with_change: bool) -> PendingMeltFixture {
+    let proofs = mint_test_proofs(&mint, Amount::from(10_000)).await.unwrap();
+    let input_ys = proofs.ys().unwrap();
+    let quote = create_test_melt_quote(&mint, Amount::from(9_000)).await;
+    let request = if with_change {
+        let (outputs, _) =
+            crate::test_helpers::mint::create_test_blinded_messages(&mint, Amount::from(1_023))
+                .await
+                .unwrap();
+        cdk_common::nuts::MeltRequest::new(quote.id.clone(), proofs, Some(outputs))
+    } else {
+        create_test_melt_request(&proofs, &quote)
+    };
+    let pending = mint.melt(&request).await.unwrap();
+    let (saga_op_id, quote) = wait_for_unlocked_payment_pending(&mint, &quote.id).await;
+    PendingMeltFixture {
+        mint,
+        quote,
+        saga_op_id,
+        input_ys,
+        pending,
+    }
+}
+
+async fn setup_pending_melt(
+    backend: Arc<NoEventPendingBackend>,
+    with_change: bool,
+) -> PendingMeltFixture {
+    let mint = create_pending_test_mint(backend as _).await.unwrap();
+    setup_pending_melt_with_mint(mint, with_change).await
+}
+
+async fn start_pending_single_proof_melt(
+    mint: &Arc<Mint>,
+    proof: cdk_common::nuts::Proof,
+) -> (MeltQuote, crate::mint::PendingMelt) {
+    let quote = create_test_melt_quote(mint, Amount::from(1_000)).await;
+    let pending = mint
+        .melt(&create_test_melt_request(&vec![proof], &quote))
+        .await
+        .unwrap();
+    let (_, quote) = wait_for_unlocked_payment_pending(mint, &quote.id).await;
+    (quote, pending)
+}
+
+#[tokio::test]
+async fn payment_failed_event_retries_after_transient_recheck_error_without_polling() {
+    let backend = Arc::new(NoEventPendingBackend::new(2, Some(MeltQuoteState::Failed)));
+    backend.check_errors_remaining.store(2, Ordering::SeqCst);
+    let f = setup_pending_melt(Arc::clone(&backend), false).await;
+
+    backend.emit_payment_failed(&f.quote.id, "route failed");
+
+    let response = wait_within(
+        "PaymentWaiter retry should compensate melt without wallet polling",
+        f.pending,
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.state(), MeltQuoteState::Unpaid);
+    assert_eq!(backend.check_errors_remaining.load(Ordering::SeqCst), 0);
+    assert_melt_cleanup(&f.mint, &f.quote.id, &f.input_ys, None).await;
+    f.mint.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn payment_successful_event_retries_after_competing_lease_releases_without_polling() {
+    let backend = Arc::new(NoEventPendingBackend::new(usize::MAX, None));
+    let mut f = setup_pending_melt(Arc::clone(&backend), false).await;
+
+    let mut competing_lease = crate::mint::melt::lease::MeltLease::claim(
+        &f.mint.localstore(),
+        &mut f.quote,
+        &f.mint.operations,
+    )
+    .await
+    .unwrap()
+    .expect("competing lease claim should succeed");
+
+    let deferred = f.mint.melt_event_test_hooks.deferred.notified();
+    backend.emit_payment_successful(&f.quote, "competing-lease-preimage", f.quote.amount());
+
+    wait_within(
+        "PaymentWaiter must observe the held lease and schedule a retry",
+        deferred,
+    )
+    .await;
+    assert_eq!(
+        stored_melt_quote(&f.mint, &f.quote.id).await.state,
+        MeltQuoteState::Pending
+    );
+
+    competing_lease.release().await;
+
+    let response = wait_within(
+        "PaymentWaiter retry should finalize melt once competing lease releases",
+        f.pending,
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.state(), MeltQuoteState::Paid);
+    assert_melt_cleanup(
+        &f.mint,
+        &f.quote.id,
+        &f.input_ys,
+        Some(cdk_common::State::Spent),
+    )
+    .await;
+    f.mint.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn payment_failed_event_retries_after_transient_internal_settlement_lookup_error() {
+    let backend = Arc::new(NoEventPendingBackend::new(2, Some(MeltQuoteState::Failed)));
+    let f = setup_pending_melt(Arc::clone(&backend), false).await;
+
+    let deferred = f.mint.melt_event_test_hooks.deferred.notified();
+    f.mint
+        .melt_event_test_hooks
+        .fail_internal_settlement_checks
+        .store(1, Ordering::SeqCst);
+    backend.emit_payment_failed(&f.quote.id, "route failed");
+
+    wait_within(
+        "transient internal-settlement DB failure must defer and schedule a retry",
+        deferred,
+    )
+    .await;
+
+    let response = wait_within(
+        "PaymentWaiter retry should compensate melt after DB recovers",
+        f.pending,
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.state(), MeltQuoteState::Unpaid);
+    assert_eq!(
+        f.mint
+            .melt_event_test_hooks
+            .fail_internal_settlement_checks
+            .load(Ordering::SeqCst),
+        0
+    );
+    assert_melt_cleanup(&f.mint, &f.quote.id, &f.input_ys, None).await;
+    f.mint.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn payment_failed_event_retries_after_inconclusive_recheck_until_terminal() {
+    for (settle_after_checks, unknown_checks) in [(2, 1), (3, 0)] {
+        let backend = Arc::new(NoEventPendingBackend::new(
+            settle_after_checks,
+            Some(MeltQuoteState::Failed),
+        ));
+        backend
+            .unknown_checks_remaining
+            .store(unknown_checks, Ordering::SeqCst);
+        let f = setup_pending_melt(Arc::clone(&backend), false).await;
+
+        let deferred = f.mint.melt_event_test_hooks.deferred.notified();
+        backend.emit_payment_failed(&f.quote.id, "inconclusive recheck");
+        wait_within(
+            "inconclusive Pending/Unknown recheck must defer and schedule a retry",
+            deferred,
+        )
+        .await;
+
+        let response = wait_within(
+            "retry after inconclusive recheck should release proofs without polling",
+            f.pending,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.state(), MeltQuoteState::Unpaid);
+        assert_eq!(backend.unknown_checks_remaining.load(Ordering::SeqCst), 0);
+        assert!(backend.status_checks.load(Ordering::SeqCst) >= settle_after_checks);
+        assert_melt_cleanup(&f.mint, &f.quote.id, &f.input_ys, None).await;
+        f.mint.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn payment_failed_event_reconciling_to_paid_resumes_finalizing_saga_after_change_error() {
+    let mut backend = NoEventPendingBackend::new(2, Some(MeltQuoteState::Paid));
+    backend.spent_msat = Some(9_000_001);
+    let backend = Arc::new(backend);
+
+    let fail_blind_sign = Arc::new(AtomicUsize::new(0));
+    let db = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+    let mint = build_pending_test_mint_with_signatory(db, Arc::clone(&backend) as _, |inner| {
+        Arc::new(FailingBlindSignatory {
+            inner,
+            fail_remaining: Arc::clone(&fail_blind_sign),
+        })
+    })
+    .await
+    .unwrap();
+    let f = setup_pending_melt_with_mint(mint, true).await;
+
+    fail_blind_sign.store(1, Ordering::SeqCst);
+    backend.emit_payment_failed(&f.quote.id, "spurious failure notification");
+
+    let response = wait_within(
+        "PaymentWaiter retry should resume Finalizing saga without wallet polling",
+        f.pending,
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.state(), MeltQuoteState::Paid);
+    assert_eq!(fail_blind_sign.load(Ordering::SeqCst), 0);
+    assert_change_sum(
+        response.change(),
+        999,
+        "resumed finalization should return signed change",
+    );
+    assert_melt_cleanup(
+        &f.mint,
+        &f.quote.id,
+        &f.input_ys,
+        Some(cdk_common::State::Spent),
+    )
+    .await;
+    f.mint.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn payment_failed_event_compensates_terminal_or_setup_sagas_without_backend() {
+    for state in [MeltSagaState::PaymentFailed, MeltSagaState::SetupComplete] {
+        let backend = Arc::new(NoEventPendingBackend::new(usize::MAX, None));
+        let f = setup_pending_melt(Arc::clone(&backend), false).await;
+        set_melt_saga_state(&f.mint, &f.saga_op_id, state.clone(), false).await;
+
+        backend.stall_status_checks.store(true, Ordering::SeqCst);
+        backend.emit_payment_failed(&f.quote.id, "direct compensation");
+
+        let response = wait_within(
+            "saga should compensate directly without calling backend",
+            f.pending,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.state(), MeltQuoteState::Unpaid);
+        assert_eq!(
+            f.mint
+                .melt_event_test_hooks
+                .retries_scheduled
+                .load(Ordering::SeqCst),
+            0,
+            "{state:?} compensation must not schedule retries"
+        );
+        assert_melt_cleanup(&f.mint, &f.quote.id, &f.input_ys, None).await;
+        f.mint.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn legacy_finalizing_saga_retries_after_transient_backend_error_on_failed_event() {
+    let mut backend = NoEventPendingBackend::new(2, Some(MeltQuoteState::Paid));
+    backend.spent_msat = Some(9_000_001);
+    backend.check_errors_remaining.store(1, Ordering::SeqCst);
+    let backend = Arc::new(backend);
+    let f = setup_pending_melt(Arc::clone(&backend), true).await;
+    set_melt_saga_state(&f.mint, &f.saga_op_id, MeltSagaState::Finalizing, true).await;
+
+    let deferred = f.mint.melt_event_test_hooks.deferred.notified();
+    backend.emit_payment_failed(&f.quote.id, "legacy finalizing recovery");
+
+    wait_within(
+        "transient legacy Finalizing lookup failure must defer and schedule retry",
+        deferred,
+    )
+    .await;
+
+    let response = wait_within(
+        "PaymentWaiter retry should finalize legacy Finalizing saga once backend returns Paid",
+        f.pending,
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.state(), MeltQuoteState::Paid);
+    assert_eq!(backend.check_errors_remaining.load(Ordering::SeqCst), 0);
+    assert_change_sum(
+        response.change(),
+        999,
+        "recovered legacy Finalizing saga should return signed change",
+    );
+    assert_melt_cleanup(
+        &f.mint,
+        &f.quote.id,
+        &f.input_ys,
+        Some(cdk_common::State::Spent),
+    )
+    .await;
+    f.mint.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn stop_joins_paused_payment_retry_and_its_lease_cleanup() {
+    let backend = Arc::new(NoEventPendingBackend::new(usize::MAX, None));
+    let f = setup_pending_melt(Arc::clone(&backend), false).await;
+
+    let deferred = f.mint.melt_event_test_hooks.deferred.notified();
+    let stalled = backend.status_check_stalled.notified();
+    backend.emit_payment_failed(&f.quote.id, "transient failure");
+    wait_within("PaymentWaiter should spawn a retry task", deferred).await;
+
+    backend.stall_status_checks.store(true, Ordering::SeqCst);
+    wait_within(
+        "spawned retry task should claim the lease and enter check_outgoing_payment",
+        stalled,
+    )
+    .await;
+    assert!(
+        stored_melt_quote(&f.mint, &f.quote.id).await.is_locked(),
+        "paused retry task should hold the melt lease before shutdown"
+    );
+
+    f.mint
+        .stop_with_timeout(Duration::from_secs(5))
+        .await
+        .expect("stop should join paused retry task and its lease cleanup cleanly");
+    assert!(
+        !stored_melt_quote(&f.mint, &f.quote.id).await.is_locked(),
+        "melt lease must already be released when stop_with_timeout returns Ok"
+    );
+
+    let checks_after_stop = backend.status_checks.load(Ordering::SeqCst);
+    backend.stall_status_checks.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        backend.status_checks.load(Ordering::SeqCst),
+        checks_after_stop,
+        "no retry task may remain running after successful stop"
+    );
+}
+
+#[tokio::test]
+async fn stop_cancels_stalled_payment_failed_on_message_and_releases_lease() {
+    let backend = Arc::new(NoEventPendingBackend::new(usize::MAX, None));
+    let f = setup_pending_melt(Arc::clone(&backend), false).await;
+
+    let stalled = backend.status_check_stalled.notified();
+    backend.stall_status_checks.store(true, Ordering::SeqCst);
+    backend.emit_payment_failed(&f.quote.id, "stalled in-flight on_message");
+
+    wait_within(
+        "PaymentWaiter::on_message should claim lease and enter check_outgoing_payment",
+        stalled,
+    )
+    .await;
+    assert!(
+        stored_melt_quote(&f.mint, &f.quote.id).await.is_locked(),
+        "in-flight on_message should hold the melt lease before shutdown"
+    );
+
+    // Must complete well below STOP_GRACE (5s) and PAYMENT_STATUS_TIMEOUT (10s).
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        f.mint.stop_with_timeout(Duration::from_secs(5)),
+    )
+    .await
+    .expect("stop should cancel stalled on_message without waiting for STOP_GRACE")
+    .expect("stop should succeed cleanly when cancelling stalled on_message");
+
+    assert!(
+        !stored_melt_quote(&f.mint, &f.quote.id).await.is_locked(),
+        "melt lease must already be released when stop_with_timeout returns Ok"
+    );
+}
+
+#[tokio::test]
+async fn payment_failed_event_does_not_overwrite_paid_quote_saga_to_payment_failed() {
+    let backend = Arc::new(NoEventPendingBackend::new(2, Some(MeltQuoteState::Failed)));
+    let f = setup_pending_melt(Arc::clone(&backend), false).await;
+
+    {
+        let mut tx = f.mint.localstore().begin_transaction().await.unwrap();
+        let mut stored_quote = tx.get_melt_quote(&f.quote.id).await.unwrap().unwrap();
+        tx.update_melt_quote_state(&mut stored_quote, MeltQuoteState::Paid, None)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    f.mint
+        .handle_failed_melt_payment_event(&f.quote.id)
+        .await
+        .unwrap();
+
+    let saga = f
+        .mint
+        .localstore()
+        .get_melt_saga_by_quote_id(&f.quote.id)
+        .await
+        .unwrap()
+        .expect("saga should remain untouched");
+    assert_eq!(
+        saga.state,
+        SagaStateEnum::Melt(MeltSagaState::PaymentPending),
+        "PaymentFailed must never overwrite an already-Paid quote's saga to PaymentFailed"
+    );
+
+    // Also verify the lower-level outcome processor refuses to persist PaymentFailed
+    // for an already-Paid quote.
+    let mut paid_quote = stored_melt_quote(&f.mint, &f.quote.id).await;
+    let failed_response = MakePaymentResponse {
+        payment_lookup_id: paid_quote
+            .request_lookup_id
+            .clone()
+            .expect("bolt11 quote has lookup id"),
+        payment_proof: None,
+        status: MeltQuoteState::Failed,
+        total_spent: Amount::new(0, CurrencyUnit::Sat),
+    };
+    crate::mint::saga_recovery::process_melt_saga_outcome(
+        &saga,
+        &mut paid_quote,
+        &failed_response,
+        &f.mint.localstore(),
+        &f.mint.pubsub_manager(),
+        &f.mint,
+    )
+    .await
+    .unwrap();
+    let saga_after = f
+        .mint
+        .localstore()
+        .get_melt_saga_by_quote_id(&f.quote.id)
+        .await
+        .unwrap()
+        .expect("saga should still remain untouched");
+    assert_eq!(
+        saga_after.state,
+        SagaStateEnum::Melt(MeltSagaState::PaymentPending),
+        "persist_permanent_payment_failure must not overwrite a Paid quote's saga"
+    );
+    f.mint.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn non_retryable_payment_event_error_does_not_schedule_retry() {
+    let backend = Arc::new(NoEventPendingBackend::new(usize::MAX, None));
+    let f1 = setup_pending_melt(Arc::clone(&backend), false).await;
+
+    // Create a second pending melt on the same mint as a FIFO barrier on the
+    // broadcast event stream.
+    let f2 = setup_pending_melt_with_mint(Arc::clone(&f1.mint), false).await;
+
+    // total_spent < quote.amount() triggers deterministic Error::IncorrectQuoteAmount.
+    backend.emit_payment_successful(
+        &f1.quote,
+        "underpaid-preimage",
+        Amount::new(1, CurrencyUnit::Sat),
+    );
+    // Emit a valid PaymentSuccessful for f2 right after; once f2 settles,
+    // f1's on_message + handle_melt_event have finished.
+    backend.emit_payment_successful(&f2.quote, "barrier-preimage", f2.quote.amount());
+
+    let response_2 = wait_within("barrier quote should finalize", f2.pending)
+        .await
+        .unwrap();
+    assert_eq!(response_2.state(), MeltQuoteState::Paid);
+    assert_eq!(
+        f1.mint
+            .melt_event_test_hooks
+            .retries_scheduled
+            .load(Ordering::SeqCst),
+        0,
+        "deterministic IncorrectQuoteAmount must not schedule an infinite retry task"
+    );
+    f1.mint.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn deferred_melt_retries_enforce_population_bound_on_indefinitely_pending_events() {
+    const MAX_TRACKED: usize = 3;
+    const PENDING_QUOTES: usize = 8;
+
+    let backend = Arc::new(NoEventPendingBackend::new(usize::MAX, None));
+    let mint = create_pending_test_mint(Arc::clone(&backend) as _)
+        .await
+        .unwrap();
+    mint.melt_event_test_hooks
+        .max_tracked_override
+        .store(MAX_TRACKED, Ordering::SeqCst);
+
+    // 4094 = 2 + 4 + 8 + ... + 2048 yields 11 distinct proofs >= 2 sat from a
+    // single mint quote (1 sat melt + 1 sat fee reserve = 2 sat per quote).
+    let mut proofs = mint_test_proofs(&mint, Amount::from(4_094)).await.unwrap();
+    assert!(proofs.len() > PENDING_QUOTES);
+
+    let mut pending_quotes = Vec::with_capacity(PENDING_QUOTES);
+    let mut _pending_handles = Vec::with_capacity(PENDING_QUOTES);
+    for _ in 0..PENDING_QUOTES {
+        let proof = proofs.pop().expect("enough proofs minted");
+        let (quote, pending) = start_pending_single_proof_melt(&mint, proof).await;
+        pending_quotes.push(quote);
+        _pending_handles.push(pending);
+    }
+
+    let barrier_proof = proofs.pop().expect("barrier proof minted");
+    let (barrier_quote, barrier_pending) =
+        start_pending_single_proof_melt(&mint, barrier_proof).await;
+
+    for quote in &pending_quotes {
+        backend.emit_payment_failed(&quote.id, "indefinitely pending");
+    }
+    backend.emit_payment_successful(
+        &barrier_quote,
+        "barrier-paid-preimage",
+        barrier_quote.amount(),
+    );
+
+    let barrier_response = wait_within("barrier quote should finalize", barrier_pending)
+        .await
+        .unwrap();
+    assert_eq!(barrier_response.state(), MeltQuoteState::Paid);
+
+    // Wait briefly so the scheduler drains all buffered channel items and runs
+    // at least one backoff tick across the tracked entries.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let peak = mint
+        .melt_event_test_hooks
+        .peak_active_retries
+        .load(Ordering::SeqCst);
+    let active = mint
+        .melt_event_test_hooks
+        .active_retries
+        .load(Ordering::SeqCst);
+    let dropped = mint
+        .melt_event_test_hooks
+        .retries_dropped_at_capacity
+        .load(Ordering::SeqCst);
+
+    assert!(
+        peak > 0 && peak <= MAX_TRACKED,
+        "peak tracked retries ({peak}) must stay within configured bound ({MAX_TRACKED})"
+    );
+    assert!(
+        active <= MAX_TRACKED,
+        "active tracked retries ({active}) must stay within configured bound ({MAX_TRACKED})"
+    );
+    assert!(
+        dropped >= PENDING_QUOTES - MAX_TRACKED,
+        "excess indefinitely pending quotes must be dropped at capacity (dropped={dropped})"
+    );
+
+    // Dropped quotes still retain their durable saga rows for polling or startup recovery.
+    for quote in &pending_quotes {
+        assert!(
+            mint.localstore()
+                .get_melt_saga_by_quote_id(&quote.id)
+                .await
+                .unwrap()
+                .is_some(),
+            "durable saga must remain intact for quote {}",
+            quote.id
+        );
+    }
+
+    mint.stop_with_timeout(Duration::from_secs(5))
+        .await
+        .expect("stop should cleanly join bounded retry scheduler");
+    assert_eq!(
+        mint.melt_event_test_hooks
+            .active_retries
+            .load(Ordering::SeqCst),
+        0
+    );
+    for quote in &pending_quotes {
+        assert!(
+            !stored_melt_quote(&mint, &quote.id).await.is_locked(),
+            "melt lease must be released after stop for quote {}",
+            quote.id
+        );
+    }
+}
+
+#[tokio::test]
+async fn indefinitely_pending_melt_event_retries_expire_after_max_attempts() {
+    let backend = Arc::new(NoEventPendingBackend::new(usize::MAX, None));
+    let f = setup_pending_melt(Arc::clone(&backend), false).await;
+    f.mint
+        .melt_event_test_hooks
+        .max_attempts_override
+        .store(3, Ordering::SeqCst);
+
+    let checks_before_event = backend.status_checks.load(Ordering::SeqCst);
+    backend.emit_payment_failed(&f.quote.id, "indefinitely pending");
+
+    wait_within(
+        "indefinitely pending retry entry should expire after max attempts",
+        async {
+            loop {
+                if f.mint
+                    .melt_event_test_hooks
+                    .retries_exhausted
+                    .load(Ordering::SeqCst)
+                    >= 1
+                    && f.mint
+                        .melt_event_test_hooks
+                        .active_retries
+                        .load(Ordering::SeqCst)
+                        == 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await;
+
+    let checks_after_expiry = backend.status_checks.load(Ordering::SeqCst);
+    assert_eq!(
+        checks_after_expiry - checks_before_event,
+        4,
+        "expected 1 initial check plus 3 scheduled retry attempts"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        backend.status_checks.load(Ordering::SeqCst),
+        checks_after_expiry,
+        "expired retry entry must stop polling the backend"
+    );
+    assert!(
+        f.mint
+            .localstore()
+            .get_melt_saga_by_quote_id(&f.quote.id)
+            .await
+            .unwrap()
+            .is_some(),
+        "durable saga must remain intact for polling or startup recovery after retry expiry"
+    );
+    f.mint.stop().await.unwrap();
 }

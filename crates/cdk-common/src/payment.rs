@@ -3,6 +3,9 @@
 use std::convert::Infallible;
 use std::fmt;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use cashu::util::hex;
@@ -898,6 +901,77 @@ where
 /// Type alias for Mint Payment trait
 pub type DynMintPayment = std::sync::Arc<dyn MintPayment<Err = Error> + Send + Sync>;
 
+/// Stream wrapper that tracks whether a payment event stream is active.
+///
+/// Marks `active_flag` as `true` on construction and resets it to `false` once,
+/// either when the wrapped stream terminates (`Poll::Ready(None)`) or when the
+/// stream is dropped.
+pub struct ActivePaymentEventStream {
+    inner: Pin<Box<dyn Stream<Item = Event> + Send>>,
+    active_flag: Arc<AtomicBool>,
+    active: bool,
+}
+
+impl fmt::Debug for ActivePaymentEventStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActivePaymentEventStream")
+            .field("active", &self.active)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ActivePaymentEventStream {
+    /// Wrap `inner` and mark `active_flag` as active until the stream ends or is dropped.
+    pub fn new(
+        inner: Pin<Box<dyn Stream<Item = Event> + Send>>,
+        active_flag: Arc<AtomicBool>,
+    ) -> Self {
+        active_flag.store(true, Ordering::SeqCst);
+        Self {
+            inner,
+            active_flag,
+            active: true,
+        }
+    }
+
+    /// Wrap any `Event` stream and return a boxed stream tracking `active_flag`.
+    pub fn boxed<S>(
+        inner: S,
+        active_flag: Arc<AtomicBool>,
+    ) -> Pin<Box<dyn Stream<Item = Event> + Send>>
+    where
+        S: Stream<Item = Event> + Send + 'static,
+    {
+        Box::pin(Self::new(Box::pin(inner), active_flag))
+    }
+
+    fn mark_inactive(&mut self) {
+        if self.active {
+            self.active = false;
+            self.active_flag.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for ActivePaymentEventStream {
+    fn drop(&mut self) {
+        self.mark_inactive();
+    }
+}
+
+impl Stream for ActivePaymentEventStream {
+    type Item = Event;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let poll = this.inner.as_mut().poll_next(cx);
+        if matches!(poll, Poll::Ready(None)) {
+            this.mark_inactive();
+        }
+        poll
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
@@ -981,6 +1055,34 @@ mod tests {
         // Invalid length for bolt12_payment_hash
         let result_bolt12 = PaymentIdentifier::new("bolt12_payment_hash", "00");
         assert!(matches!(result_bolt12, Err(Error::InvalidHash)));
+    }
+
+    #[test]
+    fn active_payment_event_stream_clears_flag_once_on_end_or_drop() {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let active_flag = Arc::new(AtomicBool::new(false));
+        let mut stream = ActivePaymentEventStream::new(
+            Box::pin(futures::stream::empty()),
+            Arc::clone(&active_flag),
+        );
+        assert!(active_flag.load(Ordering::SeqCst));
+
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
+        assert!(!active_flag.load(Ordering::SeqCst));
+
+        // Reassigning evaluates the new stream before dropping the already-ended
+        // stream; the old stream's Drop must not clear the new stream's flag.
+        stream = ActivePaymentEventStream::new(
+            Box::pin(futures::stream::pending()),
+            Arc::clone(&active_flag),
+        );
+        assert!(active_flag.load(Ordering::SeqCst));
+
+        drop(stream);
+        assert!(!active_flag.load(Ordering::SeqCst));
     }
 }
 

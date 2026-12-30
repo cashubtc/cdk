@@ -6,7 +6,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -127,6 +127,16 @@ fn outgoing_payment_failure_response(
     }
 }
 
+fn cancel_and_renew_token(token: &Mutex<CancellationToken>) {
+    let mut guard = token.lock().unwrap_or_else(|e| e.into_inner());
+    guard.cancel();
+    *guard = CancellationToken::new();
+}
+
+fn current_cancel_token(token: &Mutex<CancellationToken>) -> CancellationToken {
+    token.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// CDK Lightning backend using LDK Node
 ///
 /// Provides Lightning Network functionality for CDK with support for Cashu operations.
@@ -136,12 +146,12 @@ pub struct CdkLdkNode {
     inner: Arc<Node>,
     fee_reserve: FeeReserve,
     kv_store: DynKVStore,
-    wait_invoice_cancel_token: CancellationToken,
+    wait_invoice_cancel_token: Arc<Mutex<CancellationToken>>,
     wait_invoice_is_active: Arc<AtomicBool>,
     sender: tokio::sync::broadcast::Sender<WaitPaymentResponse>,
     receiver: Arc<tokio::sync::broadcast::Receiver<WaitPaymentResponse>>,
     outgoing_payment_sender: tokio::sync::broadcast::Sender<PaymentId>,
-    events_cancel_token: CancellationToken,
+    events_cancel_token: Arc<Mutex<CancellationToken>>,
     web_addr: Option<SocketAddr>,
 }
 
@@ -345,12 +355,12 @@ impl CdkLdkNodeBuilder {
             inner: node.into(),
             fee_reserve: self.fee_reserve,
             kv_store: self.kv_store,
-            wait_invoice_cancel_token: CancellationToken::new(),
+            wait_invoice_cancel_token: Arc::new(Mutex::new(CancellationToken::new())),
             wait_invoice_is_active: Arc::new(AtomicBool::new(false)),
             sender,
             receiver: Arc::new(receiver),
             outgoing_payment_sender,
-            events_cancel_token: CancellationToken::new(),
+            events_cancel_token: Arc::new(Mutex::new(CancellationToken::new())),
             web_addr: None,
         })
     }
@@ -591,12 +601,12 @@ impl CdkLdkNode {
         tracing::info!("Stopping CdkLdkNode");
         // Cancel all tokio tasks
         tracing::info!("Cancelling event handler");
-        self.events_cancel_token.cancel();
+        cancel_and_renew_token(&self.events_cancel_token);
 
         // Cancel any payment event streams
         if self.is_payment_event_stream_active() {
             tracing::info!("Cancelling payment event stream");
-            self.wait_invoice_cancel_token.cancel();
+            self.cancel_payment_event_stream();
         }
 
         // Stop the LDK node
@@ -697,7 +707,7 @@ impl CdkLdkNode {
         let node = self.inner.clone();
         let sender = self.sender.clone();
         let outgoing_payment_sender = self.outgoing_payment_sender.clone();
-        let cancel_token = self.events_cancel_token.clone();
+        let cancel_token = current_cancel_token(&self.events_cancel_token);
 
         tracing::info!("Starting event handler task");
 
@@ -1277,10 +1287,7 @@ impl MintPayment for CdkLdkNode {
     ) -> Result<Pin<Box<dyn Stream<Item = cdk_common::payment::Event> + Send>>, Self::Err> {
         tracing::info!("Starting stream for invoices - wait_any_incoming_payment called");
 
-        // Set active flag to indicate stream is active
-        self.wait_invoice_is_active.store(true, Ordering::SeqCst);
-        tracing::debug!("wait_invoice_is_active set to true");
-
+        let cancel_token = current_cancel_token(&self.wait_invoice_cancel_token);
         let receiver = self.receiver.clone();
 
         tracing::info!("Receiver obtained successfully, creating response stream");
@@ -1289,28 +1296,22 @@ impl MintPayment for CdkLdkNode {
         let response_stream = BroadcastStream::new(receiver.resubscribe());
 
         // Map the stream to handle BroadcastStreamRecvError and wrap in Event
-        let response_stream = response_stream.filter_map(|result| async move {
-            match result {
-                Ok(payment) => Some(cdk_common::payment::Event::PaymentReceived(payment)),
-                Err(err) => {
-                    tracing::warn!("Error in broadcast stream: {}", err);
-                    None
+        let response_stream = response_stream
+            .take_until(cancel_token.cancelled_owned())
+            .filter_map(|result| async move {
+                match result {
+                    Ok(payment) => Some(cdk_common::payment::Event::PaymentReceived(payment)),
+                    Err(err) => {
+                        tracing::warn!("Error in broadcast stream: {}", err);
+                        None
+                    }
                 }
-            }
-        });
+            });
 
-        // Create a combined stream that also handles cancellation
-        let cancel_token = self.wait_invoice_cancel_token.clone();
-        let is_active = self.wait_invoice_is_active.clone();
-
-        let stream = Box::pin(response_stream);
-
-        // Set up a task to clean up when the stream is dropped
-        tokio::spawn(async move {
-            cancel_token.cancelled().await;
-            tracing::info!("wait_invoice stream cancelled");
-            is_active.store(false, Ordering::SeqCst);
-        });
+        let stream = ActivePaymentEventStream::boxed(
+            response_stream,
+            Arc::clone(&self.wait_invoice_is_active),
+        );
 
         tracing::info!("wait_any_incoming_payment returning stream");
         Ok(stream)
@@ -1323,7 +1324,7 @@ impl MintPayment for CdkLdkNode {
 
     /// Cancel payment event stream
     fn cancel_payment_event_stream(&self) {
-        self.wait_invoice_cancel_token.cancel()
+        cancel_and_renew_token(&self.wait_invoice_cancel_token);
     }
 
     /// Check the status of an incoming payment
@@ -1466,9 +1467,12 @@ impl MintPayment for CdkLdkNode {
 
 impl Drop for CdkLdkNode {
     fn drop(&mut self) {
-        tracing::info!("Drop called on CdkLdkNode");
-        self.wait_invoice_cancel_token.cancel();
-        tracing::debug!("Cancelled wait_invoice token in drop");
+        if Arc::strong_count(&self.wait_invoice_cancel_token) == 1 {
+            tracing::info!("Drop called on final CdkLdkNode handle");
+            cancel_and_renew_token(&self.wait_invoice_cancel_token);
+            cancel_and_renew_token(&self.events_cancel_token);
+            tracing::debug!("Cancelled tokens in final CdkLdkNode drop");
+        }
     }
 }
 
@@ -2377,5 +2381,73 @@ mod tests {
                 "corrupt value {corrupt} must be indeterminate"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn payment_event_stream_resumes_after_drop_cancel_and_clone_drop() {
+        let storage = tempfile::tempdir().unwrap();
+        let kv_store = test_kv_store().await;
+        let node = CdkLdkNodeBuilder::new(
+            Network::Regtest,
+            ChainSource::Esplora("http://127.0.0.1:1".to_string()),
+            storage.path().to_str().unwrap().to_string(),
+            FeeReserve {
+                min_fee_reserve: 0.into(),
+                percent_fee_reserve: 0.0,
+            },
+            vec!["127.0.0.1:0".parse().unwrap()],
+            kv_store,
+        )
+        .build()
+        .unwrap();
+
+        let make_payment = |id: &str| WaitPaymentResponse {
+            payment_identifier: PaymentIdentifier::CustomId(id.to_string()),
+            payment_amount: Amount::new(1_000, CurrencyUnit::Msat),
+            payment_id: id.to_string(),
+        };
+
+        let mut stream = node.wait_payment_event().await.unwrap();
+        assert!(node.is_payment_event_stream_active());
+
+        // Dropping a cloned handle must not cancel the live payment stream.
+        drop(node.clone());
+        assert!(node.is_payment_event_stream_active());
+        node.sender.send(make_payment("pay-1")).unwrap();
+        assert!(matches!(
+            stream.next().await,
+            Some(cdk_common::payment::Event::PaymentReceived(payment))
+                if payment.payment_id == "pay-1"
+        ));
+
+        // Dropping the stream before cancel clears the active flag.
+        drop(stream);
+        assert!(!node.is_payment_event_stream_active());
+        node.cancel_payment_event_stream();
+
+        // Resubscribing after cancel receives events on a renewed token.
+        let mut stream = node.wait_payment_event().await.unwrap();
+        assert!(node.is_payment_event_stream_active());
+        node.sender.send(make_payment("pay-2")).unwrap();
+        assert!(matches!(
+            stream.next().await,
+            Some(cdk_common::payment::Event::PaymentReceived(payment))
+                if payment.payment_id == "pay-2"
+        ));
+
+        // Cancelling while live ends the stream and clears active before drop.
+        node.cancel_payment_event_stream();
+        assert!(stream.next().await.is_none());
+        assert!(!node.is_payment_event_stream_active());
+        drop(stream);
+
+        let mut stream = node.wait_payment_event().await.unwrap();
+        assert!(node.is_payment_event_stream_active());
+        node.sender.send(make_payment("pay-3")).unwrap();
+        assert!(matches!(
+            stream.next().await,
+            Some(cdk_common::payment::Event::PaymentReceived(payment))
+                if payment.payment_id == "pay-3"
+        ));
     }
 }

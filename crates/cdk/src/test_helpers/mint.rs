@@ -60,6 +60,26 @@ pub(crate) fn should_fail_for(operation: &str) -> bool {
     TEST_FAILURES.with(|failures| failures.borrow().contains(&operation.to_string()))
 }
 
+/// Consumes one unit from an atomic countdown counter, returning `true` if the
+/// counter was non-zero.
+pub(crate) fn take_counter(counter: &std::sync::atomic::AtomicUsize) -> bool {
+    use std::sync::atomic::Ordering;
+
+    let mut remaining = counter.load(Ordering::SeqCst);
+    while remaining > 0 {
+        match counter.compare_exchange_weak(
+            remaining,
+            remaining - 1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return true,
+            Err(current) => remaining = current,
+        }
+    }
+    false
+}
+
 /// Consumes a failure flag so subsequent calls can succeed.
 pub(crate) fn take_fail_for(operation: &str) -> bool {
     TEST_FAILURES.with(|failures| {

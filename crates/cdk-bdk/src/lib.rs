@@ -8,7 +8,6 @@ use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use std::{fmt, fs};
 
@@ -27,12 +26,12 @@ use cdk_common::common::FeeReserve;
 use cdk_common::database::KVStore;
 use cdk_common::nuts::nut30::MeltQuoteOnchainFeeOption;
 use cdk_common::payment::{
-    CreateIncomingPaymentResponse, Event, IncomingPaymentOptions, MakePaymentResponse, MintPayment,
-    OnchainSettings, OutgoingPaymentOptions, PaymentIdentifier, PaymentQuoteResponse,
-    SettingsResponse, WaitPaymentResponse,
+    ActivePaymentEventStream, CreateIncomingPaymentResponse, Event, IncomingPaymentOptions,
+    MakePaymentResponse, MintPayment, OnchainSettings, OutgoingPaymentOptions, PaymentIdentifier,
+    PaymentQuoteResponse, SettingsResponse, WaitPaymentResponse,
 };
 use cdk_common::{Amount, CurrencyUnit, MeltQuoteState};
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::BroadcastStream;
@@ -128,48 +127,6 @@ pub(crate) struct BackgroundTasks {
     pub(crate) batch: JoinHandle<()>,
 }
 
-struct PaymentEventStream {
-    receiver: BroadcastStream<Event>,
-    cancel: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
-    is_active: Arc<AtomicBool>,
-}
-
-impl Stream for PaymentEventStream {
-    type Item = Event;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-
-        if this.cancel.as_mut().poll(cx).is_ready() {
-            this.is_active.store(false, Ordering::SeqCst);
-            return Poll::Ready(None);
-        }
-
-        loop {
-            match Pin::new(&mut this.receiver).poll_next(cx) {
-                Poll::Ready(Some(Ok(event))) => return Poll::Ready(Some(event)),
-                Poll::Ready(Some(Err(err))) => {
-                    tracing::warn!(
-                        "cdk-bdk payment event subscriber lagged or errored: {}",
-                        err
-                    );
-                }
-                Poll::Ready(None) => {
-                    this.is_active.store(false, Ordering::SeqCst);
-                    return Poll::Ready(None);
-                }
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-    }
-}
-
-impl Drop for PaymentEventStream {
-    fn drop(&mut self) {
-        self.is_active.store(false, Ordering::SeqCst);
-    }
-}
-
 impl WalletWithDb {
     pub(crate) fn new(wallet: PersistedWallet<Connection>, db: Connection) -> Self {
         Self { wallet, db }
@@ -184,7 +141,7 @@ impl WalletWithDb {
 #[derive(Clone)]
 pub struct CdkBdk {
     pub(crate) fee_reserve: FeeReserve,
-    pub(crate) wait_invoice_cancel_token: CancellationToken,
+    pub(crate) wait_invoice_cancel_token: Arc<std::sync::Mutex<CancellationToken>>,
     pub(crate) wait_invoice_is_active: Arc<AtomicBool>,
     pub(crate) payment_sender: tokio::sync::broadcast::Sender<Event>,
     pub(crate) tasks: Arc<Mutex<Option<BackgroundTasks>>>,
@@ -479,7 +436,7 @@ impl CdkBdk {
 
         Ok(Self {
             fee_reserve,
-            wait_invoice_cancel_token: CancellationToken::new(),
+            wait_invoice_cancel_token: Arc::new(std::sync::Mutex::new(CancellationToken::new())),
             wait_invoice_is_active: Arc::new(AtomicBool::new(false)),
             payment_sender,
             tasks: Arc::new(Mutex::new(None)),
@@ -616,7 +573,7 @@ impl MintPayment for CdkBdk {
     }
 
     async fn stop(&self) -> Result<(), Self::Err> {
-        self.wait_invoice_cancel_token.cancel();
+        self.cancel_payment_event_stream();
 
         let tasks_opt = {
             let mut tasks_lock = self.tasks.lock().await;
@@ -912,16 +869,32 @@ impl MintPayment for CdkBdk {
     async fn wait_payment_event(
         &self,
     ) -> Result<Pin<Box<dyn Stream<Item = Event> + Send>>, Self::Err> {
-        self.wait_invoice_is_active.store(true, Ordering::SeqCst);
+        let cancel_token = self
+            .wait_invoice_cancel_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
 
         let receiver = self.payment_sender.subscribe();
-        let stream = PaymentEventStream {
-            receiver: BroadcastStream::new(receiver),
-            cancel: Box::pin(self.wait_invoice_cancel_token.clone().cancelled_owned()),
-            is_active: Arc::clone(&self.wait_invoice_is_active),
-        };
+        let stream = BroadcastStream::new(receiver)
+            .take_until(cancel_token.cancelled_owned())
+            .filter_map(|result| async move {
+                match result {
+                    Ok(event) => Some(event),
+                    Err(err) => {
+                        tracing::warn!(
+                            "cdk-bdk payment event subscriber lagged or errored: {}",
+                            err
+                        );
+                        None
+                    }
+                }
+            });
 
-        Ok(Box::pin(stream))
+        Ok(ActivePaymentEventStream::boxed(
+            stream,
+            Arc::clone(&self.wait_invoice_is_active),
+        ))
     }
 
     async fn check_incoming_payment_status(
@@ -1028,7 +1001,12 @@ impl MintPayment for CdkBdk {
     }
 
     fn cancel_payment_event_stream(&self) {
-        self.wait_invoice_cancel_token.cancel();
+        let mut cancel_token = self
+            .wait_invoice_cancel_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cancel_token.cancel();
+        *cancel_token = CancellationToken::new();
     }
 }
 
@@ -1053,6 +1031,50 @@ mod tests {
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
     const OTHER_TEST_MNEMONIC: &str =
         "legal winner thank year wave sausage worth useful legal winner thank yellow";
+
+    #[tokio::test]
+    async fn payment_event_stream_resumes_after_cancel_and_stop() {
+        let backend = build_test_instance(5).await;
+
+        let mut stream = backend
+            .wait_payment_event()
+            .await
+            .expect("first payment event stream");
+        assert!(backend.is_payment_event_stream_active());
+
+        let first_event = Event::PaymentReceived(WaitPaymentResponse {
+            payment_identifier: PaymentIdentifier::CustomId("first".to_string()),
+            payment_amount: Amount::new(100, CurrencyUnit::Sat),
+            payment_id: "tx-1".to_string(),
+        });
+        backend.payment_sender.send(first_event).unwrap();
+        assert!(matches!(
+            stream.next().await,
+            Some(Event::PaymentReceived(payment)) if payment.payment_id == "tx-1"
+        ));
+
+        drop(stream);
+        assert!(!backend.is_payment_event_stream_active());
+        backend.cancel_payment_event_stream();
+        backend.stop().await.expect("stop backend");
+
+        let mut stream = backend
+            .wait_payment_event()
+            .await
+            .expect("second payment event stream after stop");
+        assert!(backend.is_payment_event_stream_active());
+
+        let second_event = Event::PaymentReceived(WaitPaymentResponse {
+            payment_identifier: PaymentIdentifier::CustomId("second".to_string()),
+            payment_amount: Amount::new(200, CurrencyUnit::Sat),
+            payment_id: "tx-2".to_string(),
+        });
+        backend.payment_sender.send(second_event).unwrap();
+        assert!(matches!(
+            stream.next().await,
+            Some(Event::PaymentReceived(payment)) if payment.payment_id == "tx-2"
+        ));
+    }
 
     #[tokio::test]
     async fn signing_external_and_change_inputs_survives_wallet_reload() {

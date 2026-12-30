@@ -7,11 +7,12 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use cdk_common::database::DynMintTransaction;
-use cdk_common::mint::{MeltPaymentRequest, OperationKind, Saga};
+use cdk_common::mint::{MeltPaymentRequest, MeltSagaState, OperationKind, Saga, SagaStateEnum};
 use cdk_common::payment::PaymentIdentifier;
 use cdk_common::util::unix_time;
 use cdk_common::{PublicKey, QuoteId, State};
 
+use super::melt_events::MeltEventDisposition;
 use super::{Error, Mint};
 use crate::mint::melt::lease::MeltLease;
 use crate::mint::swap::swap_saga::compensation::{CompensatingAction, RemoveSwapSetup};
@@ -29,6 +30,18 @@ enum SwapSagaRecoveryAction {
     Compensate,
     /// Leave the saga alone because it was cleaned up or requires manual repair.
     SkipCompensation,
+}
+
+/// Outcome of resolving payment data for a `Finalizing` melt saga.
+pub(super) enum FinalizingRecovery {
+    /// Durable or backend-confirmed paid data is ready to complete finalization.
+    Ready(crate::cdk_payment::MakePaymentResponse),
+    /// Legacy `Finalizing` recovery encountered a transient backend error or
+    /// inconclusive status (`Pending` / `Unknown`); caller should retry later.
+    Retryable,
+    /// Legacy `Finalizing` recovery received an authoritative non-paid status
+    /// after TX1 may have committed; requires manual intervention.
+    ManualIntervention,
 }
 
 impl Mint {
@@ -157,6 +170,15 @@ impl Mint {
         &self,
         quote: &MeltQuote,
     ) -> Result<Option<crate::cdk_payment::MakePaymentResponse>, Error> {
+        #[cfg(test)]
+        if crate::test_helpers::mint::take_counter(
+            &self.melt_event_test_hooks.fail_internal_settlement_checks,
+        ) {
+            return Err(Error::Database(cdk_common::database::Error::Internal(
+                "transient internal settlement lookup error".to_string(),
+            )));
+        }
+
         let mut tx = self.localstore.begin_transaction().await?;
         let response = Self::internal_melt_settlement_response_tx(&mut tx, quote).await;
         tx.rollback().await?;
@@ -192,18 +214,20 @@ impl Mint {
         }))
     }
 
-    async fn recover_finalizing_saga(
+    pub(super) async fn recover_finalizing_saga_status(
         &self,
         saga: &Saga,
         quote: &MeltQuote,
-    ) -> Result<Option<crate::cdk_payment::MakePaymentResponse>, Error> {
+    ) -> Result<FinalizingRecovery, Error> {
         if let Some(finalization_data) = &saga.finalization_data {
-            return Ok(Some(crate::cdk_payment::MakePaymentResponse {
-                payment_lookup_id: finalization_data.payment_lookup_id.clone(),
-                payment_proof: finalization_data.payment_proof.clone(),
-                status: MeltQuoteState::Paid,
-                total_spent: finalization_data.total_spent.clone(),
-            }));
+            return Ok(FinalizingRecovery::Ready(
+                crate::cdk_payment::MakePaymentResponse {
+                    payment_lookup_id: finalization_data.payment_lookup_id.clone(),
+                    payment_proof: finalization_data.payment_proof.clone(),
+                    status: MeltQuoteState::Paid,
+                    total_spent: finalization_data.total_spent.clone(),
+                },
+            ));
         }
 
         if let Some(payment_response) = self.internal_melt_settlement_response(quote).await? {
@@ -212,7 +236,7 @@ impl Mint {
                 saga.operation_id
             );
 
-            return Ok(Some(payment_response));
+            return Ok(FinalizingRecovery::Ready(payment_response));
         }
 
         match self.check_melt_payment_status(quote).await {
@@ -221,7 +245,20 @@ impl Mint {
                     "Recovered legacy Finalizing saga {} from the payment backend",
                     saga.operation_id
                 );
-                Ok(Some(payment_response))
+                Ok(FinalizingRecovery::Ready(payment_response))
+            }
+            Ok(payment_response)
+                if matches!(
+                    payment_response.status,
+                    MeltQuoteState::Pending | MeltQuoteState::Unknown
+                ) =>
+            {
+                tracing::warn!(
+                    "Legacy Finalizing saga {} returned inconclusive status {} from the payment backend; deferring recovery",
+                    saga.operation_id,
+                    payment_response.status
+                );
+                Ok(FinalizingRecovery::Retryable)
             }
             Ok(payment_response) => {
                 tracing::error!(
@@ -229,7 +266,16 @@ impl Mint {
                     saga.operation_id,
                     payment_response.status
                 );
-                Ok(None)
+                Ok(FinalizingRecovery::ManualIntervention)
+            }
+            Err(Error::UnsupportedUnit) => {
+                tracing::error!(
+                    "Legacy Finalizing saga {} has no configured payment backend for {} {}. Manual intervention required.",
+                    saga.operation_id,
+                    quote.unit,
+                    quote.payment_method
+                );
+                Ok(FinalizingRecovery::ManualIntervention)
             }
             Err(err) => {
                 tracing::error!(
@@ -237,7 +283,7 @@ impl Mint {
                     saga.operation_id,
                     err
                 );
-                Ok(None)
+                Ok(FinalizingRecovery::Retryable)
             }
         }
     }
@@ -671,11 +717,15 @@ impl Mint {
                                 saga.operation_id
                             );
 
-                            let Some(payment_response) = (match self
-                                .recover_finalizing_saga(&saga, &quote)
+                            let payment_response = match self
+                                .recover_finalizing_saga_status(&saga, &quote)
                                 .await
                             {
-                                Ok(payment_response) => payment_response,
+                                Ok(FinalizingRecovery::Ready(payment_response)) => payment_response,
+                                Ok(
+                                    FinalizingRecovery::Retryable
+                                    | FinalizingRecovery::ManualIntervention,
+                                ) => return Ok(()),
                                 Err(err) => {
                                     tracing::error!(
                                         "Failed to recover Finalizing saga {}: {}. Skipping.",
@@ -684,8 +734,6 @@ impl Mint {
                                     );
                                     return Ok(());
                                 }
-                            }) else {
-                                return Ok(());
                             };
                             let payment_lookup_id = payment_response.payment_lookup_id.clone();
                             let payment_proof = payment_response.payment_proof.clone();
@@ -804,42 +852,21 @@ impl Mint {
                 match self.check_melt_payment_status(&quote).await {
                     Ok(payment_response) => {
                         match payment_response.status {
-                            MeltQuoteState::Paid => {
-                                if let Err(err) =
-                                    super::saga_recovery::process_melt_saga_outcome_with_lease(
+                            MeltQuoteState::Paid
+                            | MeltQuoteState::Unpaid
+                            | MeltQuoteState::Failed => {
+                                // Paid, Unpaid, and Failed are terminal backend outcomes.
+                                if let Err(err) = self
+                                    .process_melt_saga_outcome_with_lease(
                                         &saga,
                                         &mut quote,
                                         &payment_response,
-                                        &self.localstore,
-                                        &self.pubsub_manager,
-                                        self,
                                     )
                                     .await
                                 {
                                     tracing::error!(
-                                        "Failed to process paid melt saga {}: {}. Will retry on next recovery cycle.",
-                                        saga.operation_id,
-                                        err
-                                    );
-                                    return Ok(());
-                                }
-                                return Ok(()); // Saga handled
-                            }
-                            MeltQuoteState::Unpaid | MeltQuoteState::Failed => {
-                                // The backend contract makes this a terminal result.
-                                if let Err(err) =
-                                    super::saga_recovery::process_melt_saga_outcome_with_lease(
-                                        &saga,
-                                        &mut quote,
-                                        &payment_response,
-                                        &self.localstore,
-                                        &self.pubsub_manager,
-                                        self,
-                                    )
-                                    .await
-                                {
-                                    tracing::error!(
-                                        "Failed to process failed melt saga {}: {}. Will retry on next recovery cycle.",
+                                        "Failed to process {} melt saga {}: {}. Will retry on next recovery cycle.",
+                                        payment_response.status,
                                         saga.operation_id,
                                         err
                                     );
@@ -956,6 +983,124 @@ impl Mint {
         Ok(())
     }
 
+    pub(super) async fn process_melt_saga_outcome_with_lease(
+        &self,
+        saga: &Saga,
+        quote: &mut MeltQuote,
+        payment_response: &crate::cdk_payment::MakePaymentResponse,
+    ) -> Result<(), Error> {
+        super::saga_recovery::process_melt_saga_outcome_with_lease(
+            saga,
+            quote,
+            payment_response,
+            &self.localstore,
+            &self.pubsub_manager,
+            self,
+        )
+        .await
+    }
+
+    /// Reconcile an active melt saga under an already-claimed [`MeltLease`].
+    ///
+    /// Shared by on-demand quote status checks and deferred `PaymentFailed`
+    /// backend notifications so both paths apply identical state-transition
+    /// rules.
+    pub(super) async fn reconcile_melt_saga_with_lease(
+        &self,
+        saga: &Saga,
+        quote: &mut MeltQuote,
+    ) -> Result<MeltEventDisposition, Error> {
+        let melt_state = match &saga.state {
+            SagaStateEnum::Melt(state) => state,
+            SagaStateEnum::Swap(_) => return Ok(MeltEventDisposition::Resolved),
+        };
+
+        match melt_state {
+            MeltSagaState::PaymentFailed => {
+                super::saga_recovery::recover_recorded_payment_failure_with_lease(
+                    saga,
+                    quote,
+                    &self.localstore,
+                    &self.pubsub_manager,
+                )
+                .await?;
+                return Ok(MeltEventDisposition::Resolved);
+            }
+            MeltSagaState::Finalizing => {
+                return match self.recover_finalizing_saga_status(saga, quote).await? {
+                    FinalizingRecovery::Ready(payment_response) => {
+                        self.process_melt_saga_outcome_with_lease(saga, quote, &payment_response)
+                            .await?;
+                        Ok(MeltEventDisposition::Resolved)
+                    }
+                    FinalizingRecovery::Retryable => Ok(MeltEventDisposition::Deferred),
+                    FinalizingRecovery::ManualIntervention => Ok(MeltEventDisposition::Resolved),
+                };
+            }
+            MeltSagaState::SetupComplete
+            | MeltSagaState::PaymentAttempted
+            | MeltSagaState::PaymentPending => {}
+        }
+
+        // An internal settlement commits the mint-quote credit and marks this
+        // quote Paid in one transaction, so the quote may be Paid here while
+        // finalization (spending proofs, change, saga cleanup) is still
+        // outstanding. Resume it without contacting the payment backend.
+        if let Some(payment_response) = self.internal_melt_settlement_response(quote).await? {
+            self.process_melt_saga_outcome_with_lease(saga, quote, &payment_response)
+                .await?;
+            return Ok(MeltEventDisposition::Resolved);
+        }
+
+        if quote.state != MeltQuoteState::Pending {
+            return Ok(MeltEventDisposition::Resolved);
+        }
+
+        if *melt_state == MeltSagaState::SetupComplete {
+            // Startup may have skipped this setup while its lease was live.
+            // The claimed lease and durable state now permit compensation.
+            let input_ys = self
+                .localstore
+                .get_proof_ys_by_operation_id(&saga.operation_id)
+                .await?;
+            let blinded_secrets = self
+                .localstore
+                .get_blinded_secrets_by_operation_id(&saga.operation_id)
+                .await?;
+            super::melt::shared::rollback_setup_melt_quote(
+                &self.localstore,
+                &self.pubsub_manager,
+                &quote.id,
+                &input_ys,
+                &blinded_secrets,
+                &saga.operation_id,
+                &quote.melt_lock,
+            )
+            .await?;
+            *quote = self
+                .localstore
+                .get_melt_quote(&quote.id)
+                .await?
+                .ok_or(Error::UnknownQuote)?;
+            return Ok(MeltEventDisposition::Resolved);
+        }
+
+        let payment_response = self.check_melt_payment_status(quote).await?;
+        self.process_melt_saga_outcome_with_lease(saga, quote, &payment_response)
+            .await?;
+
+        let disposition = match self.localstore.get_melt_saga_by_quote_id(&quote.id).await? {
+            // Reconciliation left the saga active (e.g. backend reported
+            // `Pending` or `Unknown`, or a transient internal-settlement lookup
+            // error occurred). Keep event retries scheduled because the backend
+            // watcher may already have terminated upon emitting the event.
+            Some(_) => MeltEventDisposition::Deferred,
+            None => MeltEventDisposition::Resolved,
+        };
+
+        Ok(disposition)
+    }
+
     /// Handle pending melt quote by resuming the saga
     pub(crate) async fn handle_pending_melt_quote(
         &self,
@@ -1003,122 +1148,19 @@ impl Mint {
         // lease is still released before returning.
         let result = permit
             .until_aborted(lease.run(async {
-                let saga = match self.localstore.get_melt_saga_by_quote_id(&quote.id).await? {
-                    Some(saga) => saga,
-                    None => {
-                        if quote.state == MeltQuoteState::Pending {
-                            tracing::warn!(
-                                "No saga found for pending melt quote {}, cannot resume",
-                                quote.id
-                            );
-                        }
-                        return Ok(());
+                let Some(saga) = self.localstore.get_melt_saga_by_quote_id(&quote.id).await? else {
+                    if quote.state == MeltQuoteState::Pending {
+                        tracing::warn!(
+                            "No saga found for pending melt quote {}, cannot resume",
+                            quote.id
+                        );
                     }
+                    return Ok(());
                 };
 
-                if saga.state
-                    == cdk_common::mint::SagaStateEnum::Melt(
-                        cdk_common::mint::MeltSagaState::PaymentFailed,
-                    )
-                {
-                    return super::saga_recovery::recover_recorded_payment_failure_with_lease(
-                        &saga,
-                        quote,
-                        &self.localstore,
-                        &self.pubsub_manager,
-                    )
-                    .await;
-                }
-
-                if saga.state
-                    == cdk_common::mint::SagaStateEnum::Melt(
-                        cdk_common::mint::MeltSagaState::Finalizing,
-                    )
-                {
-                    let Some(payment_response) = self.recover_finalizing_saga(&saga, quote).await?
-                    else {
-                        return Ok(());
-                    };
-                    return super::saga_recovery::process_melt_saga_outcome_with_lease(
-                        &saga,
-                        quote,
-                        &payment_response,
-                        &self.localstore,
-                        &self.pubsub_manager,
-                        self,
-                    )
-                    .await;
-                }
-
-                // An internal settlement commits the mint-quote credit and marks this
-                // quote Paid in one transaction, so the quote may be Paid here while
-                // finalization (spending proofs, change, saga cleanup) is still
-                // outstanding. Resume it on demand rather than waiting for startup
-                // recovery.
-                if let Some(payment_response) =
-                    self.internal_melt_settlement_response(quote).await?
-                {
-                    return super::saga_recovery::process_melt_saga_outcome_with_lease(
-                        &saga,
-                        quote,
-                        &payment_response,
-                        &self.localstore,
-                        &self.pubsub_manager,
-                        self,
-                    )
-                    .await;
-                }
-
-                if quote.state != MeltQuoteState::Pending {
-                    return Ok(());
-                }
-
-                if saga.state
-                    == cdk_common::mint::SagaStateEnum::Melt(
-                        cdk_common::mint::MeltSagaState::SetupComplete,
-                    )
-                {
-                    // Startup may have skipped this setup while its lease was live.
-                    // The claimed lease and durable state now permit compensation.
-                    let input_ys = self
-                        .localstore
-                        .get_proof_ys_by_operation_id(&saga.operation_id)
-                        .await?;
-                    let blinded_secrets = self
-                        .localstore
-                        .get_blinded_secrets_by_operation_id(&saga.operation_id)
-                        .await?;
-                    super::melt::shared::rollback_setup_melt_quote(
-                        &self.localstore,
-                        &self.pubsub_manager,
-                        &quote.id,
-                        &input_ys,
-                        &blinded_secrets,
-                        &saga.operation_id,
-                        &quote.melt_lock,
-                    )
-                    .await?;
-                    *quote = self
-                        .localstore
-                        .get_melt_quote(&quote.id)
-                        .await?
-                        .ok_or(Error::UnknownQuote)?;
-                    return Ok(());
-                }
-
-                let payment_response = self.check_melt_payment_status(quote).await?;
-
-                super::saga_recovery::process_melt_saga_outcome_with_lease(
-                    &saga,
-                    quote,
-                    &payment_response,
-                    &self.localstore,
-                    &self.pubsub_manager,
-                    self,
-                )
-                .await?;
-
-                Ok(())
+                self.reconcile_melt_saga_with_lease(&saga, quote)
+                    .await
+                    .map(|_| ())
             }))
             .await;
         lease.release().await;
