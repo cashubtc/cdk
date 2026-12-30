@@ -5776,3 +5776,261 @@ async fn test_external_paid_melt_rewrites_finalization_data_when_total_spent_con
 
     mint.stop().await.unwrap();
 }
+
+// ============================================================================
+// Quote Expiry Enforcement Tests
+// ============================================================================
+
+async fn insert_bolt11_melt_quote_with_expiry_and_state(
+    mint: &crate::mint::Mint,
+    expiry: u64,
+    state: MeltQuoteState,
+) -> cdk_common::mint::MeltQuote {
+    let invoice = create_fake_invoice(
+        100_000,
+        serde_json::to_string(&FakeInvoiceDescription {
+            pay_invoice_state: MeltQuoteState::Paid,
+            check_payment_state: MeltQuoteState::Paid,
+            pay_err: false,
+            check_err: false,
+        })
+        .unwrap(),
+    );
+
+    let mut quote = MeltQuote::new(
+        None,
+        MeltPaymentRequest::Bolt11 {
+            bolt11: invoice.clone(),
+        },
+        CurrencyUnit::Sat,
+        Amount::new(100, CurrencyUnit::Sat),
+        Amount::new(10, CurrencyUnit::Sat),
+        expiry,
+        Some(PaymentIdentifier::PaymentHash(
+            *invoice.payment_hash().as_ref(),
+        )),
+        None,
+        PaymentMethod::Known(KnownMethod::Bolt11),
+        None,
+        None,
+    );
+    quote.state = state;
+
+    let mut tx = mint.localstore().begin_transaction().await.unwrap();
+    tx.add_melt_quote(quote.clone()).await.unwrap();
+    tx.commit().await.unwrap();
+
+    quote
+}
+
+#[tokio::test]
+async fn test_mint_melt_expiry_rejection_and_state_precedence() {
+    let mint = create_test_mint().await.unwrap();
+    let expired_at = unix_time().saturating_sub(1);
+    let proofs = mint_test_proofs(&mint, Amount::from(200)).await.unwrap();
+    let input_ys = proofs.ys().unwrap();
+
+    // Expired Unpaid quote is rejected and leaves proofs and quote state untouched.
+    let unpaid_quote =
+        insert_bolt11_melt_quote_with_expiry_and_state(&mint, expired_at, MeltQuoteState::Unpaid)
+            .await;
+    let err = mint
+        .melt(&create_test_melt_request(&proofs, &unpaid_quote))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::Error::ExpiredQuote(expiry, now) if expiry == expired_at && now >= expired_at),
+        "expected Error::ExpiredQuote for expired Unpaid quote, got {err:?}"
+    );
+    assert_proofs_state(&mint, &input_ys, None).await;
+    let stored = mint
+        .localstore()
+        .get_melt_quote(&unpaid_quote.id)
+        .await
+        .unwrap()
+        .expect("quote should still exist");
+    assert_eq!(stored.state, MeltQuoteState::Unpaid);
+
+    // Zero expiry fails closed.
+    let zero_expiry_quote =
+        insert_bolt11_melt_quote_with_expiry_and_state(&mint, 0, MeltQuoteState::Unpaid).await;
+    let err = mint
+        .melt(&create_test_melt_request(&proofs, &zero_expiry_quote))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::Error::ExpiredQuote(0, now) if now > 0),
+        "expected Error::ExpiredQuote for zero expiry quote, got {err:?}"
+    );
+
+    // Pending and Paid state errors keep precedence over expiry.
+    let pending_quote =
+        insert_bolt11_melt_quote_with_expiry_and_state(&mint, expired_at, MeltQuoteState::Pending)
+            .await;
+    assert!(matches!(
+        mint.melt(&create_test_melt_request(&proofs, &pending_quote))
+            .await,
+        Err(crate::Error::PendingQuote)
+    ));
+
+    let paid_quote =
+        insert_bolt11_melt_quote_with_expiry_and_state(&mint, expired_at, MeltQuoteState::Paid)
+            .await;
+    assert!(matches!(
+        mint.melt(&create_test_melt_request(&proofs, &paid_quote))
+            .await,
+        Err(crate::Error::PaidQuote)
+    ));
+
+    // The same proofs remain spendable on a fresh, non-expired quote.
+    let fresh_quote = create_test_melt_quote(&mint, Amount::from(100_000)).await;
+    let response = mint
+        .melt(&create_test_melt_request(&proofs, &fresh_quote))
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(response.state(), MeltQuoteState::Paid);
+}
+
+#[tokio::test]
+async fn test_setup_melt_expiry_boundary_exact_equality_and_before() {
+    let mint = create_test_mint().await.unwrap();
+    let expiry = 1_700_000_000;
+    let quote =
+        insert_bolt11_melt_quote_with_expiry_and_state(&mint, expiry, MeltQuoteState::Unpaid).await;
+
+    let proofs = mint_test_proofs(&mint, Amount::from(110)).await.unwrap();
+    let input_ys = proofs.ys().unwrap();
+    let melt_request = create_test_melt_request(&proofs, &quote);
+
+    // Exact equality (now == expiry) must be rejected.
+    let verification = mint.verify_inputs(melt_request.inputs()).await.unwrap();
+    let err = match MeltSaga::new(
+        std::sync::Arc::clone(&mint),
+        mint.localstore(),
+        mint.pubsub_manager(),
+    )
+    .setup_melt_with_clock(
+        &melt_request,
+        verification,
+        PaymentMethod::Known(KnownMethod::Bolt11),
+        || expiry,
+    )
+    .await
+    {
+        Ok(_) => panic!("quote with now == expiry must be rejected"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, crate::Error::ExpiredQuote(e, now) if e == expiry && now == expiry),
+        "expected exact Error::ExpiredQuote({expiry}, {expiry}), got {err:?}"
+    );
+    assert_proofs_state(&mint, &input_ys, None).await;
+
+    // One second before expiry (now == expiry - 1) must succeed.
+    let verification = mint.verify_inputs(melt_request.inputs()).await.unwrap();
+    let setup = MeltSaga::new(
+        std::sync::Arc::clone(&mint),
+        mint.localstore(),
+        mint.pubsub_manager(),
+    )
+    .setup_melt_with_clock(
+        &melt_request,
+        verification,
+        PaymentMethod::Known(KnownMethod::Bolt11),
+        || expiry - 1,
+    )
+    .await
+    .expect("quote one second before expiry must succeed");
+    assert_eq!(setup.state_data.quote.state, MeltQuoteState::Pending);
+}
+
+#[tokio::test]
+async fn test_setup_melt_rejects_when_expiry_crossed_during_tx1_with_change_outputs() {
+    let mint = create_test_mint().await.unwrap();
+    let expiry = 1_700_000_000;
+    let quote =
+        insert_bolt11_melt_quote_with_expiry_and_state(&mint, expiry, MeltQuoteState::Unpaid).await;
+
+    let proofs = mint_test_proofs(&mint, Amount::from(200)).await.unwrap();
+    let input_ys = proofs.ys().unwrap();
+    let (mut change_outputs, _) =
+        crate::test_helpers::mint::create_test_blinded_messages(&mint, Amount::from(10))
+            .await
+            .unwrap();
+    for bm in &mut change_outputs {
+        bm.amount = Amount::ZERO;
+    }
+    let melt_request = MeltRequest::new(
+        quote.id.clone(),
+        proofs.clone(),
+        Some(change_outputs.clone()),
+    );
+    let verification = mint.verify_inputs(melt_request.inputs()).await.unwrap();
+
+    // First check (before Pending transition) sees expiry - 1; second check (right before commit)
+    // sees expiry, simulating TX1 crossing the expiry boundary after writing Pending, melt_request,
+    // change blinded messages, and saga.
+    let mut call_count = 0usize;
+    let saga = MeltSaga::new(
+        std::sync::Arc::clone(&mint),
+        mint.localstore(),
+        mint.pubsub_manager(),
+    );
+    let operation_id = saga.operation_id;
+    let err = match saga
+        .setup_melt_with_clock(
+            &melt_request,
+            verification,
+            PaymentMethod::Known(KnownMethod::Bolt11),
+            || {
+                call_count += 1;
+                if call_count == 1 {
+                    expiry - 1
+                } else {
+                    expiry
+                }
+            },
+        )
+        .await
+    {
+        Ok(_) => panic!("melt setup crossing expiry boundary before commit must be rejected"),
+        Err(err) => err,
+    };
+
+    assert_eq!(call_count, 2);
+    assert!(
+        matches!(err, crate::Error::ExpiredQuote(e, now) if e == expiry && now == expiry),
+        "expected Error::ExpiredQuote({expiry}, {expiry}), got {err:?}"
+    );
+
+    // Every TX1 mutation must be rolled back: proofs, quote state, lease lock, melt request,
+    // change outputs, and saga.
+    assert_proofs_state(&mint, &input_ys, None).await;
+    assert_saga_not_exists(&mint, &operation_id).await;
+    let stored = mint
+        .localstore()
+        .get_melt_quote(&quote.id)
+        .await
+        .unwrap()
+        .expect("quote should still exist");
+    assert_eq!(stored.state, MeltQuoteState::Unpaid);
+    assert!(!stored.is_locked());
+
+    let mut tx = mint.localstore().begin_transaction().await.unwrap();
+    assert!(
+        tx.get_melt_request_and_blinded_messages(&quote.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "melt request and change blinded messages must be rolled back"
+    );
+    tx.rollback().await.unwrap();
+
+    // Both the proofs and blank change outputs can still be used on a fresh quote.
+    let fresh_quote = create_test_melt_quote(&mint, Amount::from(100_000)).await;
+    let fresh_request = MeltRequest::new(fresh_quote.id.clone(), proofs, Some(change_outputs));
+    let response = mint.melt(&fresh_request).await.unwrap().await.unwrap();
+    assert_eq!(response.state(), MeltQuoteState::Paid);
+}
