@@ -90,8 +90,8 @@ class LauncherTest(unittest.TestCase):
 
     def test_both_reviewers(self):
         for reviewer, model, effort in [
-            ("claude", "claude-opus-5-5", "high"),
-            ("codex", "gpt-6.2-sol", 'model_reasoning_effort="high"'),
+            ("claude", "claude-opus-5-6", "high"),
+            ("codex", "gpt-6.3-astra", 'model_reasoning_effort="high"'),
         ]:
             with self.subTest(reviewer=reviewer):
                 result = self.run_round(reviewer=reviewer, folder=f"round-{reviewer}")

@@ -14,7 +14,7 @@ import sys
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
 CDK_ROOT = SKILL_DIR.parents[2]
-MODELS = {"claude": "claude-opus-5-5", "codex": "gpt-6.2-sol"}
+MODELS = {"claude": "claude-opus-5-6", "codex": "gpt-6.3-astra"}
 
 
 def git(repo, *args):
