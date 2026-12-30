@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use cdk_common::database::{Error, WalletDatabase};
 use cdk_common::wallet::KeysetLoadPolicy;
-use cdk_sql_common::database::{DatabaseExecutor, SqlBackend, SqlConnection, SqlTransaction};
+use cdk_sql_common::database::{
+    DatabaseExecutor, DbBackend, SqlBackend, SqlConnection, SqlTransaction,
+};
 use cdk_sql_common::stmt::{Column, Statement};
 use cdk_sql_common::SQLWalletDatabase;
 use cdk_sqlite::{SqliteBackend, SqliteConfig, SqliteConnection, SqliteTransaction};
@@ -167,9 +169,7 @@ macro_rules! gated_executor {
     ($type:ty, $writes_proofs:expr) => {
         #[async_trait::async_trait]
         impl DatabaseExecutor for $type {
-            fn name() -> &'static str {
-                SqliteConnection::name()
-            }
+            const BACKEND: DbBackend = SqliteConnection::BACKEND;
 
             async fn execute(&self, statement: Statement) -> Result<usize, Error> {
                 let sql = normalized_sql(&statement)?;

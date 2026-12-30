@@ -277,10 +277,13 @@ where
     /// non-standard lock. Dispatched by driver name, the same way migrations
     /// are.
     async fn lock_keysets(&self) -> Result<(), Error> {
-        if RM::Connection::name() == "postgres" {
-            query(r#"SELECT pg_advisory_xact_lock(hashtext('cdk:keysets'))"#)?
-                .execute(&self.inner)
-                .await?;
+        match RM::Connection::BACKEND {
+            crate::database::DbBackend::Postgres => {
+                query(r#"SELECT pg_advisory_xact_lock(hashtext('cdk:keysets'))"#)?
+                    .execute(&self.inner)
+                    .await?;
+            }
+            crate::database::DbBackend::Sqlite => {}
         }
 
         Ok(())

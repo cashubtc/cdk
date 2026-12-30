@@ -94,7 +94,7 @@ where
 
     /// Migrate
     async fn migrate(tx: RM::Transaction) -> Result<(), Error> {
-        migrate(&tx, RM::Connection::name(), MIGRATIONS).await?;
+        migrate(&tx, MIGRATIONS).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -106,23 +106,28 @@ where
 {
     /// Take quote advisory locks in one statement and stable key order.
     async fn take_quote_locks(&mut self, quote_ids: &[QuoteId]) -> Result<bool, Error> {
-        if quote_ids.is_empty() || RM::Connection::name() != "postgres" {
+        if quote_ids.is_empty() {
             return Ok(false);
         }
 
-        query(
-            r#"
-            SELECT pg_advisory_xact_lock(hashtextextended(key, 0))
-            FROM (
-                SELECT key FROM unnest(ARRAY[:keys]::TEXT[]) AS t(key) ORDER BY key
-            ) sorted
-            "#,
-        )?
-        .bind_vec("keys", quote_lock_keys(quote_ids))?
-        .execute(&self.inner)
-        .await?;
+        match RM::Connection::BACKEND {
+            crate::database::DbBackend::Postgres => {
+                query(
+                    r#"
+                    SELECT pg_advisory_xact_lock(hashtextextended(key, 0))
+                    FROM (
+                        SELECT key FROM unnest(ARRAY[:keys]::TEXT[]) AS t(key) ORDER BY key
+                    ) sorted
+                    "#,
+                )?
+                .bind_vec("keys", quote_lock_keys(quote_ids))?
+                .execute(&self.inner)
+                .await?;
 
-        Ok(true)
+                Ok(true)
+            }
+            crate::database::DbBackend::Sqlite => Ok(false),
+        }
     }
 }
 
@@ -211,9 +216,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl DatabaseExecutor for TestConnection {
-        fn name() -> &'static str {
-            "test"
-        }
+        const BACKEND: crate::database::DbBackend = crate::database::DbBackend::Sqlite;
 
         async fn execute(&self, _statement: Statement) -> Result<usize, DatabaseError> {
             Ok(0)

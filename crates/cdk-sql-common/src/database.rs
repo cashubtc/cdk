@@ -11,8 +11,8 @@ use crate::stmt::{Column, Statement};
 /// This trait defines the expectations of a database execution
 #[async_trait::async_trait]
 pub trait DatabaseExecutor: Debug + Sync + Send {
-    /// Database driver name
-    fn name() -> &'static str;
+    /// Static database backend identifier used for dialect and locking dispatch.
+    const BACKEND: DbBackend;
 
     /// Executes a query and returns the affected rows
     async fn execute(&self, statement: Statement) -> Result<usize, Error>;
@@ -60,9 +60,8 @@ pub trait SqlBackend: Clone + Debug + Send + Sync + 'static {
     type Config;
     /// Owned connection returned by the pool adapter.
     ///
-    /// Its [`DatabaseExecutor::name`] must return the driver name (`"sqlite"`
-    /// or `"postgres"`). The stores use it to choose migrations, SQL dialect,
-    /// and the Postgres-only advisory locks. Any other value skips those locks.
+    /// Its [`DatabaseExecutor::BACKEND`] identifies the SQL dialect, migrations,
+    /// and Postgres-only advisory locks at compile time.
     type Connection: SqlConnection<Transaction = Self::Transaction>;
     /// Owned transaction returned by the backend.
     type Transaction: SqlTransaction;
@@ -100,7 +99,8 @@ pub enum DbBackend {
 }
 
 impl DbBackend {
-    fn label(self) -> &'static str {
+    /// Returns the canonical lowercase backend identifier (`"postgres"` or `"sqlite"`).
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Postgres => "postgres",
             Self::Sqlite => "sqlite",
@@ -175,7 +175,7 @@ impl CleanupOutcome {
             }
             Self::Discarded(reason) => {
                 tracing::warn!(
-                    backend = backend.label(),
+                    backend = backend.as_str(),
                     reason = reason.label(),
                     "Discarding connection after unsuccessful cleanup"
                 );

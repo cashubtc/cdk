@@ -1313,14 +1313,11 @@ where
     }
 
     async fn melt_lease_time(&mut self) -> Result<u64, Self::Err> {
-        let sql = match RM::Connection::name() {
-            "postgres" => "SELECT CAST(FLOOR(EXTRACT(EPOCH FROM clock_timestamp())) AS BIGINT)",
-            "sqlite" => "SELECT CAST(strftime('%s', 'now') AS BIGINT)",
-            driver => {
-                return Err(Error::Internal(format!(
-                    "Unsupported lease clock: {driver}"
-                )))
+        let sql = match RM::Connection::BACKEND {
+            crate::database::DbBackend::Postgres => {
+                "SELECT CAST(FLOOR(EXTRACT(EPOCH FROM clock_timestamp())) AS BIGINT)"
             }
+            crate::database::DbBackend::Sqlite => "SELECT CAST(strftime('%s', 'now') AS BIGINT)",
         };
         let value = query(sql)?
             .pluck(&self.inner)

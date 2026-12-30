@@ -15,7 +15,7 @@ use tracing::instrument;
 use super::SQLTransaction;
 use crate::column_as_string;
 use crate::common::migrate;
-use crate::database::{DatabaseExecutor, SqlBackend, SqlTransaction};
+use crate::database::{SqlBackend, SqlTransaction};
 use crate::mint::keys::sql_row_to_keyset_info;
 use crate::mint::signatures::sql_row_to_blind_signature;
 use crate::mint::Error;
@@ -46,7 +46,7 @@ where
 
     /// Migrate
     async fn migrate(tx: RM::Transaction) -> Result<(), Error> {
-        migrate(&tx, RM::Connection::name(), MIGRATIONS).await?;
+        migrate(&tx, MIGRATIONS).await?;
         tx.commit().await?;
         Ok(())
     }
