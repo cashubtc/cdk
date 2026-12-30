@@ -129,6 +129,37 @@ impl KeysetService for MintRPCServer {
             keyset_totals,
         }))
     }
+
+    /// Lists the mint's keysets
+    async fn list_keysets(
+        &self,
+        _request: Request<crate::keyset::ListKeysetsRequest>,
+    ) -> Result<Response<crate::keyset::ListKeysetsResponse>, Status> {
+        let mut keysets: Vec<_> = self
+            .mint
+            .keysets()
+            .keysets
+            .into_iter()
+            .filter_map(|keyset| {
+                let info = self.mint.get_keyset_info(&keyset.id)?;
+                Some(crate::keyset::Keyset {
+                    id: keyset.id.to_string(),
+                    unit: keyset.unit.to_string(),
+                    active: keyset.active,
+                    amounts: info.amounts,
+                    input_fee_ppk: keyset.input_fee_ppk,
+                    derivation_path_index: info.derivation_path_index,
+                    created_time: (info.valid_from != 0).then_some(info.valid_from),
+                    final_expiry: keyset.final_expiry.filter(|expiry| *expiry != 0),
+                })
+            })
+            .collect();
+        keysets.sort_by(|a, b| a.unit.cmp(&b.unit).then_with(|| a.id.cmp(&b.id)));
+
+        Ok(Response::new(crate::keyset::ListKeysetsResponse {
+            keysets,
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -377,5 +408,56 @@ mod tests {
         let auth = auth.to_string();
         assert!(!keyset_totals.is_empty());
         assert!(keyset_totals.iter().all(|k| k.keyset_id != auth));
+    }
+
+    async fn list_keysets(server: &MintRPCServer) -> Vec<crate::keyset::Keyset> {
+        KeysetService::list_keysets(server, Request::new(crate::keyset::ListKeysetsRequest {}))
+            .await
+            .unwrap()
+            .into_inner()
+            .keysets
+    }
+
+    #[tokio::test]
+    async fn test_keyset_service_list_keysets_reports_each_keyset() {
+        let server = create_test_rpc_server().await;
+        let inactive_sat = server.mint.keysets().keysets[0].id;
+        let sat = server
+            .mint
+            .rotate_keyset(
+                CurrencyUnit::Sat,
+                vec![1, 2],
+                100,
+                true,
+                Some(4_000_000_000),
+            )
+            .await
+            .unwrap();
+        let usd = server
+            .mint
+            .rotate_keyset(CurrencyUnit::Usd, vec![1], 0, false, Some(0))
+            .await
+            .unwrap();
+
+        let keysets = list_keysets(&server).await;
+
+        assert_eq!(keysets.len(), 3);
+        assert!(keysets.is_sorted_by_key(|k| (&k.unit, &k.id)));
+        let find = |id: Id| keysets.iter().find(|k| k.id == id.to_string()).unwrap();
+        assert!(!find(inactive_sat).active);
+        assert_eq!(find(usd.id).final_expiry, None);
+        assert_eq!(
+            *find(sat.id),
+            crate::keyset::Keyset {
+                id: sat.id.to_string(),
+                unit: "sat".to_owned(),
+                active: true,
+                amounts: vec![1, 2],
+                input_fee_ppk: 100,
+                derivation_path_index: Some(2),
+                created_time: Some(sat.valid_from),
+                final_expiry: Some(4_000_000_000),
+            }
+        );
     }
 }

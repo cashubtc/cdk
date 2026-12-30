@@ -493,7 +493,7 @@ mod tests {
             input_fee_ppk: 0,
             final_expiry: None,
             issuer_version: None,
-            version: 1,
+            version: Some(1),
             valid_from: Some(1_700_000_000),
         };
 

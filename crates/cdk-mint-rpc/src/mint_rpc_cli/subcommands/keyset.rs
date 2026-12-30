@@ -5,7 +5,9 @@ use tonic::transport::Channel;
 use tonic::Request;
 
 use crate::keyset::keyset_service_client::KeysetServiceClient;
-use crate::keyset::{GetKeysetTotalsRequest, KeysetVersion, RotateNextKeysetRequest};
+use crate::keyset::{
+    GetKeysetTotalsRequest, KeysetVersion, ListKeysetsRequest, RotateNextKeysetRequest,
+};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliKeysetVersion {
@@ -93,6 +95,48 @@ pub async fn get_keyset_totals(client: &mut KeysetServiceClient<Channel>) -> Res
         );
         println!("  total issued:   {}", keyset_total.total_issued);
         println!("  total redeemed: {}", keyset_total.total_redeemed);
+    }
+
+    Ok(())
+}
+
+/// Prints the metadata of each keyset.
+pub async fn list_keysets(client: &mut KeysetServiceClient<Channel>) -> Result<()> {
+    let response = client
+        .list_keysets(Request::new(ListKeysetsRequest {}))
+        .await?
+        .into_inner();
+
+    for keyset in response.keysets {
+        println!(
+            "keyset {} ({})",
+            escape_control(&keyset.id),
+            escape_control(&keyset.unit)
+        );
+        println!("  active:                {}", keyset.active);
+        println!(
+            "  amounts:               {}",
+            serde_json::to_string(&keyset.amounts)?
+        );
+        println!("  input fee ppk:         {}", keyset.input_fee_ppk);
+        println!(
+            "  derivation path index: {}",
+            keyset
+                .derivation_path_index
+                .map_or("unknown".to_string(), |index| index.to_string())
+        );
+        println!(
+            "  created time:          {}",
+            keyset
+                .created_time
+                .map_or("unknown".to_string(), |time| time.to_string())
+        );
+        println!(
+            "  final expiry:          {}",
+            keyset
+                .final_expiry
+                .map_or("never".to_string(), |expiry| expiry.to_string())
+        );
     }
 
     Ok(())
