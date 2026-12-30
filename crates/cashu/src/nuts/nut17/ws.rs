@@ -312,6 +312,26 @@ mod tests {
     }
 
     #[test]
+    fn server_busy_code_uses_negative_json_rpc_server_error_range() {
+        assert_eq!(WS_SERVER_BUSY_CODE, -32000);
+
+        let response: WsMessageOrResponse<String> = (
+            1usize,
+            Err(WsErrorBody {
+                code: WS_SERVER_BUSY_CODE,
+                message: "Server busy".to_string(),
+            }),
+        )
+            .into();
+
+        assert_eq!(
+            serde_json::to_value(response).expect("serialized busy error response")["error"]
+                ["code"],
+            json!(-32000)
+        );
+    }
+
+    #[test]
     fn raw_ws_message_reads_the_version_of_every_variant() {
         for encoded in [
             json!({
