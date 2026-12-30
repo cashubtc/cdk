@@ -236,12 +236,19 @@ impl FromStr for Token {
                 let token: TokenV3 = serde_json::from_str(&decoded_str)?;
                 Ok(Token::TokenV3(token))
             }
-            false => {
-                let token: TokenV4 = ciborium::from_reader(&decoded[..])?;
-                Ok(Token::TokenV4(token))
-            }
+            false => Ok(Token::TokenV4(token_v4_from_cbor(&decoded)?)),
         }
     }
+}
+
+/// Decodes a V4 token from CBOR that holds exactly one data item.
+fn token_v4_from_cbor(mut cbor: &[u8]) -> Result<TokenV4, Error> {
+    let token = ciborium::from_reader(&mut cbor)?;
+    if !cbor.is_empty() {
+        let trailing = ciborium::de::Error::Semantic(None, "trailing bytes after token".into());
+        return Err(trailing.into());
+    }
+    Ok(token)
 }
 
 impl TryFrom<&Vec<u8>> for Token {
@@ -253,10 +260,7 @@ impl TryFrom<&Vec<u8>> for Token {
         let prefix = String::from_utf8(bytes[..5].to_vec())?;
 
         match prefix.as_str() {
-            "crawB" => {
-                let token: TokenV4 = ciborium::from_reader(&bytes[5..])?;
-                Ok(Token::TokenV4(token))
-            }
+            "crawB" => Ok(Token::TokenV4(token_v4_from_cbor(&bytes[5..])?)),
             _ => Err(Error::UnsupportedToken),
         }
     }
@@ -523,8 +527,7 @@ impl FromStr for TokenV4 {
         let decode_config = general_purpose::GeneralPurposeConfig::new()
             .with_decode_padding_mode(bitcoin::base64::engine::DecodePaddingMode::Indifferent);
         let decoded = GeneralPurpose::new(&alphabet::URL_SAFE, decode_config).decode(s)?;
-        let token: TokenV4 = ciborium::from_reader(&decoded[..])?;
-        Ok(token)
+        token_v4_from_cbor(&decoded)
     }
 }
 
@@ -537,7 +540,7 @@ impl TryFrom<&Vec<u8>> for TokenV4 {
         let prefix = String::from_utf8(bytes[..5].to_vec())?;
         ensure_cdk!(prefix.as_str() == "crawB", Error::UnsupportedToken);
 
-        Ok(ciborium::from_reader(&bytes[5..])?)
+        token_v4_from_cbor(&bytes[5..])
     }
 }
 
@@ -854,6 +857,21 @@ mod tests {
         let tokenv4_bytes = tokenv4.to_raw_bytes().expect("Serialization error");
         let tokenv4_bytes_ = tokenv4_.to_raw_bytes().expect("Serialization error");
         assert!(tokenv4_bytes_ == tokenv4_bytes);
+    }
+
+    #[test]
+    fn test_token_v4_rejects_trailing_bytes() {
+        let mut raw = hex::decode("6372617742a4617481a261694800ad268c4d1f5826617081a3616101617378403961366462623834376264323332626137366462306466313937323136623239643362386363313435353363643237383237666331636339343266656462346561635821038618543ffb6b8695df4ad4babcde92a34a96bdcd97dcee0d7ccf98d4721267926164695468616e6b20796f75616d75687474703a2f2f6c6f63616c686f73743a33333338617563736174").unwrap();
+        raw.push(0x00);
+        assert!(TokenV4::try_from(&raw).is_err());
+        assert!(Token::try_from(&raw).is_err());
+
+        let text = format!(
+            "cashuB{}",
+            general_purpose::URL_SAFE_NO_PAD.encode(&raw[5..])
+        );
+        assert!(TokenV4::from_str(&text).is_err());
+        assert!(Token::from_str(&text).is_err());
     }
 
     #[test]
