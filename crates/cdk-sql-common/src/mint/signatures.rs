@@ -15,7 +15,7 @@ use crate::database::SqlBackend;
 use crate::stmt::{query, Column};
 use crate::{column_as_number, column_as_string, unpack_into};
 
-pub(crate) fn sql_row_to_blind_signature(row: Vec<Column>) -> Result<BlindSignature, Error> {
+fn sql_row_to_blind_signature(row: Vec<Column>) -> Result<BlindSignature, Error> {
     unpack_into!(
         let (
             keyset_id, amount, c

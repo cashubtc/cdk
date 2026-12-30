@@ -16,8 +16,6 @@ use super::SQLTransaction;
 use crate::column_as_string;
 use crate::common::migrate;
 use crate::database::{DatabaseExecutor, SqlBackend, SqlTransaction};
-use crate::mint::keys::sql_row_to_keyset_info;
-use crate::mint::signatures::sql_row_to_blind_signature;
 use crate::mint::Error;
 use crate::stmt::query;
 
@@ -280,54 +278,6 @@ where
         .transpose()?)
     }
 
-    async fn get_keyset_info(&self, id: &Id) -> Result<Option<MintKeySetInfo>, Self::Err> {
-        let conn = self.pool.acquire().await?;
-        Ok(query(
-            r#"SELECT
-                id,
-                unit,
-                active,
-                valid_from,
-                valid_to,
-                derivation_path,
-                derivation_path_index,
-                amounts,
-                input_fee_ppk
-            FROM
-                keyset
-                WHERE id=:id"#,
-        )?
-        .bind("id", id.to_string())
-        .fetch_one(&conn)
-        .await?
-        .map(sql_row_to_keyset_info)
-        .transpose()?)
-    }
-
-    async fn get_keyset_infos(&self) -> Result<Vec<MintKeySetInfo>, Self::Err> {
-        let conn = self.pool.acquire().await?;
-        Ok(query(
-            r#"SELECT
-                id,
-                unit,
-                active,
-                valid_from,
-                valid_to,
-                derivation_path,
-                derivation_path_index,
-                amounts,
-                input_fee_ppk
-            FROM
-                keyset
-                WHERE id=:id"#,
-        )?
-        .fetch_all(&conn)
-        .await?
-        .into_iter()
-        .map(sql_row_to_keyset_info)
-        .collect::<Result<Vec<_>, _>>()?)
-    }
-
     async fn get_proofs_states(&self, ys: &[PublicKey]) -> Result<Vec<Option<State>>, Self::Err> {
         let conn = self.pool.acquire().await?;
         let mut current_states = query(r#"SELECT y, state FROM proof WHERE y IN (:ys)"#)?
@@ -344,49 +294,6 @@ where
             .collect::<Result<HashMap<_, _>, Error>>()?;
 
         Ok(ys.iter().map(|y| current_states.remove(y)).collect())
-    }
-
-    async fn get_blind_signatures(
-        &self,
-        blinded_messages: &[PublicKey],
-    ) -> Result<Vec<Option<BlindSignature>>, Self::Err> {
-        let conn = self.pool.acquire().await?;
-        let mut blinded_signatures = query(
-            r#"SELECT
-                keyset_id,
-                amount,
-                c,
-                blinded_message,
-            FROM
-                blind_signature
-            WHERE blinded_message IN (:blinded_message)
-            "#,
-        )?
-        .bind_vec(
-            "blinded_message",
-            blinded_messages
-                .iter()
-                .map(|bm| bm.to_bytes().to_vec())
-                .collect(),
-        )?
-        .fetch_all(&conn)
-        .await?
-        .into_iter()
-        .map(|mut row| {
-            Ok((
-                column_as_string!(
-                    &row.pop().ok_or(Error::InvalidDbResponse)?,
-                    PublicKey::from_hex,
-                    PublicKey::from_slice
-                ),
-                sql_row_to_blind_signature(row)?,
-            ))
-        })
-        .collect::<Result<HashMap<_, _>, Error>>()?;
-        Ok(blinded_messages
-            .iter()
-            .map(|bm| blinded_signatures.remove(bm))
-            .collect())
     }
 
     async fn get_auth_for_endpoint(
