@@ -22,6 +22,7 @@ use crate::mint::melt::shared;
 use crate::mint::subscription::PubSubManager;
 use crate::mint::verification::Verification;
 use crate::mint::MeltRequest;
+use crate::util::unix_time;
 use crate::{MeltQuoteResponse, Mint};
 
 mod compensation;
@@ -29,6 +30,20 @@ mod state;
 
 #[cfg(test)]
 mod tests;
+
+fn ensure_quote_not_expired(quote: &cdk_common::mint::MeltQuote, now: u64) -> Result<(), Error> {
+    if quote.expiry <= now {
+        tracing::info!(
+            quote_id = %quote.id,
+            expiry = quote.expiry,
+            now,
+            "Rejecting melt for expired quote",
+        );
+        return Err(Error::ExpiredQuote(quote.expiry, now));
+    }
+
+    Ok(())
+}
 
 /// Saga pattern implementation for atomic melt operations.
 ///
@@ -197,6 +212,7 @@ impl MeltSaga<Initial> {
     ///
     /// - `PendingQuote`: Quote is already in Pending state
     /// - `PaidQuote`: Quote has already been paid
+    /// - `ExpiredQuote`: Quote has expired
     /// - `TokenAlreadySpent`: Input proofs have already been spent
     /// - `UnitMismatch`: Input unit doesn't match quote unit
     #[instrument(skip_all)]
@@ -206,6 +222,21 @@ impl MeltSaga<Initial> {
         input_verification: Verification,
         payment_method: cdk_common::PaymentMethod,
     ) -> Result<MeltSaga<SetupComplete>, Error> {
+        self.setup_melt_with_clock(melt_request, input_verification, payment_method, unix_time)
+            .await
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn setup_melt_with_clock<C>(
+        self,
+        melt_request: &MeltRequest<QuoteId>,
+        input_verification: Verification,
+        payment_method: cdk_common::PaymentMethod,
+        mut now_fn: C,
+    ) -> Result<MeltSaga<SetupComplete>, Error>
+    where
+        C: FnMut() -> u64,
+    {
         let Verification {
             amount: input_amount,
         } = input_verification;
@@ -327,6 +358,11 @@ impl MeltSaga<Initial> {
             }
         }
 
+        if let Err(err) = ensure_quote_not_expired(&quote, now_fn()) {
+            tx.rollback().await?;
+            return Err(err);
+        }
+
         // Update quote state to Pending
         match tx
             .update_melt_quote_state(&mut quote, MeltQuoteState::Pending, None)
@@ -402,6 +438,11 @@ impl MeltSaga<Initial> {
         if let Err(err) = tx.add_saga(&saga).await {
             tx.rollback().await?;
             return Err(err.into());
+        }
+
+        if let Err(err) = ensure_quote_not_expired(&quote, now_fn()) {
+            tx.rollback().await?;
+            return Err(err);
         }
 
         tx.commit().await?;
