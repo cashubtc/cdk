@@ -22,6 +22,7 @@ use crate::mint::melt::shared;
 use crate::mint::subscription::PubSubManager;
 use crate::mint::verification::Verification;
 use crate::mint::MeltRequest;
+use crate::util::unix_time;
 use crate::{MeltQuoteResponse, Mint};
 
 mod compensation;
@@ -29,6 +30,20 @@ mod state;
 
 #[cfg(test)]
 mod tests;
+
+fn ensure_quote_not_expired(quote: &cdk_common::mint::MeltQuote, now: u64) -> Result<(), Error> {
+    if quote.expiry <= now {
+        tracing::info!(
+            quote_id = %quote.id,
+            expiry = quote.expiry,
+            now,
+            "Rejecting melt for expired quote",
+        );
+        return Err(Error::ExpiredQuote(quote.expiry, now));
+    }
+
+    Ok(())
+}
 
 /// Saga pattern implementation for atomic melt operations.
 ///
@@ -197,6 +212,7 @@ impl MeltSaga<Initial> {
     ///
     /// - `PendingQuote`: Quote is already in Pending state
     /// - `PaidQuote`: Quote has already been paid
+    /// - `ExpiredQuote`: Quote has expired
     /// - `TokenAlreadySpent`: Input proofs have already been spent
     /// - `UnitMismatch`: Input unit doesn't match quote unit
     #[cfg(test)]
@@ -211,6 +227,28 @@ impl MeltSaga<Initial> {
             .map(|(saga, ())| saga)
     }
 
+    #[cfg(test)]
+    pub async fn setup_melt_with_clock<C>(
+        self,
+        melt_request: &MeltRequest<QuoteId>,
+        input_verification: Verification,
+        payment_method: cdk_common::PaymentMethod,
+        now_fn: C,
+    ) -> Result<MeltSaga<SetupComplete>, Error>
+    where
+        C: FnMut() -> u64,
+    {
+        self.setup_with_lease_with_clock(
+            melt_request,
+            input_verification,
+            payment_method,
+            |_| (),
+            now_fn,
+        )
+        .await
+        .map(|(saga, ())| saga)
+    }
+
     #[instrument(skip_all)]
     pub(super) async fn setup_with_lease<F, T>(
         self,
@@ -221,6 +259,28 @@ impl MeltSaga<Initial> {
     ) -> Result<(MeltSaga<SetupComplete>, T), Error>
     where
         F: FnOnce(&cdk_common::mint::MeltQuote) -> T,
+    {
+        self.setup_with_lease_with_clock(
+            melt_request,
+            input_verification,
+            payment_method,
+            own_lease,
+            unix_time,
+        )
+        .await
+    }
+
+    async fn setup_with_lease_with_clock<F, T, C>(
+        self,
+        melt_request: &MeltRequest<QuoteId>,
+        input_verification: Verification,
+        payment_method: cdk_common::PaymentMethod,
+        own_lease: F,
+        mut now_fn: C,
+    ) -> Result<(MeltSaga<SetupComplete>, T), Error>
+    where
+        F: FnOnce(&cdk_common::mint::MeltQuote) -> T,
+        C: FnMut() -> u64,
     {
         let (input_amount, input_ys) = input_verification.into_parts();
         let input_unit = Some(input_amount.unit().clone());
@@ -342,11 +402,24 @@ impl MeltSaga<Initial> {
             }
         }
 
+        let lease_time = match tx.melt_lease_time().await {
+            Ok(time) => time,
+            Err(err) => {
+                tx.rollback().await?;
+                return Err(err.into());
+            }
+        };
+
+        if let Err(err) = ensure_quote_not_expired(&quote, now_fn()) {
+            tx.rollback().await?;
+            return Err(err);
+        }
+
         // Arm the melt execution lock in the same transaction that moves the
         // quote to Pending, so any consistent read of a Pending quote also
         // shows the executor that owns its outcome.
         quote.melt_lock = self.operation_id.to_string();
-        quote.melt_lock_expires_at = tx.melt_lease_time().await? + MELT_LEASE_SECONDS;
+        quote.melt_lock_expires_at = lease_time + MELT_LEASE_SECONDS;
 
         // Update quote state to Pending
         match tx
@@ -423,6 +496,11 @@ impl MeltSaga<Initial> {
         if let Err(err) = tx.add_saga(&saga).await {
             tx.rollback().await?;
             return Err(err.into());
+        }
+
+        if let Err(err) = ensure_quote_not_expired(&quote, now_fn()) {
+            tx.rollback().await?;
+            return Err(err);
         }
 
         // Arm cleanup before submitting the commit. Cancellation can race
