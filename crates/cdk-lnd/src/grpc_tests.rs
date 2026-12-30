@@ -18,7 +18,7 @@ use hyper::body::{Bytes, Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use prost::Message;
-use tokio::sync::{broadcast, Mutex, Notify};
+use tokio::sync::{broadcast, watch, Mutex, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use super::incoming::{
@@ -27,9 +27,10 @@ use super::incoming::{
     PENDING_REPLAY_KV_SECONDARY_NAMESPACE,
 };
 use super::*;
+use crate::lnrpc::payment::PaymentStatus;
 
 #[derive(Clone)]
-enum KvWriteHook {
+pub(super) enum KvWriteHook {
     Barrier {
         key: Option<&'static str>,
         armed: Arc<AtomicBool>,
@@ -193,9 +194,9 @@ impl KVStoreTransaction<database::Error> for HookKvTx {
     }
 }
 
-struct HookKvStore {
-    inner: Arc<cdk_sqlite::MintSqliteDatabase>,
-    hook: KvWriteHook,
+pub(super) struct HookKvStore {
+    pub(super) inner: Arc<cdk_sqlite::MintSqliteDatabase>,
+    pub(super) hook: KvWriteHook,
 }
 
 #[async_trait]
@@ -226,7 +227,14 @@ impl KVStore for HookKvStore {
     }
 }
 
-fn grpc_frame(message: &impl Message) -> Frame<Bytes> {
+#[derive(Clone)]
+pub(super) enum TrackBehavior {
+    TrailersOnly(tonic::Code),
+    HeadersThenTrailer(tonic::Code),
+    DelayedPayment(Box<lnrpc::Payment>, Arc<Notify>),
+}
+
+pub(super) fn grpc_frame(message: &impl Message) -> Frame<Bytes> {
     let bytes = message.encode_to_vec();
     let mut frame = vec![0];
     frame.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
@@ -267,18 +275,35 @@ fn unary_grpc_response(message: &impl Message) -> http::Response<tonic::body::Bo
 
 type ListPageBarrier = (u64, Arc<Notify>, Arc<Notify>);
 
+pub(super) type SendToRouteScript = (
+    Result<lnrpc::HtlcAttempt, tonic::Code>,
+    Option<lnrpc::Payment>,
+);
+
 #[derive(Clone)]
-struct MockLnd {
-    invoices: broadcast::Sender<lnrpc::Invoice>,
-    invoice_backlog: Arc<Mutex<Vec<lnrpc::Invoice>>>,
-    invoice_sub_requests: Arc<Mutex<Vec<lnrpc::InvoiceSubscription>>>,
+pub(super) struct MockLnd {
+    pub(super) payment: watch::Sender<Option<lnrpc::Payment>>,
+    pub(super) invoices: broadcast::Sender<lnrpc::Invoice>,
+    pub(super) invoice_backlog: Arc<Mutex<Vec<lnrpc::Invoice>>>,
+    pub(super) invoice_sub_requests: Arc<Mutex<Vec<lnrpc::InvoiceSubscription>>>,
+    pub(super) sends: Arc<AtomicUsize>,
+    pub(super) tracks: Arc<Mutex<Vec<routerrpc::TrackPaymentRequest>>>,
+    pub(super) track_overrides: Arc<Mutex<VecDeque<TrackBehavior>>>,
+    pub(super) track_always_unavailable: Arc<AtomicBool>,
+    pub(super) query_routes_responses: Arc<Mutex<VecDeque<lnrpc::QueryRoutesResponse>>>,
+    pub(super) send_to_route_responses: Arc<Mutex<VecDeque<SendToRouteScript>>>,
+    pub(super) silent: Arc<AtomicBool>,
+    pub(super) silent_send: Arc<AtomicBool>,
+    pub(super) send_gate: Arc<Semaphore>,
+    /// When set, `SendPaymentV2` does not overwrite `self.payment` with `Initiated`.
+    pub(super) send_leaves_missing: Arc<AtomicBool>,
     /// When set, `SubscribeInvoices` withholds HTTP/2 response headers until
     /// `invoice_headers_gate` is notified.
-    hold_invoice_headers: Arc<AtomicBool>,
-    invoice_headers_gate: Arc<Notify>,
-    invoice_always_unavailable: Arc<AtomicBool>,
+    pub(super) hold_invoice_headers: Arc<AtomicBool>,
+    pub(super) invoice_headers_gate: Arc<Notify>,
+    pub(super) invoice_always_unavailable: Arc<AtomicBool>,
     invoice_stream_drop: Arc<Notify>,
-    invoice_subscriptions: Arc<AtomicUsize>,
+    pub(super) invoice_subscriptions: Arc<AtomicUsize>,
     list_invoices_calls: Arc<AtomicUsize>,
     list_invoice_requests: Arc<Mutex<Vec<(u64, u64, usize)>>>,
     /// Optional one-shot barrier triggered after serving a `ListInvoices` page
@@ -288,10 +313,130 @@ struct MockLnd {
 }
 
 impl MockLnd {
+    pub(super) fn set_status(&self, status: PaymentStatus) {
+        self.set_payment(lnrpc::Payment {
+            status: status as i32,
+            value_msat: 10_000,
+            fee_msat: 501,
+            payment_preimage: if status == PaymentStatus::Succeeded {
+                "preimage".to_string()
+            } else {
+                String::new()
+            },
+            ..Default::default()
+        });
+    }
+
+    pub(super) fn set_payment(&self, payment: lnrpc::Payment) {
+        self.payment.send_replace(Some(payment));
+    }
+
+    fn payment_watch_response(&self, silent: bool) -> http::Response<tonic::body::Body> {
+        let updates = futures::stream::unfold(
+            (self.payment.subscribe(), true),
+            move |(mut receiver, first)| async move {
+                if silent {
+                    futures::future::pending::<()>().await;
+                }
+                if !first && receiver.changed().await.is_err() {
+                    return None;
+                }
+                let update = receiver.borrow_and_update().clone();
+                let frame = match update {
+                    Some(update) => grpc_frame(&update),
+                    None => grpc_trailers(tonic::Code::Unavailable),
+                };
+                Some((Ok::<_, Infallible>(frame), (receiver, false)))
+            },
+        );
+        grpc_stream_response(updates)
+    }
+
     async fn serve(&self, request: http::Request<Incoming>) -> http::Response<tonic::body::Body> {
         let path = request.uri().path().to_owned();
         let body = request.into_body().collect().await.unwrap().to_bytes();
         match path.as_str() {
+            "/routerrpc.Router/SendPaymentV2" => {
+                let request = routerrpc::SendPaymentRequest::decode(&body[5..]).unwrap();
+                assert!(!request.cancelable);
+                self.sends.fetch_add(1, Ordering::SeqCst);
+                let _permit = self.send_gate.acquire().await.unwrap();
+                if !self.send_leaves_missing.load(Ordering::SeqCst) {
+                    let next_index = self
+                        .payment
+                        .borrow()
+                        .as_ref()
+                        .map(|p| p.payment_index.saturating_add(1))
+                        .unwrap_or(1);
+                    self.set_payment(lnrpc::Payment {
+                        status: PaymentStatus::Initiated as i32,
+                        value_msat: 10_000,
+                        fee_msat: 501,
+                        payment_index: next_index,
+                        creation_time_ns: next_index as i64 * 1_000,
+                        ..Default::default()
+                    });
+                }
+                let silent =
+                    self.silent.load(Ordering::SeqCst) || self.silent_send.load(Ordering::SeqCst);
+                self.payment_watch_response(silent)
+            }
+            "/routerrpc.Router/TrackPaymentV2" => {
+                let request = routerrpc::TrackPaymentRequest::decode(&body[5..]).unwrap();
+                assert!(!request.no_inflight_updates);
+                self.tracks.lock().await.push(request);
+
+                if self.track_always_unavailable.load(Ordering::SeqCst) {
+                    return grpc_status_response(tonic::Code::Unavailable);
+                }
+
+                if let Some(behavior) = self.track_overrides.lock().await.pop_front() {
+                    return match behavior {
+                        TrackBehavior::TrailersOnly(code) => grpc_status_response(code),
+                        TrackBehavior::HeadersThenTrailer(code) => grpc_stream_response(
+                            futures::stream::iter([Ok::<_, Infallible>(grpc_trailers(code))]),
+                        ),
+                        TrackBehavior::DelayedPayment(payment, gate) => {
+                            grpc_stream_response(futures::stream::once(async move {
+                                gate.notified().await;
+                                Ok::<_, Infallible>(grpc_frame(payment.as_ref()))
+                            }))
+                        }
+                    };
+                }
+
+                if self.payment.borrow().is_none() {
+                    return grpc_status_response(tonic::Code::NotFound);
+                }
+
+                self.payment_watch_response(self.silent.load(Ordering::SeqCst))
+            }
+            "/lnrpc.Lightning/QueryRoutes" => {
+                let _request = lnrpc::QueryRoutesRequest::decode(&body[5..]).unwrap();
+                let response = self
+                    .query_routes_responses
+                    .lock()
+                    .await
+                    .pop_front()
+                    .expect("expected scripted QueryRoutes response");
+                unary_grpc_response(&response)
+            }
+            "/routerrpc.Router/SendToRouteV2" => {
+                let _request = routerrpc::SendToRouteRequest::decode(&body[5..]).unwrap();
+                let (response, updated_payment) = self
+                    .send_to_route_responses
+                    .lock()
+                    .await
+                    .pop_front()
+                    .expect("expected scripted SendToRouteV2 response");
+                if let Some(payment) = updated_payment {
+                    self.set_payment(payment);
+                }
+                match response {
+                    Ok(attempt) => unary_grpc_response(&attempt),
+                    Err(code) => grpc_status_response(code),
+                }
+            }
             "/lnrpc.Lightning/SubscribeInvoices" => {
                 let sub_req = lnrpc::InvoiceSubscription::decode(&body[5..]).unwrap();
                 self.invoice_sub_requests.lock().await.push(sub_req);
@@ -441,10 +586,19 @@ impl MockLnd {
     }
 }
 
-fn build_test_backend(address: String, kv_store: DynKVStore) -> Lnd {
+pub(super) fn build_test_backend(
+    address: String,
+    kv_store: DynKVStore,
+    payment_wait_timeout: Duration,
+) -> Lnd {
     let node_key = SecretKey::from_slice(&[9; 32]).unwrap();
     let node_pubkey = PublicKey::from_secret_key(&Secp256k1::new(), &node_key);
     let lnd_client = client::Client::for_test(address.parse().unwrap());
+    let outgoing_monitor = outgoing::Monitor::new(
+        lnd_client.clone(),
+        kv_store.clone(),
+        Duration::from_millis(25),
+    );
     Lnd {
         _address: address,
         _cert_file: PathBuf::new(),
@@ -468,14 +622,30 @@ fn build_test_backend(address: String, kv_store: DynKVStore) -> Lnd {
             custom: Default::default(),
         },
         unit: CurrencyUnit::Msat,
+        outgoing_monitor,
+        payment_wait_timeout,
     }
 }
 
-async fn fixture_with_kv(kv_store: DynKVStore) -> (Lnd, MockLnd, tokio_util::sync::DropGuard) {
+pub(super) async fn fixture_with_kv_and_wait(
+    kv_store: DynKVStore,
+    payment_wait_timeout: Duration,
+) -> (Lnd, MockLnd, tokio_util::sync::DropGuard) {
     let state = MockLnd {
+        payment: watch::channel(None).0,
         invoices: broadcast::channel(512).0,
         invoice_backlog: Arc::new(Mutex::new(Vec::new())),
         invoice_sub_requests: Arc::new(Mutex::new(Vec::new())),
+        sends: Arc::new(AtomicUsize::new(0)),
+        tracks: Arc::new(Mutex::new(Vec::new())),
+        track_overrides: Arc::new(Mutex::new(VecDeque::new())),
+        track_always_unavailable: Arc::new(AtomicBool::new(false)),
+        query_routes_responses: Arc::new(Mutex::new(VecDeque::new())),
+        send_to_route_responses: Arc::new(Mutex::new(VecDeque::new())),
+        silent: Arc::new(AtomicBool::new(false)),
+        silent_send: Arc::new(AtomicBool::new(false)),
+        send_gate: Arc::new(Semaphore::new(1)),
+        send_leaves_missing: Arc::new(AtomicBool::new(false)),
         hold_invoice_headers: Arc::new(AtomicBool::new(false)),
         invoice_headers_gate: Arc::new(Notify::new()),
         invoice_always_unavailable: Arc::new(AtomicBool::new(false)),
@@ -514,12 +684,22 @@ async fn fixture_with_kv(kv_store: DynKVStore) -> (Lnd, MockLnd, tokio_util::syn
         }
     });
 
-    let backend = build_test_backend(address, kv_store);
+    let backend = build_test_backend(address, kv_store, payment_wait_timeout);
     (backend, state, cancel.drop_guard())
 }
 
+pub(super) async fn fixture_with_kv(
+    kv_store: DynKVStore,
+) -> (Lnd, MockLnd, tokio_util::sync::DropGuard) {
+    fixture_with_kv_and_wait(kv_store, Duration::from_millis(50)).await
+}
+
 fn reload_test_backend(existing: &Lnd, kv_store: DynKVStore) -> Lnd {
-    build_test_backend(existing._address.clone(), kv_store)
+    build_test_backend(
+        existing._address.clone(),
+        kv_store,
+        existing.payment_wait_timeout,
+    )
 }
 
 fn scripted_add_invoice_response(hash_byte: u8, add_index: u64) -> lnrpc::AddInvoiceResponse {
@@ -553,14 +733,25 @@ async fn fixture_sqlite() -> (
     (backend, state, sqlite, server)
 }
 
-async fn next_event(events: &mut Pin<Box<dyn Stream<Item = Event> + Send>>) -> Event {
+pub(super) async fn fixture_with_wait(
+    payment_wait_timeout: Duration,
+) -> (Lnd, MockLnd, tokio_util::sync::DropGuard) {
+    let kv_store: DynKVStore = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+    fixture_with_kv_and_wait(kv_store, payment_wait_timeout).await
+}
+
+pub(super) async fn fixture() -> (Lnd, MockLnd, tokio_util::sync::DropGuard) {
+    fixture_with_wait(Duration::from_millis(50)).await
+}
+
+pub(super) async fn next_event(events: &mut Pin<Box<dyn Stream<Item = Event> + Send>>) -> Event {
     tokio::time::timeout(Duration::from_secs(8), events.next())
         .await
         .expect("event without wallet polling")
         .expect("event stream alive")
 }
 
-async fn expect_payment_received(
+pub(super) async fn expect_payment_received(
     events: &mut Pin<Box<dyn Stream<Item = Event> + Send>>,
     hash_byte: u8,
 ) {
@@ -570,14 +761,14 @@ async fn expect_payment_received(
     }
 }
 
-async fn ack_next(events: &mut Pin<Box<dyn Stream<Item = Event> + Send>>) {
+pub(super) async fn ack_next(events: &mut Pin<Box<dyn Stream<Item = Event> + Send>>) {
     assert!(
         futures::poll!(events.next()).is_pending(),
         "unexpected event or end of stream while acknowledging payment"
     );
 }
 
-async fn assert_no_event(
+pub(super) async fn assert_no_event(
     events: &mut Pin<Box<dyn Stream<Item = Event> + Send>>,
     wait: Duration,
     msg: &str,
@@ -588,7 +779,7 @@ async fn assert_no_event(
     );
 }
 
-async fn wait_until<F, Fut>(msg: &str, mut cond: F)
+pub(super) async fn wait_until<F, Fut>(msg: &str, mut cond: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
@@ -602,14 +793,17 @@ where
     .expect(msg);
 }
 
-async fn wait_for_invoice_subscriber(state: &MockLnd) {
+pub(super) async fn wait_for_invoice_subscriber(state: &MockLnd) {
     wait_until("incoming stream subscribed", || async {
         state.invoices.receiver_count() > 0
     })
     .await;
 }
 
-async fn read_kv_index(sqlite: &cdk_sqlite::MintSqliteDatabase, key: &str) -> Option<Vec<u8>> {
+pub(super) async fn read_kv_index(
+    sqlite: &cdk_sqlite::MintSqliteDatabase,
+    key: &str,
+) -> Option<Vec<u8>> {
     sqlite
         .kv_read(LND_KV_PRIMARY_NAMESPACE, LND_KV_SECONDARY_NAMESPACE, key)
         .await
@@ -638,7 +832,7 @@ async fn wait_for_kv_index(sqlite: &cdk_sqlite::MintSqliteDatabase, key: &str, e
     .await;
 }
 
-fn settled_invoice(
+pub(super) fn settled_invoice(
     hash_byte: u8,
     add_index: u64,
     settle_index: u64,

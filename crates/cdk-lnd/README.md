@@ -24,9 +24,10 @@ Incoming invoice reconciliation before the first settled invoice also calls
 before upgrading; otherwise initialization, invoice creation, or incoming
 invoice streaming returns an error.
 
-The backend persists incoming settlement cursors and pending replay records in
-the configured `kv_store`. Callers that require durability across restarts must
-supply a persistent `kv_store` rather than an in-memory database.
+The backend persists incoming settlement cursors, pending replay records, and
+outgoing stale-failure barriers in the configured `kv_store`. Callers that
+require durability across restarts must supply a persistent `kv_store` rather
+than an in-memory database.
 
 Invoices for another network are rejected when quoting and before dispatch.
 When `allow_self_payment` is false, self-payments are rejected locally before
@@ -81,6 +82,29 @@ export CDK_MINTD_LND_CERT_FILE=/home/user/.lnd/tls.cert
 export CDK_MINTD_LND_MACAROON_FILE=/home/user/.lnd/data/chain/bitcoin/mainnet/admin.macaroon
 cdk-mintd
 ```
+
+## Pending outgoing payments
+
+Regular BOLT11 payments wait briefly (up to 10 seconds) on `SendPaymentV2` so
+fast payments settle in a single RPC, and return `Pending` when LND keeps a
+payment `INITIATED` or `IN_FLIGHT` (such as hold invoices or slow HTLCs).
+Status checks return the current payment state without waiting for settlement.
+Dispatch acknowledgement and status lookups have a 10-second timeout; a timeout
+is an indeterminate result, never a terminal payment failure.
+
+The backend tracks in-flight and ambiguously dispatched outgoing payments in
+memory. While `wait_payment_event()` is consumed (as it is by the mint), a
+background monitor tracks each pending payment by hash and emits
+`PaymentSuccessful` or `PaymentFailed` events for the mint's saga handlers.
+Ambiguously dispatched payments that LND never reports stop being polled after
+bounded consecutive missing/stale checks without failing the melt, leaving
+reconciliation to status checks. Tracking resumes after stream interruptions
+within the same backend instance (terminal events dropped before the
+subscriber's next poll are replayed on reconnect; consumers that log handler
+errors or relay events asynchronously and keep polling rely on status checks
+for recovery). After a process restart, callers must reconcile outstanding
+payments through status checks. Cancelling or dropping the event subscription
+stops its monitors without cancelling Lightning payments.
 
 ## Minimum Supported Rust Version (MSRV)
 
