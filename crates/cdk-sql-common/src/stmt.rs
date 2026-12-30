@@ -417,6 +417,9 @@ impl Statement {
     /// :foo2` and binds each value from the value vector accordingly.
     ///
     /// Returns an error if the vector is empty, as empty `IN` clauses produce invalid SQL.
+    ///
+    /// A one-element vector binds as a scalar, because it renders the same SQL as `bind` and a
+    /// `Set` placeholder would make `is_cacheable` false and cost the prepared statement.
     #[inline]
     pub fn bind_vec<C, V>(mut self, name: C, value: Vec<V>) -> Result<Self, Error>
     where
@@ -429,12 +432,14 @@ impl Statement {
             return Err(Error::EmptyInClause(name));
         }
 
-        let values: PlaceholderValue = value
-            .into_iter()
-            .map(|x| x.into())
-            .collect::<Vec<Value>>()
-            .into();
-        self.bind_placeholder(&name, values);
+        let mut values: Vec<Value> = value.into_iter().map(|x| x.into()).collect();
+
+        let placeholder = if values.len() == 1 {
+            PlaceholderValue::Value(values.swap_remove(0))
+        } else {
+            PlaceholderValue::Set(values)
+        };
+        self.bind_placeholder(&name, placeholder);
 
         Ok(self)
     }
@@ -554,6 +559,24 @@ mod tests {
             sql,
             "SELECT * FROM is_cacheable_agreement WHERE id IN ( $1, $2 )"
         );
+    }
+
+    #[test]
+    fn one_element_bind_vec_matches_a_scalar_bind() {
+        let raw_sql = "SELECT * FROM single_bind_vec WHERE id IN (:ids)";
+
+        let single = query(raw_sql)
+            .unwrap()
+            .bind_vec("ids", vec![1_i64])
+            .unwrap();
+        assert!(single.is_cacheable());
+        let (vec_sql, vec_values) = single.to_sql().unwrap();
+
+        let (scalar_sql, scalar_values) =
+            query(raw_sql).unwrap().bind("ids", 1_i64).to_sql().unwrap();
+
+        assert_eq!(vec_sql, scalar_sql);
+        assert_eq!(vec_values, scalar_values);
     }
 
     #[test]
