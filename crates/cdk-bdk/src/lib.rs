@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use std::{fmt, fs};
 
 use async_trait::async_trait;
-use bdk_wallet::bitcoin::{secp256k1::Secp256k1, Network, Psbt};
+use bdk_wallet::bitcoin::secp256k1::Secp256k1;
+use bdk_wallet::bitcoin::{Network, Psbt};
 use bdk_wallet::descriptor::IntoWalletDescriptor;
 use bdk_wallet::keys::bip39::Mnemonic;
 use bdk_wallet::keys::{DerivableKey, ExtendedKey};
@@ -1556,7 +1557,7 @@ mod tests {
             .await
     }
 
-    async fn fund_backend_wallet_unconfirmed(backend: &CdkBdk, amount_sat: u64) {
+    pub(crate) async fn fund_backend_wallet_unconfirmed(backend: &CdkBdk, amount_sat: u64) {
         fund_backend_wallet_transactions(backend, &[amount_sat]).await;
     }
 
@@ -1604,7 +1605,7 @@ mod tests {
         txid
     }
 
-    async fn fund_backend_wallet(backend: &CdkBdk, amount_sat: u64) -> Txid {
+    pub(crate) async fn fund_backend_wallet(backend: &CdkBdk, amount_sat: u64) -> Txid {
         fund_backend_wallet_confirmed_on_keychain(backend, KeychainKind::External, amount_sat).await
     }
 
