@@ -17,13 +17,13 @@ pub struct WalletBalance {
     pub synced_height: u32,
     /// Confirmed, spendable balance in satoshis.
     pub confirmed_sat: u64,
-    /// Unconfirmed wallet-created outputs in satoshis.
+    /// Unconfirmed wallet-authored change outputs eligible for spending, in satoshis.
     pub trusted_pending_sat: u64,
-    /// Unconfirmed externally-created outputs in satoshis.
+    /// Unconfirmed outputs ineligible for spending (external deposits or pending change exceeding spendability policy), in satoshis.
     pub untrusted_pending_sat: u64,
     /// Immature coinbase outputs in satoshis.
     pub immature_sat: u64,
-    /// Confirmed plus trusted-pending balance in satoshis.
+    /// Confirmed plus eligible trusted-pending balance in satoshis.
     pub trusted_spendable_sat: u64,
     /// Total wallet balance in satoshis.
     pub total_sat: u64,
@@ -137,15 +137,33 @@ impl CdkBdk {
     pub async fn wallet_balance(&self) -> WalletBalance {
         let wallet_with_db = self.wallet_with_db.lock().await;
         let balance = wallet_with_db.wallet.balance();
+        let confirmed_sat = balance.confirmed.to_sat();
+        let immature_sat = balance.immature.to_sat();
+
+        let mut trusted_index = crate::send::TrustedUtxoIndex::from_wallet(&wallet_with_db.wallet);
+        let mut trusted_pending_sat = 0_u64;
+        let mut untrusted_pending_sat = 0_u64;
+        for utxo in wallet_with_db.wallet.list_unspent() {
+            if utxo.chain_position.is_confirmed() {
+                continue;
+            }
+            let value_sat = utxo.txout.value.to_sat();
+            if trusted_index.is_trusted_spendable(&wallet_with_db.wallet, &utxo) {
+                trusted_pending_sat = trusted_pending_sat.saturating_add(value_sat);
+            } else {
+                untrusted_pending_sat = untrusted_pending_sat.saturating_add(value_sat);
+            }
+        }
+        let trusted_spendable_sat = confirmed_sat.saturating_add(trusted_pending_sat);
 
         WalletBalance {
             network: self.network.to_string(),
             synced_height: wallet_with_db.wallet.latest_checkpoint().height(),
-            confirmed_sat: balance.confirmed.to_sat(),
-            trusted_pending_sat: balance.trusted_pending.to_sat(),
-            untrusted_pending_sat: balance.untrusted_pending.to_sat(),
-            immature_sat: balance.immature.to_sat(),
-            trusted_spendable_sat: balance.trusted_spendable().to_sat(),
+            confirmed_sat,
+            trusted_pending_sat,
+            untrusted_pending_sat,
+            immature_sat,
+            trusted_spendable_sat,
             total_sat: balance.total().to_sat(),
         }
     }

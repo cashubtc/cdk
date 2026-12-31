@@ -392,7 +392,7 @@ pub(crate) async fn sync_bitcoin_rpc(
                 }
                 consecutive_failures = 0;
 
-                cdk_bdk.run_reconciliation().await;
+                cdk_bdk.run_reconciliation(&cancel_token).await;
             }
         }
     }
@@ -457,19 +457,68 @@ pub(crate) fn classify_bitcoin_rpc_broadcast_error(error: &BitcoinRpcError) -> B
     classify_bitcoin_rpc_broadcast_message(&error.to_string())
 }
 
-pub(crate) async fn broadcast_bitcoin_rpc(
+pub(crate) async fn broadcast_bitcoin_rpc_with_options(
     config: &BitcoinRpcConfig,
     tx: Transaction,
+    deadline: Option<std::time::Instant>,
+    cancel_token: Option<CancellationToken>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<BroadcastOutcome, BroadcastFailure> {
     let config = config.clone();
-    tokio::task::spawn_blocking(move || {
-        let rpc_client: Client = Client::new(
-            &format!("http://{}:{}", config.host, config.port),
-            Auth::UserPass(config.user, config.password),
-        )
-        .map_err(|e| BroadcastFailure::new(BroadcastErrorKind::Transient, e.to_string()))?;
 
-        tracing::info!(
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if cancel_token
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(BroadcastFailure::new(
+                BroadcastErrorKind::Transient,
+                "Bitcoin RPC broadcast cancelled".to_string(),
+            ));
+        }
+
+        let url = format!("http://{}:{}", config.host, config.port);
+        let rpc_client = match deadline {
+            Some(deadline) => {
+                let remaining = deadline
+                    .checked_duration_since(std::time::Instant::now())
+                    .filter(|d| !d.is_zero())
+                    .ok_or_else(|| {
+                        BroadcastFailure::new(
+                            BroadcastErrorKind::Transient,
+                            "Bitcoin RPC broadcast deadline exceeded".to_string(),
+                        )
+                    })?;
+                let transport = bdk_bitcoind_rpc::bitcoincore_rpc::jsonrpc::minreq_http::MinreqHttpTransport::builder()
+                    .url(&url)
+                    .map_err(|e| {
+                        BroadcastFailure::new(BroadcastErrorKind::Transient, e.to_string())
+                    })?
+                    .basic_auth(config.user, Some(config.password))
+                    // `minreq` timeouts have whole-second granularity; round up
+                    // sub-second budgets so a valid deadline never becomes 0s.
+                    .timeout(Duration::from_secs(remaining.as_secs().max(1)))
+                    .build();
+                Client::from_jsonrpc(
+                    bdk_bitcoind_rpc::bitcoincore_rpc::jsonrpc::Client::with_transport(transport),
+                )
+            }
+            None => Client::new(&url, Auth::UserPass(config.user, config.password))
+                .map_err(|e| BroadcastFailure::new(BroadcastErrorKind::Transient, e.to_string()))?,
+        };
+
+        if cancel_token
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(BroadcastFailure::new(
+                BroadcastErrorKind::Transient,
+                "Bitcoin RPC broadcast cancelled".to_string(),
+            ));
+        }
+
+        tracing::debug!(
             "Broadcasting transaction: {} via bitcoin rpc",
             tx.compute_txid()
         );
@@ -490,6 +539,14 @@ pub(crate) async fn broadcast_bitcoin_rpc(
             format!("Bitcoin RPC broadcast task failed: {error}"),
         )
     })?
+}
+
+#[cfg(test)]
+pub(crate) async fn broadcast_bitcoin_rpc(
+    config: &BitcoinRpcConfig,
+    tx: Transaction,
+) -> Result<BroadcastOutcome, BroadcastFailure> {
+    broadcast_bitcoin_rpc_with_options(config, tx, None, None, None).await
 }
 
 pub(crate) async fn fetch_fee_rate_bitcoin_rpc(
@@ -534,7 +591,8 @@ mod tests {
     use std::thread;
 
     use bdk_wallet::bitcoin::consensus::encode::serialize_hex;
-    use bdk_wallet::bitcoin::{constants::genesis_block, BlockHash, Network, TxOut};
+    use bdk_wallet::bitcoin::constants::genesis_block;
+    use bdk_wallet::bitcoin::{BlockHash, Network, TxOut};
     use bdk_wallet::rusqlite::Connection;
     use bdk_wallet::template::Bip84;
     use bdk_wallet::{KeychainKind, Wallet};

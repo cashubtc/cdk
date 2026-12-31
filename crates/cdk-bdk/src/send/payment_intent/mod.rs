@@ -172,18 +172,21 @@ impl SendIntent<Batched> {
         outpoint: String,
         fee_contribution_sat: u64,
     ) -> Result<SendIntent<AwaitingConfirmation>, Error> {
-        storage
-            .update_send_intent(
+        let transitioned = storage
+            .transition_batched_intent_to_awaiting(
                 &self.intent_id,
-                &SendIntentState::AwaitingConfirmation {
-                    batch_id: self.state.batch_id,
-                    txid: txid.clone(),
-                    outpoint: outpoint.clone(),
-                    fee_contribution_sat,
-                    created_at: self.created_at,
-                },
+                self.state.batch_id,
+                txid.clone(),
+                outpoint.clone(),
+                fee_contribution_sat,
             )
             .await?;
+        if !transitioned {
+            return Err(Error::Wallet(format!(
+                "send intent {} is no longer Batched for batch {}",
+                self.intent_id, self.state.batch_id
+            )));
+        }
 
         Ok(SendIntent {
             intent_id: self.intent_id,

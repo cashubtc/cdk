@@ -29,12 +29,18 @@ impl CdkBdk {
     /// Run the reconciliation helpers that inspect the wallet after blocks
     /// have been applied. Each helper's failure is logged but does not
     /// tear down the sync task; a subsequent tick will retry naturally.
-    pub(crate) async fn run_reconciliation(&self) {
+    pub(crate) async fn run_reconciliation(&self, cancel_token: &CancellationToken) {
+        if cancel_token.is_cancelled() {
+            return;
+        }
         if let Err(e) = self.scan_for_new_payments().await {
             tracing::warn!(
                 transient = e.is_transient(),
                 "scan_for_new_payments failed during reconciliation: {e}"
             );
+        }
+        if cancel_token.is_cancelled() {
+            return;
         }
         if let Err(e) = self.check_receive_saga_confirmations().await {
             tracing::warn!(
@@ -42,13 +48,28 @@ impl CdkBdk {
                 "check_receive_saga_confirmations failed during reconciliation: {e}"
             );
         }
+        if cancel_token.is_cancelled() {
+            return;
+        }
+        if let Err(e) = self.repair_confirmed_broadcast_batches(cancel_token).await {
+            tracing::warn!(
+                transient = e.is_transient(),
+                "repair_confirmed_broadcast_batches failed during reconciliation: {e}"
+            );
+        }
+        if cancel_token.is_cancelled() {
+            return;
+        }
         if let Err(e) = self.check_send_saga_confirmations().await {
             tracing::warn!(
                 transient = e.is_transient(),
                 "check_send_saga_confirmations failed during reconciliation: {e}"
             );
         }
-        if let Err(e) = self.rebroadcast_stuck_batches().await {
+        if cancel_token.is_cancelled() {
+            return;
+        }
+        if let Err(e) = self.rebroadcast_stuck_batches(cancel_token).await {
             tracing::warn!(
                 transient = e.is_transient(),
                 "rebroadcast_stuck_batches failed during reconciliation: {e}"
