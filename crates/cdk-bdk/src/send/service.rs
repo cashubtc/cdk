@@ -1,6 +1,9 @@
+use std::collections::HashMap;
 use std::str::FromStr;
 
 use bdk_wallet::bitcoin::{Address, OutPoint, Transaction};
+use bdk_wallet::coin_selection::LargestFirstCoinSelection;
+use bdk_wallet::KeychainKind;
 use cdk_common::payment::{Event, MakePaymentResponse, PaymentIdentifier};
 use cdk_common::{Amount, CurrencyUnit, MeltQuoteState, QuoteId};
 use tokio::time::interval;
@@ -14,8 +17,100 @@ use crate::send::batch_transaction::record::{
 };
 use crate::send::batch_transaction::{allocate_batch_fee, state as batch_state, SendBatch};
 use crate::send::payment_intent::{self, state as intent_state, SendIntent, SendIntentAny};
+use crate::send::{within_ancestor_limit, Selection, TrustedUtxoIndex};
 use crate::types::PaymentTier;
 use crate::CdkBdk;
+
+fn build_batch_psbt(
+    wallet: &mut bdk_wallet::Wallet,
+    recipients: &[(Address, u64)],
+    fee_rate: bdk_wallet::bitcoin::FeeRate,
+    intents: &[SendIntent<intent_state::Pending>],
+) -> Result<(bdk_wallet::bitcoin::Psbt, u64, Vec<u64>), Error> {
+    let mut index = TrustedUtxoIndex::from_wallet(wallet);
+    let mut excluded = Vec::new();
+    let mut pending = HashMap::new();
+    for utxo in wallet.list_unspent() {
+        if utxo.chain_position.is_confirmed() {
+            if !index.is_trusted_spendable(wallet, &utxo) {
+                excluded.push(utxo.outpoint);
+            }
+        } else if let Some(ancestors) = index.pending_ancestors(wallet, &utxo) {
+            pending.insert(utxo.outpoint, ancestors.clone());
+        } else {
+            excluded.push(utxo.outpoint);
+        }
+    }
+
+    let max_fees: Vec<u64> = intents.iter().map(|i| i.max_fee_amount).collect();
+    let intent_ids: Vec<Uuid> = intents.iter().map(|i| i.intent_id).collect();
+    // BDK reserves the first unused internal index (or the next unrevealed
+    // one) only when a successful build creates change. Reuse it on retry.
+    let internal = KeychainKind::Internal;
+    let change_index = wallet
+        .spk_index()
+        .unused_keychain_spks(internal)
+        .next()
+        .map(|(index, _)| index)
+        .or_else(|| {
+            wallet
+                .spk_index()
+                .next_index(internal)
+                .map(|(index, _)| index)
+        });
+
+    let mut rejection = None;
+    for selection in Selection::ATTEMPTS {
+        if selection == Selection::ConfirmedOnly && pending.is_empty() {
+            break;
+        }
+        let mut builder = wallet.build_tx();
+        builder.unspendable(excluded.clone()).fee_rate(fee_rate);
+        for (address, amount) in recipients {
+            builder.add_recipient(
+                address.clone(),
+                bdk_wallet::bitcoin::Amount::from_sat(*amount),
+            );
+        }
+        if selection == Selection::ConfirmedOnly {
+            builder.exclude_unconfirmed();
+        }
+        let result = match selection {
+            Selection::Default => builder.finish(),
+            _ => builder.coin_selection(LargestFirstCoinSelection).finish(),
+        };
+        let psbt = match result {
+            Ok(psbt) => psbt,
+            Err(err) => return Err(rejection.unwrap_or_else(|| Error::Wallet(err.to_string()))),
+        };
+        let inputs = psbt
+            .unsigned_tx
+            .input
+            .iter()
+            .map(|input| input.previous_output);
+        if within_ancestor_limit(&pending, inputs) {
+            let allocation = psbt
+                .fee()
+                .map_err(|err| Error::Wallet(err.to_string()))
+                .and_then(|fee| {
+                    let sats = fee.to_sat();
+                    allocate_batch_fee(sats, &max_fees, &intent_ids).map(|shares| (sats, shares))
+                });
+            match allocation {
+                Ok((fee, allocations)) => return Ok((psbt, fee, allocations)),
+                Err(err) => rejection = Some(err),
+            }
+        } else {
+            rejection.get_or_insert_with(|| {
+                Error::Wallet("selected unconfirmed change exceeds ancestor limit".to_string())
+            });
+        }
+        if let Some(index) = change_index {
+            wallet.unmark_used(internal, index);
+        }
+    }
+    Err(rejection.unwrap_or(Error::NoSpendableUtxos))
+}
 
 impl CdkBdk {
     async fn fail_send_intents(&self, intents: &[SendIntent<intent_state::Pending>], reason: &str) {
@@ -413,50 +508,15 @@ impl CdkBdk {
 
         // 1. Build the PSBT
         let mut wallet_with_db = self.wallet_with_db.lock().await;
-        let mut tx_builder = wallet_with_db.wallet.build_tx();
-        for (address, amount) in recipients {
-            tx_builder.add_recipient(address, bdk_wallet::bitcoin::Amount::from_sat(amount));
-        }
-        tx_builder.fee_rate(fee_rate);
-
-        let mut psbt = match tx_builder.finish() {
-            Ok(psbt) => psbt,
-            Err(e) => {
-                tracing::error!("Failed to build batch PSBT: {}", e);
-
-                let error_text = e.to_string();
-                drop(wallet_with_db);
-                self.fail_send_intents(&intents, &error_text).await;
-
-                return Err(Error::Wallet(e.to_string()));
-            }
-        };
-
-        // Validate batch fee
-        let fee = match psbt.fee() {
-            Ok(fee) => fee,
-            Err(e) => {
-                let err = Error::Wallet(e.to_string());
-                let reason = err.to_string();
-                drop(wallet_with_db);
-                self.fail_send_intents(&intents, &reason).await;
-                return Err(err);
-            }
-        };
-        let actual_fee = fee.to_sat();
-        let max_fees: Vec<u64> = intents.iter().map(|i| i.max_fee_amount).collect();
-        let intent_ids: Vec<Uuid> = intents.iter().map(|i| i.intent_id).collect();
-
-        let fee_allocations = match allocate_batch_fee(actual_fee, &max_fees, &intent_ids) {
-            Ok(alloc) => alloc,
-            Err(e) => {
-                tracing::warn!("Fee allocation failed, cancelling batch: {}", e);
-                let reason = e.to_string();
-                drop(wallet_with_db);
-                self.fail_send_intents(&intents, &reason).await;
-                return Err(e);
-            }
-        };
+        let (mut psbt, actual_fee, fee_allocations) =
+            match build_batch_psbt(&mut wallet_with_db.wallet, &recipients, fee_rate, &intents) {
+                Ok(batch) => batch,
+                Err(err) => {
+                    drop(wallet_with_db);
+                    self.fail_send_intents(&intents, &err.to_string()).await;
+                    return Err(err);
+                }
+            };
 
         // Persist wallet state after build
         if let Err(e) = wallet_with_db.persist() {

@@ -19,6 +19,8 @@ pub struct FeeEstimationConfig {
     /// How long a per-tier fee-rate estimate is cached, in seconds.
     pub cache_ttl_secs: u64,
     /// Maximum input count reserved at quote time.
+    /// Quotes inspect up to four times this many unspent outputs (minimum 32).
+    /// Eligible outputs beyond that window are omitted from the estimate.
     pub quote_max_input_count: usize,
     /// Fixed safety margin added to quote-time fee estimates, in sats.
     pub quote_fixed_safety_sat: u64,

@@ -29,13 +29,13 @@ message GetBalanceRequest {
 message GetBalanceResponse {
     // Confirmed, spendable balance.
     uint64 confirmed_sat = 1;
-    // Unconfirmed outputs created by a wallet transaction.
+    // Unconfirmed wallet-authored change outputs eligible for spending.
     uint64 trusted_pending_sat = 2;
-    // Unconfirmed outputs received from an external wallet.
+    // Unconfirmed outputs ineligible for spending under wallet spendability policy.
     uint64 untrusted_pending_sat = 3;
     // Confirmed coinbase outputs that are not mature yet.
     uint64 immature_sat = 4;
-    // Confirmed plus trusted-pending balance.
+    // Confirmed plus eligible trusted-pending balance.
     uint64 trusted_spendable_sat = 5;
     // All value currently visible to the wallet.
     uint64 total_sat = 6;
