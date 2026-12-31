@@ -9,6 +9,21 @@ use crate::stmt::query;
 
 const SLOW_QUERY_THRESHOLD_MS: u128 = 20;
 
+/// Decode a wallet or mint proof row, retaining its position in an aggregate.
+#[cfg(any(feature = "wallet", feature = "mint"))]
+pub(crate) fn column_as_transfer_proof(
+    column: crate::stmt::Column,
+) -> Result<Option<cdk_common::nut00::pq::TransferProof>, Error> {
+    use crate::stmt::Column;
+    match column {
+        Column::Null => Ok(None),
+        Column::Blob(bytes) => cdk_common::nut00::pq::TransferProof::from_storage(bytes)
+            .map(Some)
+            .map_err(|_| Error::InvalidDbResponse),
+        _ => Err(Error::InvalidDbResponse),
+    }
+}
+
 /// Decode a stored blind-signature point on the curve of the keyset stored
 /// with it, so a point on another curve is refused.
 #[cfg(any(feature = "mint", feature = "wallet"))]

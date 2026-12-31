@@ -1,0 +1,2 @@
+ALTER TABLE proof ADD COLUMN c_pq BYTEA;
+ALTER TABLE keyset ADD COLUMN hybrid TEXT;

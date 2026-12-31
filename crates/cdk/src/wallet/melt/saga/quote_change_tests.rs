@@ -36,6 +36,7 @@ impl Fixture {
         db.add_mint_keysets(
             test_mint_url(),
             vec![KeySetInfo {
+                hybrid: None,
                 id: keyset.id,
                 unit: keyset.unit.clone(),
                 active: true,

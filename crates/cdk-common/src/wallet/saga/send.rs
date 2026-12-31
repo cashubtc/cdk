@@ -56,6 +56,7 @@ pub struct SendOperationData {
     /// Token data (when in Pending/Finalized state)
     pub token: Option<String>,
     /// Proofs being sent
+    #[serde(default, with = "crate::wallet::stored_proof::optional_list")]
     pub proofs: Option<Proofs>,
     /// Whether the memo should be embedded in the outgoing token.
     #[serde(default)]

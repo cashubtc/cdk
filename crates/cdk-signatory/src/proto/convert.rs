@@ -76,6 +76,17 @@ impl TryInto<crate::signatory::SignatoryKeySet> for KeySet {
             })
             .collect::<Result<BTreeMap<Amount, _>, _>>()?;
 
+        let amounts = keys.keys().map(|x| x.to_u64()).collect();
+        let keys = cdk_common::Keys::new(keys);
+        #[cfg(feature = "nut501")]
+        let keys = match (id.get_version(), self.cipher_suite, self.pq_key) {
+            (KeySetVersion::Version03, Some(s), Some(k)) => keys
+                .with_hybrid_key(&s, &k)
+                .map_err(|e| cdk_common::Error::Custom(e.to_string()))?,
+            (KeySetVersion::Version03, _, _) => return Err(cdk_common::Error::UnknownKeySet),
+            (_, None, None) => keys,
+            _ => return Err(cdk_common::Error::UnknownKeySet),
+        };
         Ok(crate::signatory::SignatoryKeySet {
             id,
             unit: self
@@ -85,8 +96,8 @@ impl TryInto<crate::signatory::SignatoryKeySet> for KeySet {
                 .map_err(|_| cdk_common::Error::Custom("Invalid currency unit".to_owned()))?,
             active: self.active,
             input_fee_ppk: self.input_fee_ppk,
-            amounts: keys.keys().map(|x| x.to_u64()).collect::<Vec<_>>(),
-            keys: cdk_common::Keys::new(keys),
+            amounts,
+            keys,
             final_expiry: self.final_expiry,
             version: self.version,
             issuer_version: self
@@ -101,6 +112,17 @@ impl TryInto<crate::signatory::SignatoryKeySet> for KeySet {
 impl From<crate::signatory::SignatoryKeySet> for KeySet {
     fn from(keyset: crate::signatory::SignatoryKeySet) -> Self {
         Self {
+            #[cfg(feature = "nut501")]
+            pq_key: keyset.keys.hybrid_public_key().map(|(s, _)| s.to_owned()),
+            #[cfg(feature = "nut501")]
+            cipher_suite: keyset
+                .keys
+                .hybrid_public_key()
+                .map(|_| cdk_common::nuts::nut501::CIPHER_SUITE.to_owned()),
+            #[cfg(not(feature = "nut501"))]
+            pq_key: None,
+            #[cfg(not(feature = "nut501"))]
+            cipher_suite: None,
             id: keyset.id.to_bytes(),
             unit: Some(keyset.unit.into()),
             active: keyset.active,
@@ -124,10 +146,18 @@ impl From<cdk_common::Error> for super::Error {
         let code = match err {
             cdk_common::Error::AmountError(_) => ErrorCode::AmountOutsideLimit,
             cdk_common::Error::DuplicateInputs => ErrorCode::DuplicateInputsProvided,
-            cdk_common::Error::DuplicateOutputs => ErrorCode::DuplicateInputsProvided,
+            cdk_common::Error::DuplicateOutputs => ErrorCode::DuplicateOutputsProvided,
             cdk_common::Error::UnknownKeySet => ErrorCode::KeysetNotKnown,
             cdk_common::Error::InactiveKeyset => ErrorCode::KeysetInactive,
             cdk_common::Error::SignatureMissingOrInvalid => ErrorCode::InvalidBlindMessage,
+            #[cfg(feature = "nut501")]
+            cdk_common::Error::Hybrid(ref e) => match e {
+                cdk_common::nuts::nut501::Error::PqSignature => ErrorCode::HybridPq,
+                cdk_common::nuts::nut501::Error::ClassicalSignature => ErrorCode::HybridClassical,
+                cdk_common::nuts::nut501::Error::Keyset => ErrorCode::HybridKeyset,
+                cdk_common::nuts::nut501::Error::Structure => ErrorCode::HybridStructure,
+                _ => ErrorCode::Unspecified,
+            },
             _ => ErrorCode::Unspecified,
         };
 
@@ -140,7 +170,7 @@ impl From<cdk_common::Error> for super::Error {
 
 impl From<super::Error> for cdk_common::Error {
     fn from(val: super::Error) -> Self {
-        match val.code.try_into().expect("valid code") {
+        match ErrorCode::try_from(val.code).unwrap_or(ErrorCode::Unspecified) {
             ErrorCode::AmountOutsideLimit => {
                 cdk_common::Error::AmountError(cdk_common::amount::Error::AmountOverflow)
             }
@@ -149,7 +179,18 @@ impl From<super::Error> for cdk_common::Error {
             ErrorCode::KeysetInactive => cdk_common::Error::InactiveKeyset,
             ErrorCode::InvalidBlindMessage => cdk_common::Error::SignatureMissingOrInvalid,
             ErrorCode::Unspecified => cdk_common::Error::Custom(val.detail),
-            _ => todo!(),
+            ErrorCode::DuplicateOutputsProvided => cdk_common::Error::DuplicateOutputs,
+            #[cfg(feature = "nut501")]
+            ErrorCode::HybridPq => cdk_common::nuts::nut501::Error::PqSignature.into(),
+            #[cfg(feature = "nut501")]
+            ErrorCode::HybridClassical => {
+                cdk_common::nuts::nut501::Error::ClassicalSignature.into()
+            }
+            #[cfg(feature = "nut501")]
+            ErrorCode::HybridStructure => cdk_common::nuts::nut501::Error::Structure.into(),
+            #[cfg(feature = "nut501")]
+            ErrorCode::HybridKeyset => cdk_common::nuts::nut501::Error::Keyset.into(),
+            _ => cdk_common::Error::Custom(val.detail),
         }
     }
 }
@@ -176,6 +217,7 @@ impl TryInto<cdk_common::BlindSignatureDleq> for BlindSignatureDleq {
 impl From<cdk_common::BlindSignature> for BlindSignature {
     fn from(value: cdk_common::BlindSignature) -> Self {
         BlindSignature {
+            c_pq: value.c_pq.map(|x| x.0.to_vec()),
             amount: value.amount.into(),
             blinded_secret: value.c.to_bytes().to_vec(),
             keyset_id: value.keyset_id.to_bytes(),
@@ -195,6 +237,7 @@ impl From<Vec<cdk_common::Proof>> for Proofs {
 impl From<cdk_common::Proof> for Proof {
     fn from(value: cdk_common::Proof) -> Self {
         Proof {
+            c_pq: value.c_pq.map(|x| x.to_storage()),
             amount: value.amount.into(),
             keyset_id: value.keyset_id.to_bytes(),
             secret: value.secret.to_bytes(),
@@ -215,6 +258,13 @@ impl TryInto<cdk_common::Proof> for Proof {
         let keyset_id =
             Id::from_bytes(&self.keyset_id).map_err(|e| Status::from_error(Box::new(e)))?;
         Ok(cdk_common::Proof {
+            c_pq: self
+                .c_pq
+                .map(|b| {
+                    cdk_common::nut00::pq::TransferProof::from_storage(b)
+                        .map_err(|_| Status::invalid_argument("invalid NUT-501 field"))
+                })
+                .transpose()?,
             amount: self.amount.into(),
             keyset_id,
             secret: Secret::new(secret),
@@ -234,6 +284,15 @@ impl TryInto<cdk_common::BlindSignature> for BlindSignature {
     fn try_into(self) -> Result<cdk_common::BlindSignature, Self::Error> {
         let keyset_id = Id::from_bytes(&self.keyset_id)?;
         Ok(cdk_common::BlindSignature {
+            issued_commitment: None,
+            c_pq: self
+                .c_pq
+                .map(|b| {
+                    b.try_into()
+                        .map(cdk_common::nut00::pq::Bytes)
+                        .map_err(|_| cdk_common::Error::SignatureMissingOrInvalid)
+                })
+                .transpose()?,
             amount: self.amount.into(),
             c: DhkePoint::from_slice_for_version(&self.blinded_secret, keyset_id.get_version())?,
             keyset_id,
@@ -245,6 +304,7 @@ impl TryInto<cdk_common::BlindSignature> for BlindSignature {
 impl From<cdk_common::BlindedMessage> for BlindedMessage {
     fn from(value: cdk_common::BlindedMessage) -> Self {
         BlindedMessage {
+            b_pq: value.b_pq.map(|x| x.0.to_vec()),
             amount: value.amount.into(),
             keyset_id: value.keyset_id.to_bytes(),
             blinded_secret: value.blinded_secret.to_bytes().to_vec(),
@@ -258,6 +318,14 @@ impl TryInto<cdk_common::BlindedMessage> for BlindedMessage {
         let keyset_id =
             Id::from_bytes(&self.keyset_id).map_err(|e| Status::from_error(Box::new(e)))?;
         Ok(cdk_common::BlindedMessage {
+            b_pq: self
+                .b_pq
+                .map(|b| {
+                    b.try_into()
+                        .map(cdk_common::nut00::pq::Bytes)
+                        .map_err(|_| Status::invalid_argument("invalid NUT-501 field"))
+                })
+                .transpose()?,
             amount: self.amount.into(),
             keyset_id,
             blinded_secret: DhkePoint::from_slice_for_version(
@@ -429,6 +497,8 @@ impl TryInto<crate::signatory::RotateKeyArguments> for RotationRequest {
 impl From<cdk_common::KeySetInfo> for KeySet {
     fn from(value: cdk_common::KeySetInfo) -> Self {
         Self {
+            pq_key: None,
+            cipher_suite: None,
             id: value.id.to_bytes(),
             unit: Some(value.unit.into()),
             active: value.active,
@@ -447,6 +517,7 @@ impl TryInto<cdk_common::KeySetInfo> for KeySet {
     fn try_into(self) -> Result<cdk_common::KeySetInfo, Self::Error> {
         let id = Id::from_bytes(&self.id)?;
         Ok(cdk_common::KeySetInfo {
+            hybrid: None,
             id,
             unit: self
                 .unit
@@ -510,6 +581,7 @@ mod tests {
         v3_id[0] = KeySetVersion::Version02.to_byte();
 
         let message = |keyset_id: &[u8], point: &[u8]| BlindedMessage {
+            b_pq: None,
             amount: 1,
             keyset_id: keyset_id.to_vec(),
             blinded_secret: point.to_vec(),
@@ -524,6 +596,7 @@ mod tests {
 
         let proof = |keyset_id: &[u8], c: &[u8]| -> Result<cdk_common::Proof, Status> {
             Proof {
+                c_pq: None,
                 amount: 1,
                 keyset_id: keyset_id.to_vec(),
                 secret: b"secret".to_vec(),
@@ -554,6 +627,8 @@ mod tests {
         v3_id[0] = KeySetVersion::Version02.to_byte();
 
         let keyset = |id: &[u8], key: &[u8]| KeySet {
+            cipher_suite: None,
+            pq_key: None,
             id: id.to_vec(),
             unit: Some(cdk_common::CurrencyUnit::Sat.into()),
             active: true,

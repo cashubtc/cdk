@@ -10,7 +10,6 @@ use super::Error;
 use crate::nuts::nut00::transaction::{Transaction, TransactionInput};
 use crate::nuts::nut00::{Proof, Witness};
 use crate::nuts::nut01::{PublicKey, SecretKey};
-use crate::nuts::nut02::KeySetVersion;
 
 /// Verify the witness of v3 proof `proof` at transaction input `index`
 ///
@@ -22,7 +21,7 @@ pub fn verify_proof_input(
     proof: &Proof,
     now: u64,
 ) -> Result<(), Error> {
-    if proof.keyset_id.get_version() != KeySetVersion::Version02 {
+    if !proof.keyset_id.get_version().uses_nutroot() {
         return Err(Error::NotV3);
     }
     match transaction.inputs().get(index) {
@@ -87,7 +86,7 @@ where
     F: Fn(&PublicKey) -> Option<SecretKey>,
 {
     for (index, proof) in proofs.iter_mut().enumerate() {
-        if proof.keyset_id.get_version() != KeySetVersion::Version02 {
+        if !proof.keyset_id.get_version().uses_nutroot() {
             continue;
         }
         let point = proof.secret.v3_point()?;

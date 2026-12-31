@@ -374,6 +374,7 @@ pub fn test_mint_info() -> MintInfo {
 /// Create a test proof
 pub fn test_proof(keyset_id: Id, amount: u64) -> Proof {
     Proof {
+        c_pq: None,
         amount: Amount::from(amount),
         keyset_id,
         secret: Secret::generate(),
@@ -950,6 +951,8 @@ impl MockMintConnector {
                 .map(|output| {
                     let secret_key = signing_keys.get(&output.amount).ok_or(Error::AmountKey)?;
                     Ok(BlindSignature {
+                        issued_commitment: None,
+                        c_pq: None,
                         amount: output.amount,
                         keyset_id: output.keyset_id,
                         c: crate::dhke::sign_message(secret_key, &output.blinded_secret)?,
@@ -1129,6 +1132,7 @@ impl MintConnector for MockMintConnector {
             keysets: keysets
                 .iter()
                 .map(|ks| KeySetInfo {
+                    hybrid: None,
                     id: ks.id,
                     unit: ks.unit.clone(),
                     active: ks.active.unwrap_or(true),
@@ -1441,6 +1445,7 @@ impl AuthMintConnector for MockAuthMintConnector {
                 active: true,
                 input_fee_ppk: self.keyset.input_fee_ppk,
                 final_expiry: self.keyset.final_expiry,
+                hybrid: None,
             }],
         })
     }
@@ -1455,6 +1460,8 @@ impl AuthMintConnector for MockAuthMintConnector {
                     keyset_id: output.keyset_id,
                     c: output.blinded_secret,
                     dleq: None,
+                    c_pq: None,
+                    issued_commitment: None,
                 })
                 .collect(),
         })

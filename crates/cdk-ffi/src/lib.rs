@@ -420,6 +420,7 @@ mod tests {
     #[test]
     fn test_proof_with_invalid_dleq_returns_error() {
         let proof = Proof {
+            c_pq: None,
             amount: Amount::new(1),
             secret: "test-secret".to_string(),
             c: "02a1633cafcc01ebfb6d78e39f687a1f0995c62fc95f51ead10a02ee0be551b5dc".to_string(),
@@ -576,6 +577,7 @@ mod tests {
     #[test]
     fn test_keyset_info_try_from_rejects_invalid_id() {
         let err = <cdk::nuts::KeySetInfo as TryFrom<KeySetInfo>>::try_from(KeySetInfo {
+            hybrid: None,
             id: "invalid".to_string(),
             unit: CurrencyUnit::Sat,
             active: true,
@@ -590,6 +592,7 @@ mod tests {
     #[test]
     fn test_keyset_info_try_from_rejects_empty_id() {
         let err = <cdk::nuts::KeySetInfo as TryFrom<KeySetInfo>>::try_from(KeySetInfo {
+            hybrid: None,
             id: String::new(),
             unit: CurrencyUnit::Sat,
             active: true,

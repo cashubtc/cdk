@@ -11,6 +11,7 @@ license.workspace = true
 readme = "README.md"
 
 [features]
+nut501 = ["dep:vole-mole-cashu"]
 default = ["mint", "wallet"]
 mint = []
 wallet = []
@@ -18,6 +19,7 @@ nostr = ["dep:nostr"]
 bench = []
 
 [dependencies]
+vole-mole-cashu = { git = "https://github.com/a1denvalu3/vole-mole", rev = "b2671e7586972c5ff1b36f8dd0a65107c24f80d3", optional = true }
 uuid.workspace = true
 bitcoin.workspace = true
 bls12_381.workspace = true

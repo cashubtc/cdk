@@ -733,9 +733,9 @@ where
             match query(
                 r#"
                 INSERT INTO blind_signature
-                (blinded_message, amount, keyset_id, c, quote_id, created_time, operation_kind, operation_id, order_index)
+                (blinded_message, amount, keyset_id, c, b_pq, quote_id, created_time, operation_kind, operation_id, order_index)
                 VALUES
-                (:blinded_message, :amount, :keyset_id, NULL, :quote_id, :created_time, :operation_kind, :operation_id, :order_index)
+                (:blinded_message, :amount, :keyset_id, NULL, :b_pq, :quote_id, :created_time, :operation_kind, :operation_id, :order_index)
                 ON CONFLICT (blinded_message) DO NOTHING
                 "#,
             )?
@@ -743,6 +743,7 @@ where
                 "blinded_message",
                 message.blinded_secret.to_bytes().to_vec(),
             )
+            .bind("b_pq",message.b_pq.as_ref().map(|b|b.0.to_vec()))
             .bind("amount", i64::try_from(message.amount.to_u64())?)
             .bind("keyset_id", message.keyset_id.to_string())
             .bind("quote_id", quote_id.map(|q| q.to_string()))
@@ -861,7 +862,7 @@ where
 
             let blinded_messages_rows = query(
                 r#"
-                SELECT blinded_message, keyset_id, amount
+                SELECT blinded_message, keyset_id, amount, b_pq
                 FROM blind_signature
                 WHERE quote_id = :quote_id AND c IS NULL
                 ORDER BY order_index ASC, blinded_message ASC
@@ -880,6 +881,13 @@ where
                     let amount: u64 = column_as_number!(row[2].clone());
 
                     Ok(BlindedMessage {
+                        b_pq: crate::column_as_nullable_binary!(&row[3])
+                            .map(|b| {
+                                b.try_into()
+                                    .map(cdk_common::nut00::pq::Bytes)
+                                    .map_err(|_| Error::InvalidDbResponse)
+                            })
+                            .transpose()?,
                         blinded_secret: blinded_message_key,
                         keyset_id,
                         amount: Amount::from(amount),

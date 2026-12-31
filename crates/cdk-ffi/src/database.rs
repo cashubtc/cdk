@@ -2337,6 +2337,7 @@ mod tests {
     fn proof_info() -> CdkProofInfo {
         let key = CdkSecretKey::generate();
         let proof = CdkProof {
+            c_pq: None,
             amount: 42.into(),
             keyset_id: "00916bbf7ef91a36".parse().unwrap(),
             secret: "ffi-conversion-proof".parse().unwrap(),
@@ -2435,6 +2436,7 @@ mod tests {
         let bridge = WalletDatabaseBridge::new(foreign.clone());
         let mint_url = MintUrl::new("https://mint.example.com".to_string()).unwrap();
         let expected = CdkKeySetInfo {
+            hybrid: None,
             id: "00916bbf7ef91a36".parse().unwrap(),
             unit: CdkCurrencyUnit::Sat,
             active: true,

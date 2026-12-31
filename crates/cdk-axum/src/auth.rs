@@ -8,8 +8,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use cdk::nuts::nut21::ProtectedEndpoint;
 use cdk::nuts::{
-    AuthRequired, AuthToken, BlindAuthToken, CurrencyUnit, Id, KeySetVersion, KeysResponse,
-    KeysetResponse, MintAuthRequest, MintResponse,
+    AuthRequired, AuthToken, BlindAuthToken, CurrencyUnit, Id, KeysResponse, KeysetResponse,
+    MintAuthRequest, MintResponse,
 };
 use cdk_common::work_pool::Admission;
 use serde::Deserialize;
@@ -140,7 +140,7 @@ async fn decode_blind_auth(state: &MintState, raw: String) -> Result<BlindAuthTo
     }
 
     let parse = move || BlindAuthToken::from_str(&raw).map_err(|_| invalid_blind_auth_response());
-    if keyset_ref.id.get_version() != KeySetVersion::Version02 {
+    if !keyset_ref.id.get_version().uses_nutroot() {
         return parse();
     }
 

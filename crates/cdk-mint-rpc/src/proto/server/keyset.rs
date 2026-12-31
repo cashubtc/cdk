@@ -49,6 +49,8 @@ impl KeysetService for MintRPCServer {
                 Ok(KeysetVersion::V1) => Ok(KeySetVersion::Version00),
                 Ok(KeysetVersion::V2) => Ok(KeySetVersion::Version01),
                 Ok(KeysetVersion::V3) => Ok(KeySetVersion::Version02),
+                Ok(KeysetVersion::V4) => KeySetVersion::from_byte(&3)
+                    .map_err(|_| Status::invalid_argument("NUT-501 disabled")),
                 Ok(KeysetVersion::Unspecified) | Err(_) => Err(Status::invalid_argument(format!(
                     "Invalid keyset version: {raw}"
                 ))),
@@ -324,6 +326,8 @@ mod tests {
             keyset_id,
             c: SecretKey::generate().public_key().into(),
             dleq: None,
+            c_pq: None,
+            issued_commitment: None,
         };
         let proof = Proof {
             amount: Amount::from(redeemed),
@@ -334,6 +338,7 @@ mod tests {
             dleq: None,
             p2pk_e: None,
             spend_info: None,
+            c_pq: None,
         };
         let operation =
             Operation::new_swap(Amount::from(issued), Amount::from(redeemed), Amount::ZERO);

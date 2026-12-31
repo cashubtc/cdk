@@ -609,6 +609,8 @@ mod tests {
             .iter()
             .zip(amounts)
             .map(|(message, amount)| BlindSignature {
+                issued_commitment: None,
+                c_pq: None,
                 amount: Amount::from(*amount),
                 keyset_id: message.keyset_id,
                 c: message.blinded_secret,
@@ -1618,6 +1620,7 @@ mod tests {
         db.add_mint_keysets(
             mint_url.clone(),
             vec![cdk_common::nuts::KeySetInfo {
+                hybrid: None,
                 id: keyset.id,
                 unit: keyset.unit.clone(),
                 active: keyset.active.unwrap_or(true),

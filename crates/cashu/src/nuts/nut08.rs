@@ -53,6 +53,8 @@ mod tests {
 
     fn blind_signature(amount: u64) -> BlindSignature {
         BlindSignature {
+            issued_commitment: None,
+            c_pq: None,
             amount: Amount::from(amount),
             keyset_id: Id::from_str("009a1f293253e41e").unwrap(),
             c: DhkePoint::from_hex_any_curve(

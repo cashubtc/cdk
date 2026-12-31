@@ -33,6 +33,9 @@ pub enum Error {
     /// DLEQ proof attached to a BLS (v3) signature
     #[error("DLEQ proofs are not allowed for BLS (v3) keysets")]
     UnexpectedDleqProof,
+    /// V4 verification requires both the denomination key and the PQ key.
+    #[error("V4 signature verification requires the hybrid keyset")]
+    HybridKeysetRequired,
     /// DHKE error
     #[error(transparent)]
     DHKE(#[from] crate::dhke::Error),
@@ -62,7 +65,9 @@ pub enum LegacyDleq {
 /// or proof that carries a DLEQ proof as malformed.
 fn ensure_dleq_allowed(keyset_id: Id, has_dleq: bool) -> Result<(), Error> {
     match (keyset_id.get_version(), has_dleq) {
-        (KeySetVersion::Version02, true) => Err(Error::UnexpectedDleqProof),
+        (KeySetVersion::Version02 | KeySetVersion::Version03, true) => {
+            Err(Error::UnexpectedDleqProof)
+        }
         _ => Ok(()),
     }
 }
@@ -88,6 +93,7 @@ where
                     result => result?,
                 }
             }
+            KeySetVersion::Version03 => return Err(Error::HybridKeysetRequired),
             KeySetVersion::Version02 => {
                 proof.ensure_dleq_allowed()?;
                 bls_mint_pubkeys.push(mint_pubkey);
@@ -132,6 +138,7 @@ where
                     result => result?,
                 }
             }
+            KeySetVersion::Version03 => return Err(Error::HybridKeysetRequired),
             KeySetVersion::Version02 => {
                 signature.ensure_dleq_allowed()?;
                 bls_mint_pubkeys.push(mint_pubkey);
@@ -321,7 +328,7 @@ impl Proof {
             KeySetVersion::Version00 | KeySetVersion::Version01 => {
                 self.dleq.is_some() || legacy_dleq == LegacyDleq::Required
             }
-            KeySetVersion::Version02 => true,
+            KeySetVersion::Version02 | KeySetVersion::Version03 => true,
         }
     }
 
@@ -348,6 +355,8 @@ impl BlindSignature {
         mint_secretkey: &MintSecretKey,
     ) -> Result<Self, Error> {
         let mut blind_signature = Self {
+            issued_commitment: None,
+            c_pq: None,
             amount,
             keyset_id,
             c: blinded_signature,
@@ -415,7 +424,7 @@ impl BlindSignature {
                 &blinded_message.as_secp256k1()?,
                 mint_secretkey,
             )?),
-            KeySetVersion::Version02 => None,
+            KeySetVersion::Version02 | KeySetVersion::Version03 => None,
         };
         Ok(())
     }
@@ -640,6 +649,8 @@ mod tests {
         .unwrap();
 
         let mut blind_sig = BlindSignature {
+            issued_commitment: None,
+            c_pq: None,
             amount: Amount::from(1),
             keyset_id: Id::from_str("00882760bfa2eb41").unwrap(),
             c: blinded_signature,
@@ -711,7 +722,7 @@ mod tests {
         use crate::secret::Secret;
 
         let secret = match keyset_id.get_version() {
-            KeySetVersion::Version02 => Secret::generate_v3().0,
+            KeySetVersion::Version02 | KeySetVersion::Version03 => Secret::generate_v3().0,
             _ => Secret::new(message),
         };
         let (blinded, r) = blind_secret(&secret, None, keyset_id.get_version()).expect("blind");
