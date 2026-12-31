@@ -95,6 +95,11 @@ impl BitcoinClient {
         Ok(())
     }
 
+    /// Get current block count
+    pub fn get_block_count(&self) -> Result<u64> {
+        Ok(self.client.get_block_count()?)
+    }
+
     /// Send to address
     pub fn send_to_address(&self, address: &str, amount: u64) -> Result<()> {
         let client = &self.client;

@@ -21,6 +21,8 @@ static-bin/
 .redis_cluster/
 .redis_single/
 **/.env
+.env.regtest
+*.env.regtest
 logs/
 tor-data
 

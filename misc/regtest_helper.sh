@@ -4,9 +4,10 @@
 # Run this after starting interactive_regtest_mprocs.sh
 
 source "$(dirname "$0")/itest_helpers.sh"
+source "$(dirname "$0")/regtest_config.sh"
 
 # Check for environment state file first, then environment variable
-ENV_FILE="/tmp/cdk_regtest_env"
+ENV_FILE="${CDK_REGTEST_ENV_STATE_FILE:-/tmp/cdk_regtest_env}"
 if [ -f "$ENV_FILE" ]; then
     source "$ENV_FILE"
 elif [ -n "${CDK_ITESTS_DIR:-}" ]; then
@@ -75,7 +76,12 @@ show_help() {
 
 # Bitcoin commands
 btc_command() {
-    bitcoin-cli -regtest -rpcuser=testuser -rpcpassword=testpass -rpcport=18443 "$@"
+    bitcoin-cli -regtest \
+        -rpcconnect="${CDK_REGTEST_BITCOIND_RPC_HOST:-127.0.0.1}" \
+        -rpcuser="${CDK_REGTEST_BITCOIND_RPC_USER:-testuser}" \
+        -rpcpassword="${CDK_REGTEST_BITCOIND_RPC_PASSWORD:-testpass}" \
+        -rpcport="${CDK_REGTEST_BITCOIND_RPC_PORT:-18443}" \
+        "$@"
 }
 
 btc_mine() {
@@ -98,8 +104,8 @@ lnd_command() {
     shift
     local port
     case $node in
-        "one") port=10009 ;;
-        "two") port=10010 ;;
+        "one") port="${CDK_REGTEST_LND1_RPC_PORT:-10009}" ;;
+        "two") port="${CDK_REGTEST_LND2_RPC_PORT:-10010}" ;;
         *) echo "Unknown LND node: $node"; return 1 ;;
     esac
     
@@ -111,14 +117,18 @@ lnd_command() {
 
 # Mint commands
 mint_info() {
-    echo "CLN Mint (Port 8085):"
-    curl -s "$CDK_TEST_MINT_URL/v1/info" | jq . 2>/dev/null || curl -s "$CDK_TEST_MINT_URL/v1/info"
-    echo
-    echo "LND Mint (Port 8087):"
-    curl -s "$CDK_TEST_MINT_URL_2/v1/info" | jq . 2>/dev/null || curl -s "$CDK_TEST_MINT_URL_2/v1/info"
-    echo
-    if [ ! -z "$CDK_TEST_MINT_URL_3" ]; then
-        echo "LDK Node Mint (Port 8089):"
+    if [ -n "${CDK_TEST_MINT_URL:-}" ]; then
+        echo "CLN Mint ($CDK_TEST_MINT_URL):"
+        curl -s "$CDK_TEST_MINT_URL/v1/info" | jq . 2>/dev/null || curl -s "$CDK_TEST_MINT_URL/v1/info"
+        echo
+    fi
+    if [ -n "${CDK_TEST_MINT_URL_2:-}" ]; then
+        echo "LND Mint ($CDK_TEST_MINT_URL_2):"
+        curl -s "$CDK_TEST_MINT_URL_2/v1/info" | jq . 2>/dev/null || curl -s "$CDK_TEST_MINT_URL_2/v1/info"
+        echo
+    fi
+    if [ -n "${CDK_TEST_MINT_URL_3:-}" ]; then
+        echo "LDK Node Mint ($CDK_TEST_MINT_URL_3):"
         curl -s "$CDK_TEST_MINT_URL_3/v1/info" | jq . 2>/dev/null || curl -s "$CDK_TEST_MINT_URL_3/v1/info"
     fi
 }
@@ -283,23 +293,27 @@ show_status() {
     
     echo
     echo "Network connectivity:"
-    if curl -s "$CDK_TEST_MINT_URL/v1/info" >/dev/null 2>&1; then
-        echo "  ✓ CLN Mint responding"
-    else
-        echo "  ❌ CLN Mint not responding"
-    fi
-    
-    if curl -s "$CDK_TEST_MINT_URL_2/v1/info" >/dev/null 2>&1; then
-        echo "  ✓ LND Mint responding"
-    else
-        echo "  ❌ LND Mint not responding"
-    fi
-    
-    if [ ! -z "$CDK_TEST_MINT_URL_3" ]; then
-        if curl -s "$CDK_TEST_MINT_URL_3/v1/info" >/dev/null 2>&1; then
-            echo "  ✓ LDK Node Mint responding"
+    if [ -n "${CDK_TEST_MINT_URL:-}" ]; then
+        if curl -s "$CDK_TEST_MINT_URL/v1/info" >/dev/null 2>&1; then
+            echo "  ✓ CLN Mint responding ($CDK_TEST_MINT_URL)"
         else
-            echo "  ❌ LDK Node Mint not responding"
+            echo "  ❌ CLN Mint not responding ($CDK_TEST_MINT_URL)"
+        fi
+    fi
+    
+    if [ -n "${CDK_TEST_MINT_URL_2:-}" ]; then
+        if curl -s "$CDK_TEST_MINT_URL_2/v1/info" >/dev/null 2>&1; then
+            echo "  ✓ LND Mint responding ($CDK_TEST_MINT_URL_2)"
+        else
+            echo "  ❌ LND Mint not responding ($CDK_TEST_MINT_URL_2)"
+        fi
+    fi
+    
+    if [ -n "${CDK_TEST_MINT_URL_3:-}" ]; then
+        if curl -s "$CDK_TEST_MINT_URL_3/v1/info" >/dev/null 2>&1; then
+            echo "  ✓ LDK Node Mint responding ($CDK_TEST_MINT_URL_3)"
+        else
+            echo "  ❌ LDK Node Mint not responding ($CDK_TEST_MINT_URL_3)"
         fi
     fi
 }
@@ -341,43 +355,56 @@ restart_mints() {
     fi
     echo "✓ Compilation successful"
     
-    # Restart CLN mint
-    echo "Starting CLN Mint..."
-    export CDK_MINTD_WORK_DIR="$CDK_ITESTS_DIR/cln_mint"
-    export CDK_MINTD_DATABASE="${CDK_MINTD_DATABASE:-sqlite}"
-    export CDK_MINTD_MNEMONIC="eye survey guilt napkin crystal cup whisper salt luggage manage unveil loyal"
-    export CDK_REGTEST_BITCOIND_RPC_PASSWORD="testpass"
-    export RUST_BACKTRACE=1
+    # Restart CLN mint if configured
+    local NEW_CLN_PID=""
+    if [ -n "${CDK_TEST_MINT_URL:-}" ]; then
+        echo "Starting CLN Mint..."
+        export CDK_MINTD_WORK_DIR="$CDK_ITESTS_DIR/cln_mint"
+        export CDK_MINTD_DATABASE="${CDK_MINTD_DATABASE:-sqlite}"
+        export CDK_MINTD_DATABASE_URL="${CDK_REGTEST_CLN_POSTGRES_URL:-${CDK_REGTEST_POSTGRES_URL:-}}"
+        export CDK_MINTD_MNEMONIC="${CDK_REGTEST_CLN_MNEMONIC:-eye survey guilt napkin crystal cup whisper salt luggage manage unveil loyal}"
+        export CDK_REGTEST_BITCOIND_RPC_PASSWORD="${CDK_REGTEST_BITCOIND_RPC_PASSWORD:-testpass}"
+        export RUST_BACKTRACE=1
+        
+        cargo run --bin cdk-mintd "${build_features[@]}" -- --work-dir "$CDK_MINTD_WORK_DIR" \
+            > "$CDK_MINTD_WORK_DIR/mintd.log" 2>&1 &
+        NEW_CLN_PID=$!
+        
+        echo "Waiting for CLN mint to start..."
+        wait_for_http_ready "$CDK_TEST_MINT_URL/v1/info" 30 "$NEW_CLN_PID" || return 1
+        echo "✓ CLN Mint ready"
+    fi
     
-    cargo run --bin cdk-mintd "${build_features[@]}" -- --work-dir "$CDK_MINTD_WORK_DIR" \
-        > "$CDK_MINTD_WORK_DIR/mintd.log" 2>&1 &
-    local NEW_CLN_PID=$!
-    
-    # Wait for CLN mint to be ready
-    echo "Waiting for CLN mint to start..."
-    wait_for_http_ready "${CDK_TEST_MINT_URL:-http://127.0.0.1:8085}/v1/info" 30 "$NEW_CLN_PID" || return 1
-    echo "✓ CLN Mint ready"
-    
-    # Restart LND mint
-    echo "Starting LND Mint..."
-    export CDK_MINTD_WORK_DIR="$CDK_ITESTS_DIR/lnd_mint"
-    export CDK_MINTD_MNEMONIC="cattle gold bind busy sound reduce tone addict baby spend february strategy"
-    
-    cargo run --bin cdk-mintd "${build_features[@]}" -- --work-dir "$CDK_MINTD_WORK_DIR" \
-        > "$CDK_MINTD_WORK_DIR/mintd.log" 2>&1 &
-    local NEW_LND_PID=$!
-    
-    # Wait for LND mint to be ready
-    echo "Waiting for LND mint to start..."
-    wait_for_http_ready "${CDK_TEST_MINT_URL_2:-http://127.0.0.1:8087}/v1/info" 30 "$NEW_LND_PID" || return 1
-    echo "✓ LND Mint ready"
+    # Restart LND mint if configured
+    local NEW_LND_PID=""
+    if [ -n "${CDK_TEST_MINT_URL_2:-}" ]; then
+        echo "Starting LND Mint..."
+        export CDK_MINTD_WORK_DIR="$CDK_ITESTS_DIR/lnd_mint"
+        export CDK_MINTD_DATABASE="${CDK_MINTD_DATABASE:-sqlite}"
+        export CDK_MINTD_DATABASE_URL="${CDK_REGTEST_LND_POSTGRES_URL:-${CDK_REGTEST_POSTGRES_URL:-}}"
+        export CDK_MINTD_MNEMONIC="${CDK_REGTEST_LND_MNEMONIC:-cattle gold bind busy sound reduce tone addict baby spend february strategy}"
+        export CDK_REGTEST_BITCOIND_RPC_PASSWORD="${CDK_REGTEST_BITCOIND_RPC_PASSWORD:-testpass}"
+        export RUST_BACKTRACE=1
+        
+        cargo run --bin cdk-mintd "${build_features[@]}" -- --work-dir "$CDK_MINTD_WORK_DIR" \
+            > "$CDK_MINTD_WORK_DIR/mintd.log" 2>&1 &
+        NEW_LND_PID=$!
+        
+        echo "Waiting for LND mint to start..."
+        wait_for_http_ready "$CDK_TEST_MINT_URL_2/v1/info" 30 "$NEW_LND_PID" || return 1
+        echo "✓ LND Mint ready"
+    fi
 
     # Restart LDK Node mint if configured
     local NEW_LDK_PID=""
     if [ -n "${CDK_TEST_MINT_URL_3:-}" ]; then
         echo "Starting LDK Node Mint..."
         export CDK_MINTD_WORK_DIR="$CDK_ITESTS_DIR/ldk_node_mint"
-        export CDK_MINTD_MNEMONIC="abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+        export CDK_MINTD_DATABASE="${CDK_MINTD_DATABASE:-sqlite}"
+        export CDK_MINTD_DATABASE_URL="${CDK_REGTEST_LDK_POSTGRES_URL:-${CDK_REGTEST_POSTGRES_URL:-}}"
+        export CDK_MINTD_MNEMONIC="${CDK_REGTEST_LDK_MNEMONIC:-abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about}"
+        export CDK_REGTEST_BITCOIND_RPC_PASSWORD="${CDK_REGTEST_BITCOIND_RPC_PASSWORD:-testpass}"
+        export RUST_BACKTRACE=1
 
         cargo run --bin cdk-mintd --features ldk-node -- --work-dir "$CDK_MINTD_WORK_DIR" \
             > "$CDK_MINTD_WORK_DIR/mintd.log" 2>&1 &
@@ -393,21 +420,17 @@ restart_mints() {
     CDK_MINTD_LND_PID=$NEW_LND_PID
     CDK_MINTD_LDK_PID=$NEW_LDK_PID
     
-    # Update state file
-    echo "export CDK_ITESTS_DIR=\"$CDK_ITESTS_DIR\"" > "$ENV_FILE"
-    echo "export CDK_TEST_MINT_URL=\"$CDK_TEST_MINT_URL\"" >> "$ENV_FILE"
-    echo "export CDK_TEST_MINT_URL_2=\"$CDK_TEST_MINT_URL_2\"" >> "$ENV_FILE"
-    echo "export CDK_TEST_MINT_URL_3=\"$CDK_TEST_MINT_URL_3\"" >> "$ENV_FILE"
-    echo "export CDK_MINTD_PID=\"$CDK_MINTD_PID\"" >> "$ENV_FILE"
-    echo "export CDK_MINTD_LND_PID=\"$CDK_MINTD_LND_PID\"" >> "$ENV_FILE"
-    echo "export CDK_MINTD_LDK_PID=\"$CDK_MINTD_LDK_PID\"" >> "$ENV_FILE"
-    echo "export CDK_REGTEST_PID=\"$CDK_REGTEST_PID\"" >> "$ENV_FILE"
-    echo "export CDK_MINTD_DATABASE=\"$CDK_MINTD_DATABASE\"" >> "$ENV_FILE"
+    # Update state file preserving all CDK_REGTEST_* settings
+    regtest_write_state_file "$ENV_FILE"
     
     echo
     echo "✅ Mints restarted successfully!"
-    echo "  CLN Mint:      ${CDK_TEST_MINT_URL:-http://127.0.0.1:8085} (PID: $CDK_MINTD_PID)"
-    echo "  LND Mint:      ${CDK_TEST_MINT_URL_2:-http://127.0.0.1:8087} (PID: $CDK_MINTD_LND_PID)"
+    if [ -n "${CDK_TEST_MINT_URL:-}" ]; then
+        echo "  CLN Mint:      $CDK_TEST_MINT_URL (PID: $CDK_MINTD_PID)"
+    fi
+    if [ -n "${CDK_TEST_MINT_URL_2:-}" ]; then
+        echo "  LND Mint:      $CDK_TEST_MINT_URL_2 (PID: $CDK_MINTD_LND_PID)"
+    fi
     if [ -n "${CDK_TEST_MINT_URL_3:-}" ]; then
         echo "  LDK Node Mint: $CDK_TEST_MINT_URL_3 (PID: $CDK_MINTD_LDK_PID)"
     fi

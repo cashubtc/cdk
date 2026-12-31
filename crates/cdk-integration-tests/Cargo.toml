@@ -50,7 +50,7 @@ tracing-subscriber.workspace = true
 tokio-tungstenite.workspace = true
 tokio-util.workspace = true
 bitcoin = "0.32.0"
-clap = { workspace = true, features = ["derive"] }
+clap = { workspace = true, features = ["derive", "env"] }
 lightning.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

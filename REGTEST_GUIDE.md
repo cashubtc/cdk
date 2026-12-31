@@ -6,12 +6,93 @@ A comprehensive guide for setting up and using the CDK regtest environment for d
 
 ### Start the Environment
 ```bash
-# Start regtest with SQLite database (default)
+# Start regtest with default settings (SQLite, 127.0.0.1, all 3 mints, mprocs TUI)
 just regtest
 
-# Or with REDB database
-just regtest redb
+# Run the interactive setup wizard to generate `.env.regtest`
+just regtest-setup
+
+# Or pass CLI flags directly
+just regtest --mints cln,lnd --headless --work-dir /tmp/cdk-regtest --cln-port 9085
+
+# Backward-compatible positional syntax still works
+just regtest sqlite 0.0.0.0
+
+# Inspect all available CLI options or resolved configuration
+just regtest --help
+just regtest --print-config
 ```
+
+## Configuration (`.env`, Environment Variables, and CLI)
+
+Regtest settings can be configured through a `.env` file, exported `CDK_REGTEST_*` environment variables, or CLI flags on `just regtest`.
+
+### Precedence (highest to lowest)
+1. **CLI flags** passed to `just regtest ...` (including positional `[db] [host]`)
+2. **Shell environment variables** (`CDK_REGTEST_*`)
+3. **`.env` file** (`--env-file <path>`, or `.env.regtest` in the repository root if present)
+4. **Built-in defaults** (see `.env.regtest.example`)
+
+### Interactive Setup Wizard
+Use `just regtest-setup` to create or update `.env.regtest` interactively (or copy `.env.regtest.example` manually):
+```bash
+# Interactive prompt (re-running loads existing values as defaults)
+just regtest-setup
+
+# Write default template non-interactively to a custom path
+just regtest-setup --defaults --output .env.regtest.local
+
+# Launch regtest using a specific env file
+just regtest --env-file .env.regtest.local
+```
+
+### Common Configuration Examples
+```bash
+# Run only the CLN mint in headless mode (no mprocs required)
+just regtest --mints cln --headless
+
+# Persist regtest data across restarts (custom --work-dir defaults to --keep-data)
+just regtest --work-dir /tmp/cdk-regtest-persist --skip-build
+
+# Configure mint fees and logging via environment variables
+CDK_REGTEST_INPUT_FEE_PPK=100 CDK_REGTEST_CONSOLE_LOG_LEVEL=info just regtest
+
+# Run a second isolated regtest instance on custom ports
+just regtest --cln-port 9085 --lnd-port 9087 --ldk-port 9089 \
+  --bitcoind-rpc-port 19443 --zmq-raw-block-port 29332 --zmq-raw-tx-port 29333 \
+  --cln1-port 29846 --cln2-port 29847 \
+  --lnd1-port 28449 --lnd1-rpc-port 20009 --lnd2-port 28410 --lnd2-rpc-port 20010 \
+  --ldk-node-port 9090 --ldk-setup-port 9092 \
+  --state-file /tmp/cdk_regtest_env_2
+```
+
+### Key Parameters
+| Category | Environment Variable | CLI Flag | Default |
+|---|---|---|---|
+| **Mint & Storage** | `CDK_REGTEST_DB` | `--db` | `sqlite` (`sqlite` \| `postgres`) |
+| | `CDK_REGTEST_POSTGRES_URL` | `--postgres-url` | `""` (also per-mint `*_CLN/LND/LDK_POSTGRES_URL`) |
+| | `CDK_REGTEST_HOST` | `--host` | `127.0.0.1` |
+| | `CDK_REGTEST_MINTS` | `--mints` | `cln,lnd,ldk` (or `none`) |
+| | `CDK_REGTEST_CLN_MINT_PORT` / `LND` / `LDK` | `--cln-port` / `--lnd-port` / `--ldk-port` | `8085` / `8087` / `8089` |
+| | `CDK_REGTEST_CLN_MNEMONIC` / `LND` / `LDK` | `--cln-mnemonic` / `--lnd-mnemonic` / `--ldk-mnemonic` | built-in test mnemonics |
+| **Persistence** | `CDK_REGTEST_WORK_DIR` | `--work-dir` | auto temp dir |
+| | `CDK_REGTEST_KEEP_DATA` | `--keep-data` / `--no-keep-data` | `true` with `--work-dir`, else `false` |
+| | `CDK_REGTEST_ENV_STATE_FILE` | `--state-file` | `/tmp/cdk_regtest_env` |
+| **Runtime & Mint** | `CDK_REGTEST_HEADLESS` | `--headless` | `false` |
+| | `CDK_REGTEST_SKIP_BUILD` | `--skip-build` | `false` |
+| | `CDK_REGTEST_LOG_OUTPUT` | `--log-output` | `both` (`stderr` \| `file` \| `both`) |
+| | `CDK_REGTEST_CONSOLE_LOG_LEVEL` / `FILE` | `--console-log-level` / `--file-log-level` | `debug` / `debug` |
+| | `CDK_REGTEST_INPUT_FEE_PPK` | `--input-fee-ppk` | `0` |
+| | `CDK_REGTEST_BDK_NUM_CONFS` | `--bdk-num-confs` | `1` |
+| **Bitcoin & LN** | `CDK_REGTEST_BITCOIND_RPC_HOST` / `PORT` | `--bitcoind-rpc-host` / `--bitcoind-rpc-port` | `127.0.0.1` / `18443` |
+| | `CDK_REGTEST_BITCOIND_RPC_USER` / `PASSWORD` | `--bitcoind-rpc-user` / `--bitcoind-rpc-password` | `testuser` / `testpass` |
+| | `CDK_REGTEST_ZMQ_RAW_BLOCK_PORT` / `TX` | `--zmq-raw-block-port` / `--zmq-raw-tx-port` | `28332` / `28333` |
+| | `CDK_REGTEST_INITIAL_BLOCKS` | `--initial-blocks` | `200` |
+| | `CDK_REGTEST_CLN1_PORT` / `CLN2_PORT` | `--cln1-port` / `--cln2-port` | `19846` / `19847` |
+| | `CDK_REGTEST_LND1_PORT` / `LND1_RPC_PORT` | `--lnd1-port` / `--lnd1-rpc-port` | `18449` / `10009` |
+| | `CDK_REGTEST_LND2_PORT` / `LND2_RPC_PORT` | `--lnd2-port` / `--lnd2-rpc-port` | `18410` / `10010` |
+| | `CDK_REGTEST_LDK_NODE_PORT` / `SETUP_PORT` | `--ldk-node-port` / `--ldk-setup-port` | `8090` / `8092` |
+| | `CDK_REGTEST_SKIP_LN` | `--skip-ln` | `false` |
 
 ## Quick Start for Agents
 If you are an automated agent, use these commands to quickly prepare the environment:

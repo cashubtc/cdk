@@ -18,7 +18,7 @@ fn prefixed_path_arg(prefix: &str, path: &Path) -> OsString {
 pub struct Bitcoind {
     rpc_user: String,
     rpc_password: String,
-    _addr: PathBuf,
+    addr: PathBuf,
     data_dir: PathBuf,
     child: Option<Child>,
     zmq_raw_block: String,
@@ -38,12 +38,38 @@ impl Bitcoind {
         Self {
             rpc_user,
             rpc_password,
-            _addr: addr,
+            addr,
             data_dir,
             child: None,
             zmq_raw_block,
             zmq_raw_tx,
         }
+    }
+
+    fn build_args(&self) -> Vec<OsString> {
+        let mut args = vec![
+            OsString::from("-regtest"),
+            prefixed_path_arg("-datadir=", &self.data_dir),
+            OsString::from("-fallbackfee=0.00001"),
+            OsString::from("-rpcallowip=0.0.0.0/0"),
+            OsString::from(format!("-rpcuser={}", self.rpc_user)),
+            OsString::from(format!("-rpcpassword={}", self.rpc_password)),
+            OsString::from(format!("-zmqpubrawblock={}", self.zmq_raw_block)),
+            OsString::from(format!("-zmqpubrawtx={}", self.zmq_raw_tx)),
+            OsString::from("-deprecatedrpc=warnings"),
+        ];
+
+        let addr_str = self.addr.to_string_lossy();
+        if let Some((host, port)) = addr_str.rsplit_once(':') {
+            if !host.is_empty() {
+                args.push(OsString::from(format!("-rpcbind={host}")));
+            }
+            if !port.is_empty() {
+                args.push(OsString::from(format!("-rpcport={port}")));
+            }
+        }
+
+        args
     }
 
     /// Start bitcoind
@@ -54,18 +80,7 @@ impl Bitcoind {
         println!("created dir: {}", self.data_dir.display());
 
         let mut cmd = Command::new("bitcoind");
-
-        cmd.arg("-regtest");
-        cmd.arg(prefixed_path_arg("-datadir=", &self.data_dir));
-        cmd.arg("-fallbackfee=0.00001");
-        cmd.arg("-rpcallowip=0.0.0.0/0");
-        cmd.arg(format!("-rpcuser={}", self.rpc_user));
-        cmd.arg(format!("-rpcpassword={}", self.rpc_password));
-        cmd.arg(format!("-zmqpubrawblock={}", self.zmq_raw_block));
-        cmd.arg(format!("-zmqpubrawtx={}", self.zmq_raw_tx));
-        cmd.arg("-deprecatedrpc=warnings");
-
-        //        cmd.arg(format!("-bind={}", self.addr.to_string_lossy()));
+        cmd.args(self.build_args());
 
         // Send output to dev null
         cmd.stdout(Stdio::null());
@@ -130,5 +145,29 @@ mod tests {
             prefixed_path_arg("-datadir=", &path).as_bytes(),
             b"-datadir=data-\xff"
         );
+    }
+
+    #[test]
+    fn build_args_includes_rpc_bind_and_port() {
+        let bitcoind = Bitcoind::new(
+            PathBuf::from("/tmp/btc"),
+            PathBuf::from("127.0.0.2:19443"),
+            "alice".to_string(),
+            "secret".to_string(),
+            "tcp://127.0.0.1:29332".to_string(),
+            "tcp://127.0.0.1:29333".to_string(),
+        );
+        let args: Vec<String> = bitcoind
+            .build_args()
+            .into_iter()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+
+        assert!(args.contains(&"-rpcbind=127.0.0.2".to_string()));
+        assert!(args.contains(&"-rpcport=19443".to_string()));
+        assert!(args.contains(&"-rpcuser=alice".to_string()));
+        assert!(args.contains(&"-rpcpassword=secret".to_string()));
+        assert!(args.contains(&"-zmqpubrawblock=tcp://127.0.0.1:29332".to_string()));
+        assert!(args.contains(&"-zmqpubrawtx=tcp://127.0.0.1:29333".to_string()));
     }
 }

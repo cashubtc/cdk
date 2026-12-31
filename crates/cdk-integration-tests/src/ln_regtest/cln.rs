@@ -13,6 +13,8 @@ pub struct Clnd {
     bitcoin_data_dir: PathBuf,
     addr: PathBuf,
     child: Option<Child>,
+    bitcoin_rpc_host: String,
+    bitcoin_rpc_port: u16,
     bitcoin_rpc_user: String,
     bitcoin_rpc_password: String,
 }
@@ -31,9 +33,18 @@ impl Clnd {
             bitcoin_data_dir,
             addr,
             child: None,
+            bitcoin_rpc_host: "127.0.0.1".to_string(),
+            bitcoin_rpc_port: 18443,
             bitcoin_rpc_user,
             bitcoin_rpc_password,
         }
+    }
+
+    /// Override Bitcoin Core RPC host and port
+    pub fn with_bitcoin_rpc(mut self, host: String, port: u16) -> Self {
+        self.bitcoin_rpc_host = host;
+        self.bitcoin_rpc_port = port;
+        self
     }
 
     /// Start clnd
@@ -49,6 +60,8 @@ impl Clnd {
             "--lightning-dir={}",
             self.data_dir.to_string_lossy()
         ));
+        cmd.arg(format!("--bitcoin-rpcconnect={}", self.bitcoin_rpc_host));
+        cmd.arg(format!("--bitcoin-rpcport={}", self.bitcoin_rpc_port));
         cmd.arg(format!("--bitcoin-rpcuser={}", self.bitcoin_rpc_user));
         cmd.arg(format!(
             "--bitcoin-rpcpassword={}",
