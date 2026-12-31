@@ -40,6 +40,18 @@ impl Mint {
         // mint processes, from issuing duplicate backend calls. Recording the attempt first also
         // throttles retries while a payment backend is failing.
         let now = unix_time();
+        // The conditional claim below only matches a stamp older than the interval. When the row
+        // this process just read carries a newer stamp it cannot claim, so skip without taking
+        // the write lock.
+        if now.saturating_sub(quote.last_checked()) <= MINT_QUOTE_PAYMENT_CHECK_INTERVAL_SECS {
+            tracing::trace!(
+                quote_id = %quote.id,
+                last_checked = quote.last_checked(),
+                check_interval_seconds = MINT_QUOTE_PAYMENT_CHECK_INTERVAL_SECS,
+                "mint quote payment check skipped because the stored check is within the rate limit",
+            );
+            return Ok(());
+        }
         let claimed = localstore
             .try_update_mint_quote_last_checked(
                 &quote.id,
