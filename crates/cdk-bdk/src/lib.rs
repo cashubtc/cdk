@@ -2416,6 +2416,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quote_scan_counts_skipped_deposits_before_the_first_confirmed_output() {
+        let (mut backend, _tmp) = build_test_instance_with_tempdir(5).await;
+        // BDK lists the earlier external derivation index first.
+        fund_backend_wallet_unconfirmed_transactions(
+            &backend,
+            KeychainKind::External,
+            &[10_000; 32],
+        )
+        .await;
+        fund_backend_wallet(&backend, 100_000).await;
+
+        backend.batch_config.fee_estimation.quote_max_input_count = 1;
+        assert!(matches!(
+            backend.collect_quote_utxo_snapshot().await,
+            Err(Error::NoSpendableUtxos)
+        ));
+
+        // The larger scan window reaches the same wallet's 33rd output.
+        backend.batch_config.fee_estimation.quote_max_input_count = 9;
+        let snapshot = backend.collect_quote_utxo_snapshot().await.unwrap();
+        assert_eq!(snapshot.confirmed.len(), 1);
+        assert!(snapshot.trusted_unconfirmed.is_empty());
+    }
+
+    #[tokio::test]
     async fn test_build_sign_broadcast_batch_excludes_untrusted_unconfirmed_utxos() {
         let (backend, _tmp) = build_test_instance_with_tempdir(5).await;
         let confirmed_txid = fund_backend_wallet(&backend, 50_000).await;

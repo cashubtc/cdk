@@ -327,7 +327,7 @@ impl QuoteUtxoSnapshot {
 }
 
 impl CdkBdk {
-    /// Collect a bounded sample of spendable UTXOs under a single brief wallet
+    /// Collect a bounded sample of spendable UTXOs under a single wallet
     /// lock so multi-tier `get_payment_quote` requests do not repeat wallet
     /// scans or lock acquisitions per tier.
     pub(crate) async fn collect_quote_utxo_snapshot(&self) -> Result<QuoteUtxoSnapshot, Error> {
@@ -358,11 +358,11 @@ impl CdkBdk {
         let mut ancestor_sets: HashMap<OutPoint, HashSet<Txid>> = HashMap::new();
 
         let mut confirmed_seen = 0usize;
-        let mut pending_checked = 0usize;
         let confirmed_scan_cap = max_inputs.saturating_mul(2).max(32);
-        let pending_check_cap = max_inputs.saturating_mul(4).max(32);
+        // Count every output before filtering so skipped entries cannot extend the scan.
+        let scan_limit = max_inputs.saturating_mul(4).max(32);
 
-        for utxo in wallet_with_db.wallet.list_unspent() {
+        for utxo in wallet_with_db.wallet.list_unspent().take(scan_limit) {
             if reserved_inputs.contains(&utxo.outpoint) {
                 continue;
             }
@@ -383,12 +383,10 @@ impl CdkBdk {
                 }
             } else {
                 if trusted_unconfirmed.len() >= max_inputs
-                    || pending_checked >= pending_check_cap
                     || !TrustedUtxoIndex::is_pending_candidate(&wallet_with_db.wallet, &utxo)
                 {
                     continue;
                 }
-                pending_checked += 1;
                 if let Some(ancestors) = trusted_index
                     .unconfirmed_ancestors_for_tx(&wallet_with_db.wallet, utxo.outpoint.txid)
                 {
@@ -400,11 +398,8 @@ impl CdkBdk {
                 }
             }
 
-            if (confirmed.len() >= max_inputs
-                && (trusted_unconfirmed.len() >= max_inputs
-                    || confirmed_seen >= confirmed_scan_cap
-                    || pending_checked >= pending_check_cap))
-                || (trusted_unconfirmed.len() >= max_inputs && pending_checked >= pending_check_cap)
+            if confirmed.len() >= max_inputs
+                && (trusted_unconfirmed.len() >= max_inputs || confirmed_seen >= confirmed_scan_cap)
             {
                 break;
             }
