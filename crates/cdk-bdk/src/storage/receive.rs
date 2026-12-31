@@ -139,6 +139,17 @@ impl BdkStorage {
             .map_err(Error::from)
     }
 
+    /// Get all external addresses in the reservation list.
+    ///
+    /// Quote addresses tracked before reservations were recorded are only
+    /// returned by [`Self::get_tracked_receive_addresses`].
+    pub async fn get_reserved_external_addresses(&self) -> Result<Vec<String>, Error> {
+        self.kv_store
+            .kv_list(BDK_NAMESPACE, RECEIVE_ADDRESS_RESERVATION_NAMESPACE)
+            .await
+            .map_err(Error::from)
+    }
+
     // ── Receive Intent storage ───────────────────────────────────────
 
     /// Store a new receive intent if no intent already tracks the same outpoint.

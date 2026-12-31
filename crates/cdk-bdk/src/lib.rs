@@ -67,6 +67,15 @@ pub use crate::wallet_info::{
 
 const MAX_RECEIVE_ADDRESS_RESERVATION_ATTEMPTS: usize = 100;
 
+/// Who an external address is handed out to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ExternalAddressOwner<'a> {
+    /// A mint quote, by quote ID.
+    Quote(&'a str),
+    /// An operator deposit.
+    Operator,
+}
+
 /// Verify that an existing BDK wallet is present and belongs to the configured
 /// mnemonic and network without modifying its database.
 pub fn validate_existing_wallet(
@@ -366,6 +375,58 @@ impl CdkBdk {
             }
             bdk_wallet::chain::ChainPosition::Unconfirmed { .. } => false,
         }
+    }
+
+    /// Reveal external addresses until one is reserved for `owner`.
+    ///
+    /// Every external address handed out must come from here. An address that
+    /// is already reserved (derived by another instance sharing this seed, or
+    /// by a re-initialised local wallet) must not be handed out again, so it
+    /// is skipped.
+    pub(crate) async fn reserve_external_address(
+        &self,
+        owner: ExternalAddressOwner<'_>,
+    ) -> Result<String, Error> {
+        let mut wallet_with_db = self.wallet_with_db.lock().await;
+
+        for attempt in 1..=MAX_RECEIVE_ADDRESS_RESERVATION_ATTEMPTS {
+            let address = wallet_with_db
+                .wallet
+                .reveal_next_address(KeychainKind::External)
+                .address
+                .to_string();
+
+            wallet_with_db.persist().map_err(|err| {
+                tracing::warn!("Could not persist to bdk db: {}", err);
+                Error::BdkPersist
+            })?;
+
+            let reserved = match owner {
+                ExternalAddressOwner::Quote(quote_id) => {
+                    self.storage
+                        .track_receive_address(&address, quote_id)
+                        .await?
+                }
+                ExternalAddressOwner::Operator => {
+                    self.storage.reserve_operator_address(&address).await?
+                }
+            };
+
+            if reserved {
+                return Ok(address);
+            }
+
+            tracing::debug!(
+                owner = ?owner,
+                attempt,
+                max_attempts = MAX_RECEIVE_ADDRESS_RESERVATION_ATTEMPTS,
+                "Receive address is already reserved"
+            );
+        }
+
+        Err(Error::ReceiveAddressReservationExhausted {
+            attempts: MAX_RECEIVE_ADDRESS_RESERVATION_ATTEMPTS,
+        })
     }
 
     /// Create a new CdkBdk instance
@@ -883,49 +944,13 @@ impl MintPayment for CdkBdk {
         let quote_id = onchain_options.quote_id;
         let quote_id_string = quote_id.to_string();
 
-        let mut wallet_with_db = self.wallet_with_db.lock().await;
-
-        // An address already reserved (derived by another
-        // instance sharing this seed, or by a re-initialised local wallet)
-        // must not be handed out again; advance to a fresh address.
-        let address_str = 'reserve_address: {
-            for attempt in 1..=MAX_RECEIVE_ADDRESS_RESERVATION_ATTEMPTS {
-                let address = wallet_with_db
-                    .wallet
-                    .reveal_next_address(KeychainKind::External);
-                let candidate = address.address.to_string();
-
-                wallet_with_db.persist().map_err(|err| {
-                    tracing::warn!("Could not persist to bdk db: {}", err);
-
-                    Error::BdkPersist
-                })?;
-
-                if self
-                    .storage
-                    .track_receive_address(&candidate, &quote_id_string)
-                    .await?
-                {
-                    break 'reserve_address candidate;
-                }
-
-                tracing::debug!(
-                    quote_id = %quote_id,
-                    attempt,
-                    max_attempts = MAX_RECEIVE_ADDRESS_RESERVATION_ATTEMPTS,
-                    "Receive address is already reserved"
-                );
-            }
-
-            return Err(Error::ReceiveAddressReservationExhausted {
-                attempts: MAX_RECEIVE_ADDRESS_RESERVATION_ATTEMPTS,
-            }
-            .into());
-        };
+        let address = self
+            .reserve_external_address(ExternalAddressOwner::Quote(&quote_id_string))
+            .await?;
 
         Ok(CreateIncomingPaymentResponse {
             request_lookup_id: PaymentIdentifier::QuoteId(quote_id),
-            request: address_str,
+            request: address,
             expiry: None,
             extra_json: None,
         })
@@ -1461,6 +1486,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quote_address_skips_quote_address_without_reservation() {
+        let kv = Arc::new(
+            cdk_sqlite::mint::memory::empty()
+                .await
+                .expect("in-memory kv store"),
+        );
+        let (first, _tmp_first) = build_test_instance_with_shared_kv(kv.clone()).await;
+        let (second, _tmp_second) = build_test_instance_with_shared_kv(kv).await;
+
+        let tracked = quote_address(&first).await;
+        let quote_id = first
+            .storage
+            .get_quote_id_by_receive_address(&tracked)
+            .await
+            .expect("look up tracked address");
+        remove_reservation(&first, &tracked).await;
+
+        assert_ne!(tracked, quote_address(&second).await);
+        assert_eq!(
+            first
+                .storage
+                .get_quote_id_by_receive_address(&tracked)
+                .await
+                .expect("look up tracked address"),
+            quote_id,
+            "the tracked address must keep its quote"
+        );
+    }
+
+    #[tokio::test]
     async fn start_reserves_revealed_operator_address() {
         let kv = Arc::new(
             cdk_sqlite::mint::memory::empty()
@@ -1472,8 +1527,18 @@ mod tests {
 
         let revealed = operator_address(&first).await;
         remove_reservation(&first, &revealed).await;
-        first.start().await.expect("start");
-        first.stop().await.expect("stop");
+        for _ in 0..2 {
+            first.start().await.expect("start");
+            first.stop().await.expect("stop");
+            assert_eq!(
+                first
+                    .storage
+                    .get_reserved_external_addresses()
+                    .await
+                    .expect("list reservations"),
+                std::slice::from_ref(&revealed)
+            );
+        }
 
         assert_ne!(revealed, quote_address(&second).await);
     }
@@ -1515,6 +1580,30 @@ mod tests {
             inner.downcast_ref::<Error>(),
             Some(Error::ReceiveAddressReservationExhausted { attempts })
                 if *attempts == MAX_RECEIVE_ADDRESS_RESERVATION_ATTEMPTS
+        ));
+
+        // The failed request advanced past every reserved address.
+        operator_address(&second).await;
+    }
+
+    #[tokio::test]
+    async fn operator_address_reservation_stops_after_attempt_limit() {
+        let kv = Arc::new(
+            cdk_sqlite::mint::memory::empty()
+                .await
+                .expect("in-memory kv store"),
+        );
+        let (first, _tmp_first) = build_test_instance_with_shared_kv(kv.clone()).await;
+        let (second, _tmp_second) = build_test_instance_with_shared_kv(kv).await;
+
+        for _ in 0..MAX_RECEIVE_ADDRESS_RESERVATION_ATTEMPTS {
+            operator_address(&first).await;
+        }
+
+        assert!(matches!(
+            second.create_operator_deposit_address().await,
+            Err(Error::ReceiveAddressReservationExhausted { attempts })
+                if attempts == MAX_RECEIVE_ADDRESS_RESERVATION_ATTEMPTS
         ));
     }
 

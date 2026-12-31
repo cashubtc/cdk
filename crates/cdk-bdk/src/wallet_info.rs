@@ -6,7 +6,7 @@ use bdk_wallet::bitcoin::Address;
 use bdk_wallet::chain::ChainPosition;
 use bdk_wallet::KeychainKind;
 
-use crate::{CdkBdk, Error};
+use crate::{CdkBdk, Error, ExternalAddressOwner};
 
 /// BDK wallet balance split by confirmation status.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,28 +121,8 @@ impl CdkBdk {
     /// Addresses already reserved for a quote or an earlier operator deposit
     /// are skipped.
     pub async fn create_operator_deposit_address(&self) -> Result<String, Error> {
-        let mut wallet_with_db = self.wallet_with_db.lock().await;
-
-        for _ in 0..crate::MAX_RECEIVE_ADDRESS_RESERVATION_ATTEMPTS {
-            let address = wallet_with_db
-                .wallet
-                .reveal_next_address(KeychainKind::External)
-                .address
-                .to_string();
-
-            wallet_with_db.persist().map_err(|err| {
-                tracing::warn!("Could not persist to bdk db: {}", err);
-                Error::BdkPersist
-            })?;
-
-            if self.storage.reserve_operator_address(&address).await? {
-                return Ok(address);
-            }
-        }
-
-        Err(Error::ReceiveAddressReservationExhausted {
-            attempts: crate::MAX_RECEIVE_ADDRESS_RESERVATION_ATTEMPTS,
-        })
+        self.reserve_external_address(ExternalAddressOwner::Operator)
+            .await
     }
 
     /// Reserves revealed external addresses that are not tracked for a quote.
@@ -163,15 +143,18 @@ impl CdkBdk {
                 })
                 .collect::<Result<Vec<_>, Error>>()?
         };
-        let tracked: HashSet<_> = self
+        // Skip known addresses up front so that a restart does not open one
+        // write transaction per address.
+        let mut known: HashSet<_> = self
             .storage
             .get_tracked_receive_addresses()
             .await?
             .into_iter()
             .collect();
+        known.extend(self.storage.get_reserved_external_addresses().await?);
 
         for address in revealed {
-            if !tracked.contains(&address) {
+            if !known.contains(&address) {
                 self.storage.reserve_operator_address(&address).await?;
             }
         }
