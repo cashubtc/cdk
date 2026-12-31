@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 use bdk_wallet::bitcoin::{Address, OutPoint, Transaction};
@@ -22,6 +22,7 @@ use crate::types::PaymentTier;
 use crate::CdkBdk;
 
 fn build_batch_psbt(
+    reserved_inputs: &HashSet<OutPoint>,
     wallet: &mut bdk_wallet::Wallet,
     recipients: &[(Address, u64)],
     fee_rate: bdk_wallet::bitcoin::FeeRate,
@@ -31,7 +32,9 @@ fn build_batch_psbt(
     let mut excluded = Vec::new();
     let mut pending = HashMap::new();
     for utxo in wallet.list_unspent() {
-        if utxo.chain_position.is_confirmed() {
+        if reserved_inputs.contains(&utxo.outpoint) {
+            excluded.push(utxo.outpoint);
+        } else if utxo.chain_position.is_confirmed() {
             if !index.is_trusted_spendable(wallet, &utxo) {
                 excluded.push(utxo.outpoint);
             }
@@ -534,17 +537,27 @@ impl CdkBdk {
             }
         };
 
+        // Exclude inputs belonging to any outstanding Signed or Broadcast
+        // batch so Esplora/Electrum evictions cannot re-expose them for coin
+        // selection before those batches are resolved.
+        let reserved_inputs = self.reserved_batch_inputs().await?;
+
         // 1. Build the PSBT
         let mut wallet_with_db = self.wallet_with_db.lock().await;
-        let (mut psbt, actual_fee, fee_allocations) =
-            match build_batch_psbt(&mut wallet_with_db.wallet, &recipients, fee_rate, &intents) {
-                Ok(batch) => batch,
-                Err(err) => {
-                    drop(wallet_with_db);
-                    self.fail_send_intents(&intents, &err.to_string()).await;
-                    return Err(err);
-                }
-            };
+        let (mut psbt, actual_fee, fee_allocations) = match build_batch_psbt(
+            &reserved_inputs,
+            &mut wallet_with_db.wallet,
+            &recipients,
+            fee_rate,
+            &intents,
+        ) {
+            Ok(batch) => batch,
+            Err(err) => {
+                drop(wallet_with_db);
+                self.fail_send_intents(&intents, &err.to_string()).await;
+                return Err(err);
+            }
+        };
 
         // Persist wallet state after build
         if let Err(e) = wallet_with_db.persist() {
@@ -1244,9 +1257,12 @@ impl CdkBdk {
                             tracing::debug!(%batch_id, %txid, "Rebroadcast tx already known");
                         }
                     }
-                    // Ensure the broadcast tx is tracked in BDK's tx graph so
-                    // later batch cycles do not reselect its inputs, without
+                    // Re-apply the broadcast tx to BDK's tx graph so wallet
+                    // tracking and change outputs stay up to date without
                     // overrunning the tick budget on a contended wallet lock.
+                    // Coin selection independently excludes inputs of
+                    // outstanding Signed/Broadcast batches via
+                    // `reserved_batch_inputs`.
                     let parsed_txid = tx.compute_txid();
                     let apply_time = crate::util::unix_now();
                     let maybe_wallet = tokio::select! {
@@ -1287,6 +1303,52 @@ impl CdkBdk {
 
         Ok(())
     }
+
+    /// Collect all input outpoints committed to outstanding `Signed` or
+    /// `Broadcast` send batches.
+    ///
+    /// Esplora and Electrum syncs can evict locally applied unconfirmed batch
+    /// transactions that are absent from the backend mempool, causing their
+    /// inputs to reappear in `wallet.list_unspent()` before rebroadcast
+    /// re-applies them. Excluding these outpoints independently prevents
+    /// subsequent batches and fee estimates from reusing inputs that belong to
+    /// unresolved batches.
+    pub(crate) async fn reserved_batch_inputs(&self) -> Result<HashSet<OutPoint>, Error> {
+        let batches = self.storage.get_all_send_batches().await?;
+        collect_reserved_batch_inputs(&batches)
+    }
+}
+
+fn collect_reserved_batch_inputs(batches: &[SendBatchRecord]) -> Result<HashSet<OutPoint>, Error> {
+    let mut reserved = HashSet::new();
+
+    for batch in batches {
+        let tx_bytes = match &batch.state {
+            SendBatchState::Built { .. } => continue,
+            SendBatchState::Signed { tx_bytes, .. }
+            | SendBatchState::Broadcast { tx_bytes, .. } => tx_bytes,
+        };
+
+        let tx = bdk_wallet::bitcoin::consensus::deserialize::<Transaction>(tx_bytes).map_err(
+            |err| {
+                tracing::error!(
+                    batch_id = %batch.batch_id,
+                    error = %err,
+                    "Failed to deserialize outstanding send batch transaction while collecting reserved inputs"
+                );
+                Error::Wallet(format!(
+                    "Failed to deserialize outstanding send batch {} transaction: {}",
+                    batch.batch_id, err
+                ))
+            },
+        )?;
+
+        for input in &tx.input {
+            reserved.insert(input.previous_output);
+        }
+    }
+
+    Ok(reserved)
 }
 
 fn select_batch_intents<T>(
@@ -3068,6 +3130,485 @@ mod tests {
                 .mark_broadcast(&storage, TEST_TXID.to_string(), repaired_outpoint, 500)
                 .await
                 .expect("sequential mark_broadcast with matching fields must be idempotent");
+        }
+    }
+
+    // ── reserved_batch_inputs ────────────────────────────────────────
+
+    mod reserved_inputs {
+        use std::str::FromStr;
+        use std::sync::Arc;
+
+        use bdk_wallet::bitcoin::hashes::Hash as _;
+        use bdk_wallet::bitcoin::{
+            consensus, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid, Witness,
+        };
+        use bdk_wallet::keys::bip39::Mnemonic;
+        use bdk_wallet::KeychainKind;
+        use cdk_common::common::FeeReserve;
+        use cdk_common::{Amount, CurrencyUnit};
+        use uuid::Uuid;
+
+        use super::{
+            collect_reserved_batch_inputs, BtcAmount, LockTime, Network, ScriptBuf, Version, ADDR_A,
+        };
+        use crate::error::Error;
+        use crate::send::batch_transaction::record::{
+            BatchOutputAssignment, SendBatchRecord, SendBatchState,
+        };
+        use crate::send::payment_intent::record::SendIntentState;
+        use crate::send::payment_intent::SendIntent;
+        use crate::types::{BatchConfig, FeeEstimationConfig, PaymentMetadata, PaymentTier};
+        use crate::{CdkBdk, ChainSource, EsploraConfig};
+
+        async fn build_test_backend(quote_max_input_count: usize) -> (CdkBdk, tempfile::TempDir) {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let mnemonic = Mnemonic::from_str(
+                "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            )
+            .expect("mnemonic");
+            let kv = cdk_sqlite::mint::memory::empty()
+                .await
+                .expect("in-memory kv store");
+            let chain_source = ChainSource::Esplora(EsploraConfig {
+                url: "http://127.0.0.1:1".to_string(),
+                parallel_requests: 1,
+            });
+            let fee_reserve = FeeReserve {
+                min_fee_reserve: Amount::new(1, CurrencyUnit::Sat).into(),
+                percent_fee_reserve: 0.02,
+            };
+            let batch_config = BatchConfig {
+                fee_estimation: FeeEstimationConfig {
+                    quote_max_input_count,
+                    ..FeeEstimationConfig::default()
+                },
+                ..BatchConfig::default()
+            };
+
+            let backend = CdkBdk::new(
+                mnemonic,
+                Network::Regtest,
+                chain_source,
+                tmp.path().to_string_lossy().into_owned(),
+                fee_reserve,
+                Arc::new(kv),
+                Some(batch_config),
+                1,
+                0,
+                546,
+                60,
+                Some(5),
+                None,
+            )
+            .expect("build CdkBdk test instance");
+
+            (backend, tmp)
+        }
+
+        async fn fund_wallet_utxo(backend: &CdkBdk, amount_sat: u64, nonce: u32) -> OutPoint {
+            let mut wallet_with_db = backend.wallet_with_db.lock().await;
+            let script = wallet_with_db
+                .wallet
+                .reveal_next_address(KeychainKind::External)
+                .address
+                .script_pubkey();
+            let tx = Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: OutPoint::new(Txid::all_zeros(), nonce),
+                    script_sig: Default::default(),
+                    sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                    witness: Witness::new(),
+                }],
+                output: vec![TxOut {
+                    value: BtcAmount::from_sat(amount_sat),
+                    script_pubkey: script,
+                }],
+            };
+            let outpoint = OutPoint::new(tx.compute_txid(), 0);
+            let tip = wallet_with_db.wallet.latest_checkpoint().block_id();
+            let mut block = bdk_wallet::bitcoin::constants::genesis_block(Network::Regtest);
+            block.header.prev_blockhash = tip.hash;
+            block.txdata = vec![tx];
+            block.header.merkle_root = block.compute_merkle_root().expect("merkle root");
+            wallet_with_db
+                .wallet
+                .apply_block_connected_to(&block, tip.height + 1, tip)
+                .expect("apply confirmed funding block");
+            wallet_with_db.persist().expect("persist funding tx");
+            outpoint
+        }
+
+        fn spending_tx(inputs: &[OutPoint], output_sat: u64) -> Transaction {
+            Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: inputs
+                    .iter()
+                    .copied()
+                    .map(|previous_output| TxIn {
+                        previous_output,
+                        script_sig: Default::default(),
+                        sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                        witness: Witness::new(),
+                    })
+                    .collect(),
+                output: vec![TxOut {
+                    value: BtcAmount::from_sat(output_sat),
+                    script_pubkey: ScriptBuf::new(),
+                }],
+            }
+        }
+
+        #[test]
+        fn collect_reserved_batch_inputs_includes_signed_and_broadcast_only() {
+            let out_signed = OutPoint::new(Txid::from_byte_array([1; 32]), 0);
+            let out_broadcast = OutPoint::new(Txid::from_byte_array([2; 32]), 1);
+
+            let signed_tx = spending_tx(&[out_signed], 10_000);
+            let broadcast_tx = spending_tx(&[out_broadcast], 20_000);
+
+            let batches = vec![
+                SendBatchRecord {
+                    batch_id: Uuid::new_v4(),
+                    state: SendBatchState::Built {
+                        psbt_bytes: vec![0xff],
+                        intent_ids: vec![Uuid::new_v4()],
+                    },
+                },
+                SendBatchRecord {
+                    batch_id: Uuid::new_v4(),
+                    state: SendBatchState::Signed {
+                        tx_bytes: consensus::serialize(&signed_tx),
+                        assignments: vec![BatchOutputAssignment {
+                            intent_id: Uuid::new_v4(),
+                            vout: 0,
+                            fee_contribution_sat: 500,
+                        }],
+                        fee_sat: 500,
+                    },
+                },
+                SendBatchRecord {
+                    batch_id: Uuid::new_v4(),
+                    state: SendBatchState::Broadcast {
+                        txid: broadcast_tx.compute_txid().to_string(),
+                        tx_bytes: consensus::serialize(&broadcast_tx),
+                        assignments: vec![BatchOutputAssignment {
+                            intent_id: Uuid::new_v4(),
+                            vout: 0,
+                            fee_contribution_sat: 500,
+                        }],
+                        fee_sat: 500,
+                    },
+                },
+            ];
+
+            let reserved = collect_reserved_batch_inputs(&batches).expect("collect reserved");
+            assert_eq!(reserved.len(), 2);
+            assert!(reserved.contains(&out_signed));
+            assert!(reserved.contains(&out_broadcast));
+        }
+
+        #[test]
+        fn collect_reserved_batch_inputs_fails_closed_on_corrupted_tx_bytes() {
+            let batches = vec![SendBatchRecord {
+                batch_id: Uuid::new_v4(),
+                state: SendBatchState::Broadcast {
+                    txid: Txid::from_byte_array([3; 32]).to_string(),
+                    tx_bytes: vec![0xff, 0x00],
+                    assignments: vec![],
+                    fee_sat: 500,
+                },
+            }];
+
+            let err = collect_reserved_batch_inputs(&batches)
+                .expect_err("corrupted tx_bytes must fail closed");
+            assert!(matches!(err, Error::Wallet(_)));
+        }
+
+        #[tokio::test]
+        async fn build_sign_broadcast_batch_excludes_evicted_broadcast_batch_inputs() {
+            let (backend, _tmp) = build_test_backend(5).await;
+            let utxo_a = fund_wallet_utxo(&backend, 50_000, 0).await;
+            let utxo_b = fund_wallet_utxo(&backend, 50_000, 1).await;
+
+            // Simulate a broadcast batch that spent `utxo_a`, was applied
+            // locally, and was then evicted by Esplora/Electrum sync so
+            // `utxo_a` reappears in `wallet.list_unspent()`.
+            let evicted_tx = spending_tx(&[utxo_a], 40_000);
+            let evicted_txid = evicted_tx.compute_txid();
+            {
+                let mut wallet_with_db = backend.wallet_with_db.lock().await;
+                let now = crate::util::unix_now();
+                wallet_with_db
+                    .wallet
+                    .apply_unconfirmed_txs([(evicted_tx.clone(), now)]);
+                wallet_with_db
+                    .wallet
+                    .apply_evicted_txs([(evicted_txid, now.saturating_add(1))]);
+                wallet_with_db.persist().expect("persist eviction");
+
+                let unspent: Vec<OutPoint> = wallet_with_db
+                    .wallet
+                    .list_unspent()
+                    .map(|u| u.outpoint)
+                    .collect();
+                assert!(
+                    unspent.contains(&utxo_a),
+                    "evicted batch input should be visible in BDK list_unspent"
+                );
+                assert!(unspent.contains(&utxo_b));
+            }
+
+            let existing_batch_id = Uuid::new_v4();
+            backend
+                .storage
+                .store_send_batch(&SendBatchRecord {
+                    batch_id: existing_batch_id,
+                    state: SendBatchState::Broadcast {
+                        txid: evicted_txid.to_string(),
+                        tx_bytes: consensus::serialize(&evicted_tx),
+                        assignments: vec![BatchOutputAssignment {
+                            intent_id: Uuid::new_v4(),
+                            vout: 0,
+                            fee_contribution_sat: 500,
+                        }],
+                        fee_sat: 500,
+                    },
+                })
+                .await
+                .expect("store existing broadcast batch");
+
+            let intent = SendIntent::new(
+                &backend.storage,
+                format!("quote-{}", Uuid::new_v4()),
+                ADDR_A.to_string(),
+                20_000,
+                5_000,
+                PaymentTier::Immediate,
+                PaymentMetadata::default(),
+            )
+            .await
+            .expect("create pending intent");
+
+            // Broadcast itself fails because the test Esplora URL is unreachable,
+            // but the batch is built, signed, and persisted in Broadcast state
+            // before network send.
+            let _ = backend.build_sign_broadcast_batch(vec![intent]).await;
+
+            let batches = backend
+                .storage
+                .get_all_send_batches()
+                .await
+                .expect("list batches");
+            assert_eq!(batches.len(), 2, "new batch should have been persisted");
+
+            let new_batch = batches
+                .iter()
+                .find(|b| b.batch_id != existing_batch_id)
+                .expect("new batch present");
+            let SendBatchState::Broadcast { tx_bytes, .. } = &new_batch.state else {
+                panic!("expected Broadcast state, got {:?}", new_batch.state);
+            };
+            let new_tx: Transaction = consensus::deserialize(tx_bytes).expect("deserialize new tx");
+            let selected_inputs: Vec<OutPoint> =
+                new_tx.input.iter().map(|i| i.previous_output).collect();
+
+            assert!(
+                !selected_inputs.contains(&utxo_a),
+                "new batch must not reselect input reserved by evicted Broadcast batch"
+            );
+            assert_eq!(
+                selected_inputs,
+                vec![utxo_b],
+                "new batch should select the unreserved UTXO"
+            );
+        }
+
+        #[tokio::test]
+        async fn build_sign_broadcast_batch_blocks_evicted_signed_batch_input_until_resolved() {
+            let (backend, _tmp) = build_test_backend(5).await;
+            let utxo_a = fund_wallet_utxo(&backend, 50_000, 0).await;
+
+            // Store a Signed batch spending `utxo_a` without applying it to
+            // BDK's tx graph (equivalent to eviction before rebroadcast).
+            let signed_tx = spending_tx(&[utxo_a], 40_000);
+            let signed_batch_id = Uuid::new_v4();
+            backend
+                .storage
+                .store_send_batch(&SendBatchRecord {
+                    batch_id: signed_batch_id,
+                    state: SendBatchState::Signed {
+                        tx_bytes: consensus::serialize(&signed_tx),
+                        assignments: vec![BatchOutputAssignment {
+                            intent_id: Uuid::new_v4(),
+                            vout: 0,
+                            fee_contribution_sat: 500,
+                        }],
+                        fee_sat: 500,
+                    },
+                })
+                .await
+                .expect("store signed batch");
+
+            let intent1 = SendIntent::new(
+                &backend.storage,
+                format!("quote-{}", Uuid::new_v4()),
+                ADDR_A.to_string(),
+                20_000,
+                5_000,
+                PaymentTier::Immediate,
+                PaymentMetadata::default(),
+            )
+            .await
+            .expect("create pending intent");
+
+            let err = backend
+                .build_sign_broadcast_batch(vec![intent1])
+                .await
+                .expect_err("sole UTXO reserved by Signed batch must not be reselected");
+            assert!(matches!(err, Error::Wallet(_)));
+
+            let batches = backend
+                .storage
+                .get_all_send_batches()
+                .await
+                .expect("list batches");
+            assert_eq!(
+                batches.len(),
+                1,
+                "no conflicting second batch may be created"
+            );
+
+            // Once the outstanding batch is resolved and removed, the UTXO
+            // becomes selectable again.
+            backend
+                .storage
+                .delete_send_batch(&signed_batch_id)
+                .await
+                .expect("delete resolved batch");
+
+            let intent2 = SendIntent::new(
+                &backend.storage,
+                format!("quote-{}", Uuid::new_v4()),
+                ADDR_A.to_string(),
+                20_000,
+                5_000,
+                PaymentTier::Immediate,
+                PaymentMetadata::default(),
+            )
+            .await
+            .expect("create second pending intent");
+
+            let _ = backend.build_sign_broadcast_batch(vec![intent2]).await;
+
+            let batches_after = backend
+                .storage
+                .get_all_send_batches()
+                .await
+                .expect("list batches after cleanup");
+            assert_eq!(batches_after.len(), 1);
+            let SendBatchState::Broadcast { tx_bytes, .. } = &batches_after[0].state else {
+                panic!("expected new batch to reach Broadcast state");
+            };
+            let built_tx: Transaction =
+                consensus::deserialize(tx_bytes).expect("deserialize built tx");
+            assert_eq!(built_tx.input[0].previous_output, utxo_a);
+        }
+
+        #[tokio::test]
+        async fn build_sign_broadcast_batch_fails_closed_on_corrupted_batch_without_failing_intent()
+        {
+            let (backend, _tmp) = build_test_backend(5).await;
+            let _utxo_a = fund_wallet_utxo(&backend, 50_000, 0).await;
+
+            backend
+                .storage
+                .store_send_batch(&SendBatchRecord {
+                    batch_id: Uuid::new_v4(),
+                    state: SendBatchState::Broadcast {
+                        txid: Txid::from_byte_array([9; 32]).to_string(),
+                        tx_bytes: vec![0xff],
+                        assignments: vec![],
+                        fee_sat: 500,
+                    },
+                })
+                .await
+                .expect("store corrupted batch");
+
+            let intent = SendIntent::new(
+                &backend.storage,
+                format!("quote-{}", Uuid::new_v4()),
+                ADDR_A.to_string(),
+                20_000,
+                5_000,
+                PaymentTier::Immediate,
+                PaymentMetadata::default(),
+            )
+            .await
+            .expect("create pending intent");
+            let intent_id = intent.intent_id;
+
+            let err = backend
+                .build_sign_broadcast_batch(vec![intent])
+                .await
+                .expect_err("corrupted outstanding batch must fail closed");
+            assert!(matches!(err, Error::Wallet(_)));
+
+            let stored = backend
+                .storage
+                .get_send_intent(&intent_id)
+                .await
+                .expect("fetch intent")
+                .expect("intent still present");
+            assert!(
+                matches!(stored.state, SendIntentState::Pending { .. }),
+                "pending intent should not be permanently failed on batch reservation error"
+            );
+        }
+
+        #[tokio::test]
+        async fn estimate_onchain_fee_reserve_excludes_reserved_batch_inputs() {
+            // Reserved UTXOs must not consume the single available sample slot.
+            let (backend, _tmp) = build_test_backend(1).await;
+            let utxo_a = fund_wallet_utxo(&backend, 50_000, 0).await;
+
+            let evicted_tx = spending_tx(&[utxo_a], 40_000);
+            backend
+                .storage
+                .store_send_batch(&SendBatchRecord {
+                    batch_id: Uuid::new_v4(),
+                    state: SendBatchState::Broadcast {
+                        txid: evicted_tx.compute_txid().to_string(),
+                        tx_bytes: consensus::serialize(&evicted_tx),
+                        assignments: vec![BatchOutputAssignment {
+                            intent_id: Uuid::new_v4(),
+                            vout: 0,
+                            fee_contribution_sat: 500,
+                        }],
+                        fee_sat: 500,
+                    },
+                })
+                .await
+                .expect("store broadcast batch");
+
+            let err = backend
+                .estimate_onchain_fee_reserve(ADDR_A, 10_000, PaymentTier::Immediate)
+                .await
+                .expect_err("reserved UTXO should not be counted as spendable for fee quotes");
+            assert!(matches!(err, Error::NoSpendableUtxos));
+
+            // Adding a second unreserved UTXO allows fee estimation to succeed
+            // even with `quote_max_input_count = 1`.
+            let _utxo_b = fund_wallet_utxo(&backend, 60_000, 1).await;
+            let estimate = backend
+                .estimate_onchain_fee_reserve(ADDR_A, 10_000, PaymentTier::Immediate)
+                .await
+                .expect("fee estimation should skip reserved UTXO and use unreserved UTXO");
+            assert_eq!(estimate.sampled_utxo_count, 1);
+            assert_eq!(estimate.selected_input_count, 1);
         }
     }
 }

@@ -331,6 +331,7 @@ impl CdkBdk {
     /// lock so multi-tier `get_payment_quote` requests do not repeat wallet
     /// scans or lock acquisitions per tier.
     pub(crate) async fn collect_quote_utxo_snapshot(&self) -> Result<QuoteUtxoSnapshot, Error> {
+        let reserved_inputs = self.reserved_batch_inputs().await?;
         let wallet_with_db = self.wallet_with_db.lock().await;
         let max_inputs = self
             .batch_config
@@ -362,6 +363,9 @@ impl CdkBdk {
         let scan_limit = max_inputs.saturating_mul(4).max(32);
 
         for utxo in wallet_with_db.wallet.list_unspent().take(scan_limit) {
+            if reserved_inputs.contains(&utxo.outpoint) {
+                continue;
+            }
             if utxo.chain_position.is_confirmed() {
                 if !trusted_index.is_trusted_spendable(&wallet_with_db.wallet, &utxo) {
                     continue;
