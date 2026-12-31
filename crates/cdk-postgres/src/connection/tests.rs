@@ -741,7 +741,7 @@ async fn variable_arity_statement_is_not_cached() {
     let backend = backend_without_schema();
     let conn = backend.acquire().await.unwrap();
 
-    for arity in 1..=3_i64 {
+    for arity in 2..=3_i64 {
         conn.pluck(
             query(
                 "SELECT count(*) FROM unnest(ARRAY[:ids]::BIGINT[]) AS t(id)
@@ -759,6 +759,32 @@ async fn variable_arity_statement_is_not_cached() {
         cached_statements_like(&conn, "%arity_probe%").await,
         0,
         "a set placeholder renders different SQL per call and must not be cached"
+    );
+}
+
+#[tokio::test]
+async fn one_element_set_statement_is_cached() {
+    let backend = backend_without_schema();
+    let conn = backend.acquire().await.unwrap();
+
+    for id in 1..=3_i64 {
+        conn.pluck(
+            query(
+                "SELECT count(*) FROM unnest(ARRAY[:ids]::BIGINT[]) AS t(id)
+                 WHERE 'single_arity_probe' = 'single_arity_probe'",
+            )
+            .unwrap()
+            .bind_vec("ids", vec![id])
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+
+    assert_eq!(
+        cached_statements_like(&conn, "%single_arity_probe%").await,
+        1,
+        "one id renders the same SQL as a scalar bind, so the statement is parsed once"
     );
 }
 

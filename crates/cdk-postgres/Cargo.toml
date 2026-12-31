@@ -33,6 +33,11 @@ thiserror.workspace = true
 [dev-dependencies]
 cdk-prometheus.workspace = true
 cdk-common = { workspace = true, features = ["test"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net"] }
+
+[[bench]]
+name = "quote_reads"
+harness = false
 
 [lints]
 workspace = true

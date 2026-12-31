@@ -1,6 +1,7 @@
 //! Quotes database implementation
 
 use std::collections::HashMap;
+use std::slice;
 use std::str::FromStr;
 
 use async_trait::async_trait;
@@ -32,69 +33,112 @@ use crate::{
     unpack_into,
 };
 
-async fn get_mint_quote_payments<C>(
-    conn: &C,
-    quote_id: &QuoteId,
-) -> Result<Vec<IncomingPayment>, Error>
-where
-    C: DatabaseExecutor + Send + Sync,
-{
-    // Get payment IDs and timestamps from the mint_quote_payments table
-    query(
-        r#"
-        SELECT
-            p.payment_id,
-            p.timestamp,
-            p.amount,
-            q.unit
-        FROM
-            mint_quote_payments p
-        JOIN mint_quote q ON p.quote_id = q.id
-        WHERE
-            p.quote_id=:quote_id
-        "#,
-    )?
-    .bind("quote_id", quote_id.to_string())
-    .fetch_all(conn)
-    .await?
-    .into_iter()
-    .map(|row| {
-        let amount: u64 = column_as_number!(row[2].clone());
-        let time: u64 = column_as_number!(row[1].clone());
-        let unit = column_as_string!(&row[3], CurrencyUnit::from_str);
-        Ok(IncomingPayment::new(
-            Amount::from(amount).with_unit(unit),
-            column_as_string!(&row[0]),
-            time,
-        ))
-    })
-    .collect()
-}
+/// Caps the quote ids bound into one history read, so a large quote set stays
+/// under the Postgres bind parameter limit.
+const HISTORY_READ_BATCH_SIZE: usize = 300;
 
-async fn get_mint_quote_issuance<C>(conn: &C, quote_id: &QuoteId) -> Result<Vec<Issuance>, Error>
+/// Fills the payment and the issuance history of every quote in `quotes` with
+/// two reads for the whole slice, and not two reads for each quote.
+///
+/// The caller must take any row lock it needs before this call. A concurrent
+/// writer then waits for that lock, so these reads give the committed state
+/// that the lock holder sees.
+async fn load_mint_quote_history<C>(conn: &C, quotes: &mut [MintQuote]) -> Result<(), Error>
 where
     C: DatabaseExecutor + Send + Sync,
 {
-    // Get payment IDs and timestamps from the mint_quote_payments table
-    query(
-        r#"
-SELECT i.amount, i.timestamp, q.unit
-FROM mint_quote_issued i
-JOIN mint_quote q ON i.quote_id = q.id
-WHERE i.quote_id=:quote_id
+    if quotes.is_empty() {
+        return Ok(());
+    }
+
+    let mut payments: HashMap<String, Vec<(u64, String, u64)>> = HashMap::new();
+    let mut issuance: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
+
+    for chunk in quotes.chunks(HISTORY_READ_BATCH_SIZE) {
+        let quote_ids: Vec<String> = chunk.iter().map(|quote| quote.id.to_string()).collect();
+
+        let payment_rows = query(
+            r#"
+            SELECT
+                quote_id,
+                payment_id,
+                timestamp,
+                amount
+            FROM
+                mint_quote_payments
+            WHERE
+                quote_id IN (:quote_ids)
+            ORDER BY quote_id, timestamp, id
             "#,
-    )?
-    .bind("quote_id", quote_id.to_string())
-    .fetch_all(conn)
-    .await?
-    .into_iter()
-    .map(|row| {
-        let amount: u64 = column_as_number!(row[0].clone());
-        let time: u64 = column_as_number!(row[1].clone());
-        let unit = column_as_string!(&row[2], CurrencyUnit::from_str);
-        Ok(Issuance::new(Amount::from(amount).with_unit(unit), time))
-    })
-    .collect()
+        )?
+        .bind_vec("quote_ids", quote_ids.clone())?
+        .fetch_all(conn)
+        .await?;
+
+        for row in payment_rows {
+            let timestamp: u64 = column_as_number!(row[2].clone());
+            let amount: u64 = column_as_number!(row[3].clone());
+            payments
+                .entry(column_as_string!(&row[0]))
+                .or_default()
+                .push((amount, column_as_string!(&row[1]), timestamp));
+        }
+
+        let issuance_rows = query(
+            r#"
+            SELECT
+                quote_id,
+                timestamp,
+                amount
+            FROM
+                mint_quote_issued
+            WHERE
+                quote_id IN (:quote_ids)
+            ORDER BY quote_id, timestamp, id
+            "#,
+        )?
+        .bind_vec("quote_ids", quote_ids)?
+        .fetch_all(conn)
+        .await?;
+
+        for row in issuance_rows {
+            let timestamp: u64 = column_as_number!(row[1].clone());
+            let amount: u64 = column_as_number!(row[2].clone());
+            issuance
+                .entry(column_as_string!(&row[0]))
+                .or_default()
+                .push((amount, timestamp));
+        }
+    }
+
+    for quote in quotes.iter_mut() {
+        let key = quote.id.to_string();
+        let unit = quote.unit.clone();
+
+        quote.payments = payments
+            .remove(&key)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(amount, payment_id, timestamp)| {
+                IncomingPayment::new(
+                    Amount::from(amount).with_unit(unit.clone()),
+                    payment_id,
+                    timestamp,
+                )
+            })
+            .collect();
+
+        quote.issuance = issuance
+            .remove(&key)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(amount, timestamp)| {
+                Issuance::new(Amount::from(amount).with_unit(unit.clone()), timestamp)
+            })
+            .collect();
+    }
+
+    Ok(())
 }
 
 // Inline helper functions that work with both connections and transactions
@@ -139,14 +183,8 @@ where
         .map(|row| sql_row_to_mint_quote(row, vec![], vec![]))
         .transpose()?;
 
-    // Read payments and issuance while the row lock is held (when for_update=true).
-    // Any concurrent writer must wait for our transaction before it can acquire its
-    // own lock, so these reads reflect the true committed state.
     if let Some(quote) = mint_quote.as_mut() {
-        let payments = get_mint_quote_payments(executor, quote_id).await?;
-        let issuance = get_mint_quote_issuance(executor, quote_id).await?;
-        quote.payments = payments;
-        quote.issuance = issuance;
+        load_mint_quote_history(executor, slice::from_mut(quote)).await?;
     }
 
     Ok(mint_quote)
@@ -194,10 +232,7 @@ where
         .transpose()?;
 
     if let Some(quote) = mint_quote.as_mut() {
-        let payments = get_mint_quote_payments(executor, &quote.id).await?;
-        let issuance = get_mint_quote_issuance(executor, &quote.id).await?;
-        quote.issuance = issuance;
-        quote.payments = payments;
+        load_mint_quote_history(executor, slice::from_mut(quote)).await?;
     }
 
     Ok(mint_quote)
@@ -247,10 +282,7 @@ where
         .transpose()?;
 
     if let Some(quote) = mint_quote.as_mut() {
-        let payments = get_mint_quote_payments(executor, &quote.id).await?;
-        let issuance = get_mint_quote_issuance(executor, &quote.id).await?;
-        quote.issuance = issuance;
-        quote.payments = payments;
+        load_mint_quote_history(executor, slice::from_mut(quote)).await?;
     }
 
     Ok(mint_quote)
@@ -347,21 +379,17 @@ where
         .fetch_all(executor)
         .await?;
 
-    // Build a map from quote ID to MintQuote (without payments/issuance yet)
-    let mut quote_map: HashMap<String, MintQuote> = HashMap::with_capacity(rows.len());
+    let mut quotes = rows
+        .into_iter()
+        .map(|row| sql_row_to_mint_quote(row, vec![], vec![]))
+        .collect::<Result<Vec<_>, _>>()?;
 
-    for row in rows {
-        let quote = sql_row_to_mint_quote(row, vec![], vec![])?;
-        quote_map.insert(quote.id.to_string(), quote);
-    }
+    load_mint_quote_history(executor, &mut quotes).await?;
 
-    // Now fetch payments and issuance for each found quote
-    for quote in quote_map.values_mut() {
-        let payments = get_mint_quote_payments(executor, &quote.id).await?;
-        let issuance = get_mint_quote_issuance(executor, &quote.id).await?;
-        quote.payments = payments;
-        quote.issuance = issuance;
-    }
+    let mut quote_map: HashMap<String, MintQuote> = quotes
+        .into_iter()
+        .map(|quote| (quote.id.to_string(), quote))
+        .collect();
 
     // Reconstruct in the same order as input IDs
     let result: Vec<Option<MintQuote>> = quote_ids
@@ -1588,12 +1616,7 @@ where
         .map(|row| sql_row_to_mint_quote(row, vec![], vec![]))
         .collect::<Result<Vec<_>, _>>()?;
 
-        for quote in mint_quotes.as_mut_slice() {
-            let payments = get_mint_quote_payments(&conn, &quote.id).await?;
-            let issuance = get_mint_quote_issuance(&conn, &quote.id).await?;
-            quote.issuance = issuance;
-            quote.payments = payments;
-        }
+        load_mint_quote_history(&conn, &mut mint_quotes).await?;
 
         Ok(mint_quotes)
     }
