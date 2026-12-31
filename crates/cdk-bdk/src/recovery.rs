@@ -649,8 +649,8 @@ mod tests {
         consensus, Amount as BtcAmount, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn,
         TxOut, Txid, Witness,
     };
-    use bdk_wallet::keys::bip39::Mnemonic;
     use bdk_wallet::KeychainKind;
+    use bip39::Mnemonic;
     use cdk_common::common::FeeReserve;
     use cdk_common::{Amount, CurrencyUnit};
 

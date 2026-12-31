@@ -220,6 +220,16 @@ impl CdkBdk {
 
         tracing::info!("Starting send saga batch processor");
 
+        if self.requires_shrincs_startup_sync() {
+            tracing::info!(
+                "Waiting for initial chain sync and SHRINCS counter safety check before processing outgoing batches"
+            );
+            if !self.wait_for_shrincs_startup_sync(&cancel_token).await {
+                tracing::info!("Batch processor cancelled while waiting for initial SHRINCS sync");
+                return Ok(());
+            }
+        }
+
         loop {
             tokio::select! {
                 _ = cancel_token.cancelled() => {
@@ -243,6 +253,13 @@ impl CdkBdk {
     }
 
     pub(crate) async fn process_ready_intents(&self) -> Result<(), Error> {
+        if !self.is_shrincs_startup_sync_verified() {
+            tracing::debug!(
+                "Deferring outgoing batch processing until initial SHRINCS counter sync check finishes"
+            );
+            return Ok(());
+        }
+
         let pending = self.storage.get_pending_send_intents().await?;
         if pending.is_empty() {
             return Ok(());
@@ -411,13 +428,34 @@ impl CdkBdk {
             }
         };
 
-        // 1. Build the PSBT
+        // 1. Determine SHRINCS signature size budget (if P2MR) before acquiring
+        // the wallet lock for PSBT construction, avoiding nested lock acquisitions.
+        let candidate_utxo_count = {
+            let wallet_with_db = self.wallet_with_db.lock().await;
+            wallet_with_db.wallet.list_unspent().count().max(1)
+        };
+        let shrincs_sig_size = match self
+            .shrincs_signature_size_for_inputs(candidate_utxo_count)
+            .await
+        {
+            Ok(size) => size,
+            Err(e) => {
+                let reason = e.to_string();
+                self.fail_send_intents(&intents, &reason).await;
+                return Err(e);
+            }
+        };
+
+        // 2. Build the PSBT
         let mut wallet_with_db = self.wallet_with_db.lock().await;
         let mut tx_builder = wallet_with_db.wallet.build_tx();
         for (address, amount) in recipients {
             tx_builder.add_recipient(address, bdk_wallet::bitcoin::Amount::from_sat(amount));
         }
         tx_builder.fee_rate(fee_rate);
+        if let Some(sig_size) = shrincs_sig_size {
+            tx_builder.shrincs_signature_size(sig_size);
+        }
 
         let mut psbt = match tx_builder.finish() {
             Ok(psbt) => psbt,
@@ -432,7 +470,8 @@ impl CdkBdk {
             }
         };
 
-        // Validate batch fee
+        // Validate batch fee before signing so fee rejections never consume a
+        // stateful SHRINCS one-time counter.
         let fee = match psbt.fee() {
             Ok(fee) => fee,
             Err(e) => {
@@ -467,30 +506,22 @@ impl CdkBdk {
             return Err(err);
         }
 
-        // 2. Sign
-        let signed = match self.sign_psbt(&wallet_with_db.wallet, &mut psbt) {
+        // Release wallet lock before CPU-bound signing (especially SHRINCS).
+        drop(wallet_with_db);
+
+        // 3. Sign, finalize, and verify (for P2MR)
+        let signed = match self.sign_and_finalize_psbt(&mut psbt).await {
             Ok(signed) => signed,
             Err(e) => {
-                let err = Error::Wallet(e.to_string());
-                let reason = err.to_string();
-                drop(wallet_with_db);
+                let reason = e.to_string();
                 self.fail_send_intents(&intents, &reason).await;
-                return Err(err);
+                return Err(e);
             }
         };
         if !signed {
             let reason = Error::CouldNotSign.to_string();
-            drop(wallet_with_db);
             self.fail_send_intents(&intents, &reason).await;
             return Err(Error::CouldNotSign);
-        }
-
-        if let Err(e) = wallet_with_db.persist() {
-            tracing::warn!(
-                "Could not persist BDK wallet after signing batch {}; continuing with persisted send batch recovery path: {}",
-                batch_id,
-                e
-            );
         }
 
         // Extract final transaction
@@ -505,19 +536,19 @@ impl CdkBdk {
         // concurrent melts each call `finish()` against the same UTXO view
         // and pick the same input, causing double-spends rejected by bitcoind.
         let apply_time = crate::util::unix_now();
-        wallet_with_db
-            .wallet
-            .apply_unconfirmed_txs([(tx.clone(), apply_time)]);
-        if let Err(e) = wallet_with_db.persist() {
-            tracing::warn!(
-                batch_id = %batch_id,
-                "Could not persist BDK wallet after applying unconfirmed tx: {}",
-                e
-            );
+        {
+            let mut wallet_with_db = self.wallet_with_db.lock().await;
+            wallet_with_db
+                .wallet
+                .apply_unconfirmed_txs([(tx.clone(), apply_time)]);
+            if let Err(e) = wallet_with_db.persist() {
+                tracing::warn!(
+                    batch_id = %batch_id,
+                    "Could not persist BDK wallet after applying unconfirmed tx: {}",
+                    e
+                );
+            }
         }
-
-        // Drop wallet lock before broadcasting
-        drop(wallet_with_db);
 
         // 3. Record per-intent vout + fee mapping once, at the only place we have
         // ground truth: the freshly built transaction plus the fee allocation
@@ -1166,7 +1197,7 @@ mod tests {
         use std::time::Duration;
 
         use bdk_wallet::bitcoin::consensus;
-        use bdk_wallet::keys::bip39::Mnemonic;
+        use bip39::Mnemonic;
         use cdk_common::common::FeeReserve;
         use cdk_common::{Amount, CurrencyUnit};
         use uuid::Uuid;
