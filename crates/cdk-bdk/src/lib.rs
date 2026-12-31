@@ -583,6 +583,7 @@ impl MintPayment for CdkBdk {
         self.recover_receive_saga().await?;
         self.recover_send_saga().await?;
         self.storage.ensure_send_outpoint_quote_id_index().await?;
+        self.reserve_revealed_addresses().await?;
 
         let cancel = CancellationToken::new();
 
@@ -884,7 +885,7 @@ impl MintPayment for CdkBdk {
 
         let mut wallet_with_db = self.wallet_with_db.lock().await;
 
-        // An address already tracked for another quote (derived by another
+        // An address already reserved (derived by another
         // instance sharing this seed, or by a re-initialised local wallet)
         // must not be handed out again; advance to a fresh address.
         let address_str = 'reserve_address: {
@@ -912,7 +913,7 @@ impl MintPayment for CdkBdk {
                     quote_id = %quote_id,
                     attempt,
                     max_attempts = MAX_RECEIVE_ADDRESS_RESERVATION_ATTEMPTS,
-                    "Receive address is already reserved for another quote"
+                    "Receive address is already reserved"
                 );
             }
 
@@ -1383,6 +1384,98 @@ mod tests {
             .await
             .expect("list quote receive addresses")
             .contains(&operator_address));
+    }
+
+    async fn quote_address(backend: &CdkBdk) -> String {
+        backend
+            .create_incoming_payment_request(IncomingPaymentOptions::Onchain(
+                OnchainIncomingPaymentOptions {
+                    quote_id: cdk_common::QuoteId::new(),
+                },
+            ))
+            .await
+            .expect("create quote receive request")
+            .request
+    }
+
+    async fn operator_address(backend: &CdkBdk) -> String {
+        backend
+            .create_operator_deposit_address()
+            .await
+            .expect("create operator deposit address")
+    }
+
+    async fn remove_reservation(backend: &CdkBdk, address: &str) {
+        let mut tx = backend
+            .storage
+            .kv_store
+            .begin_transaction()
+            .await
+            .expect("begin transaction");
+        tx.kv_remove(
+            crate::storage::BDK_NAMESPACE,
+            crate::storage::RECEIVE_ADDRESS_RESERVATION_NAMESPACE,
+            address,
+        )
+        .await
+        .expect("remove reservation");
+        tx.commit().await.expect("commit");
+    }
+
+    #[tokio::test]
+    async fn external_addresses_are_unique_across_quotes_and_operator() {
+        let kv = Arc::new(
+            cdk_sqlite::mint::memory::empty()
+                .await
+                .expect("in-memory kv store"),
+        );
+        let (first, _tmp_first) = build_test_instance_with_shared_kv(kv.clone()).await;
+        let (second, _tmp_second) = build_test_instance_with_shared_kv(kv.clone()).await;
+        let (third, _tmp_third) = build_test_instance_with_shared_kv(kv).await;
+
+        let addresses = [
+            quote_address(&first).await,
+            operator_address(&first).await,
+            operator_address(&second).await,
+            quote_address(&third).await,
+        ];
+
+        let unique: std::collections::HashSet<_> = addresses.iter().collect();
+        assert_eq!(unique.len(), addresses.len(), "{addresses:?}");
+    }
+
+    #[tokio::test]
+    async fn operator_address_skips_quote_address_without_reservation() {
+        let kv = Arc::new(
+            cdk_sqlite::mint::memory::empty()
+                .await
+                .expect("in-memory kv store"),
+        );
+        let (first, _tmp_first) = build_test_instance_with_shared_kv(kv.clone()).await;
+        let (second, _tmp_second) = build_test_instance_with_shared_kv(kv).await;
+
+        let tracked = quote_address(&first).await;
+        remove_reservation(&first, &tracked).await;
+
+        assert_ne!(tracked, operator_address(&second).await);
+    }
+
+    #[tokio::test]
+    async fn start_reserves_revealed_operator_address() {
+        let kv = Arc::new(
+            cdk_sqlite::mint::memory::empty()
+                .await
+                .expect("in-memory kv store"),
+        );
+        let (first, _tmp_first) = build_test_instance_with_shared_kv(kv.clone()).await;
+        let (second, _tmp_second) = build_test_instance_with_shared_kv(kv).await;
+
+        let revealed = operator_address(&first).await;
+        remove_reservation(&first, &revealed).await;
+        first.start().await.expect("start");
+        first.stop().await.expect("stop");
+
+        assert_ne!(revealed, quote_address(&second).await);
     }
 
     #[tokio::test]

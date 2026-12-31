@@ -4,10 +4,14 @@ use super::{
     finalized_receive_intent_by_quote_namespace, outpoint_to_key, BdkStorage,
     FinalizedReceiveIntentRecord, BDK_NAMESPACE, FINALIZED_RECEIVE_INTENT_NAMESPACE,
     FINALIZED_RECEIVE_INTENT_OUTPOINT_NAMESPACE, RECEIVE_ADDRESS_QUOTE_ID_NAMESPACE,
-    RECEIVE_INTENT_NAMESPACE, RECEIVE_INTENT_OUTPOINT_NAMESPACE,
+    RECEIVE_ADDRESS_RESERVATION_NAMESPACE, RECEIVE_INTENT_NAMESPACE,
+    RECEIVE_INTENT_OUTPOINT_NAMESPACE,
 };
 use crate::error::Error;
 use crate::receive::receive_intent::record::ReceiveIntentRecord;
+
+/// Reservation value for operator deposit addresses.
+const OPERATOR_ADDRESS_OWNER: &[u8] = b"operator";
 
 impl BdkStorage {
     // ── Receive address index storage ────────────────────────────────
@@ -16,8 +20,8 @@ impl BdkStorage {
     ///
     /// Returns `true` when the address was reserved for `quote_id` (or was
     /// already tracked for that same quote). Returns `false` when the
-    /// address is already tracked for a different quote; the caller must
-    /// derive a fresh address and retry.
+    /// address is already tracked for a different quote or reserved for the
+    /// operator; the caller must derive a fresh address and retry.
     pub async fn track_receive_address(
         &self,
         address: &str,
@@ -30,16 +34,29 @@ impl BdkStorage {
             .map_err(Error::from)?;
 
         // Reserve the address atomically: an address must never be remapped
-        // to a different quote once tracked.
+        // to a different quote once tracked. Addresses tracked before
+        // reservations were recorded are only in the quote index, so both
+        // writes must succeed.
         let reserved = tx
             .kv_write_if_absent(
                 BDK_NAMESPACE,
-                RECEIVE_ADDRESS_QUOTE_ID_NAMESPACE,
+                RECEIVE_ADDRESS_RESERVATION_NAMESPACE,
                 address,
                 quote_id.as_bytes(),
             )
             .await
             .map_err(Error::from)?;
+
+        let reserved = reserved
+            && tx
+                .kv_write_if_absent(
+                    BDK_NAMESPACE,
+                    RECEIVE_ADDRESS_QUOTE_ID_NAMESPACE,
+                    address,
+                    quote_id.as_bytes(),
+                )
+                .await
+                .map_err(Error::from)?;
 
         if !reserved {
             let existing = tx
@@ -49,6 +66,45 @@ impl BdkStorage {
             let same_quote = existing.as_deref() == Some(quote_id.as_bytes());
             tx.rollback().await.map_err(Error::from)?;
             return Ok(same_quote);
+        }
+
+        tx.commit().await.map_err(Error::from)?;
+        Ok(true)
+    }
+
+    /// Reserve an external address for an operator deposit.
+    ///
+    /// Returns `false` when the address is already tracked for a quote or
+    /// reserved for the operator; the caller must derive a fresh address and
+    /// retry.
+    pub async fn reserve_operator_address(&self, address: &str) -> Result<bool, Error> {
+        let mut tx = self
+            .kv_store
+            .begin_transaction()
+            .await
+            .map_err(Error::from)?;
+
+        let reserved = tx
+            .kv_write_if_absent(
+                BDK_NAMESPACE,
+                RECEIVE_ADDRESS_RESERVATION_NAMESPACE,
+                address,
+                OPERATOR_ADDRESS_OWNER,
+            )
+            .await
+            .map_err(Error::from)?;
+
+        // Addresses tracked before reservations were recorded are only in the
+        // quote index.
+        let tracked_for_quote = tx
+            .kv_read(BDK_NAMESPACE, RECEIVE_ADDRESS_QUOTE_ID_NAMESPACE, address)
+            .await
+            .map_err(Error::from)?
+            .is_some();
+
+        if !reserved || tracked_for_quote {
+            tx.rollback().await.map_err(Error::from)?;
+            return Ok(false);
         }
 
         tx.commit().await.map_err(Error::from)?;
