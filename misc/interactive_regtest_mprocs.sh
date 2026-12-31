@@ -1,26 +1,57 @@
 #!/usr/bin/env bash
 
 # Interactive Regtest Environment for CDK with Direct Process Management
-# This script sets up mprocs to manage the mint processes directly
+# Supports CLI flags, environment variables (CDK_REGTEST_*), and .env files.
 
-set -e
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+source "$SCRIPT_DIR/regtest_config.sh"
+
+# Parse CLI flags, load .env file, apply defaults, and validate
+regtest_parse_and_resolve "$PROJECT_ROOT" "$@"
+
+case "$CDK_REGTEST_ACTION" in
+    help)
+        regtest_show_usage
+        exit 0
+        ;;
+    setup)
+        exec bash "$SCRIPT_DIR/regtest_setup.sh"
+        ;;
+    print-config)
+        regtest_print_config
+        exit 0
+        ;;
+esac
 
 # Function to wait for HTTP endpoint
 wait_for_endpoint() {
     local url=$1
     local timeout=${2:-60}
-    local start_time=$(date +%s)
+    local pid=${3:-}
+    local start_time
+    start_time=$(date +%s)
 
     while true; do
-        local current_time=$(date +%s)
+        local current_time
+        current_time=$(date +%s)
         local elapsed_time=$((current_time - start_time))
 
-        if [ $elapsed_time -ge $timeout ]; then
+        if [ "$elapsed_time" -ge "$timeout" ]; then
             echo "❌ Timeout waiting for $url"
             return 1
         fi
 
-        local http_status=$(curl -o /dev/null -s -w "%{http_code}" "$url" 2>/dev/null || echo "000")
+        if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+            echo "❌ Process $pid exited while waiting for $url"
+            return 1
+        fi
+
+        local http_status
+        http_status=$(curl -o /dev/null -s -w "%{http_code}" "$url" 2>/dev/null || echo "000")
 
         if [ "$http_status" -eq 200 ]; then
             echo "✓ $url is ready"
@@ -31,38 +62,43 @@ wait_for_endpoint() {
     done
 }
 
+CDK_REGTEST_PID=""
+CDK_MINTD_PID=""
+CDK_MINTD_LND_PID=""
+CDK_MINTD_LDK_PID=""
+CDK_ITESTS_DIR=""
+
 # Function to perform cleanup
 cleanup() {
     echo "Cleaning up..."
 
     # Remove state file for other sessions
-    rm -f "/tmp/cdk_regtest_env"
+    rm -f "$CDK_REGTEST_ENV_STATE_FILE"
 
-    if [ ! -z "$CDK_REGTEST_PID" ] && kill -0 $CDK_REGTEST_PID 2>/dev/null; then
+    local pid
+    for pid in "$CDK_MINTD_PID" "$CDK_MINTD_LND_PID" "$CDK_MINTD_LDK_PID"; do
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            kill -2 "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        fi
+    done
+
+    if [ -n "$CDK_REGTEST_PID" ] && kill -0 "$CDK_REGTEST_PID" 2>/dev/null; then
         echo "Killing the cdk regtest"
-        kill -2 $CDK_REGTEST_PID
-        wait $CDK_REGTEST_PID
+        kill -2 "$CDK_REGTEST_PID" 2>/dev/null || true
+        wait "$CDK_REGTEST_PID" 2>/dev/null || true
     fi
 
     echo "Environment terminated"
 
-    # Remove the temporary directory
-    if [ ! -z "$CDK_ITESTS_DIR" ]; then
-        rm -rf "$CDK_ITESTS_DIR"
-        echo "Temp directory removed: $CDK_ITESTS_DIR"
+    if [ -n "$CDK_ITESTS_DIR" ]; then
+        if [ "$CDK_REGTEST_KEEP_DATA" = "true" ]; then
+            echo "Preserving regtest directory: $CDK_ITESTS_DIR"
+        else
+            rm -rf "$CDK_ITESTS_DIR"
+            echo "Temp directory removed: $CDK_ITESTS_DIR"
+        fi
     fi
-
-    # Unset all environment variables
-    unset CDK_ITESTS_DIR
-    unset CDK_ITESTS_MINT_ADDR
-    unset CDK_ITESTS_MINT_PORT_0
-    unset CDK_ITESTS_MINT_PORT_1
-    unset CDK_MINTD_DATABASE
-    unset CDK_TEST_MINT_URL
-    unset CDK_TEST_MINT_URL_2
-    unset CDK_REGTEST_PID
-    unset RUST_BACKTRACE
-    unset CDK_TEST_REGTEST
 }
 
 # Set up trap to call cleanup on script exit
@@ -70,69 +106,111 @@ trap cleanup EXIT
 
 export CDK_TEST_REGTEST=1
 
-# Check for mprocs and offer to install if missing
-if ! command -v mprocs >/dev/null 2>&1; then
-    echo "⚠️  mprocs not found - this tool is required for direct process management"
-    echo "Install it with: cargo install mprocs"
+# Check for mprocs when running in TUI mode
+if [ "$CDK_REGTEST_HEADLESS" != "true" ] && ! command -v mprocs >/dev/null 2>&1; then
+    echo "⚠️  mprocs not found - this tool is required for TUI process management"
+    echo "Install it with: cargo install mprocs (or pass --headless)"
     echo
     read -p "Would you like to install mprocs now? (y/n): " -n 1 -r
     echo
     if [[ $REPLY =~ ^[Yy]$ ]]; then
         echo "Installing mprocs..."
-        cargo install mprocs
-        if [ $? -eq 0 ]; then
+        if cargo install mprocs; then
             echo "✓ mprocs installed successfully"
         else
             echo "❌ Failed to install mprocs."
             exit 1
         fi
     else
-        echo "❌ mprocs is required for this mode. Exiting."
+        echo "❌ mprocs is required for TUI mode. Re-run with --headless or install mprocs."
         exit 1
     fi
     echo
 fi
 
-# Parse command line arguments
-CDK_MINTD_DATABASE=${1:-"sqlite"}  # Default to sqlite if not specified
+# Create or reuse working directory
+if [ -n "$CDK_REGTEST_WORK_DIR" ]; then
+    mkdir -p "$CDK_REGTEST_WORK_DIR"
+    export CDK_ITESTS_DIR="$CDK_REGTEST_WORK_DIR"
+else
+    export CDK_ITESTS_DIR
+    CDK_ITESTS_DIR=$(mktemp -d)
+fi
 
-# Create a temporary directory
-export CDK_ITESTS_DIR=$(mktemp -d)
-export CDK_ITESTS_MINT_ADDR="${2:-127.0.0.1}" # Default to localhost if not specified
-export CDK_ITESTS_MINT_PORT_0=8085
-export CDK_ITESTS_MINT_PORT_1=8087
-export CDK_ITESTS_MINT_PORT_2=8089
-
-# Check if the temporary directory was created successfully
 if [[ ! -d "$CDK_ITESTS_DIR" ]]; then
-    echo "Failed to create temp directory"
+    echo "Failed to create working directory: $CDK_ITESTS_DIR"
     exit 1
 fi
 
+export CDK_MINTD_DATABASE="$CDK_REGTEST_DB"
+export CDK_ITESTS_MINT_ADDR="$CDK_REGTEST_HOST"
+export CDK_ITESTS_MINT_PORT_0="$CDK_REGTEST_CLN_MINT_PORT"
+export CDK_ITESTS_MINT_PORT_1="$CDK_REGTEST_LND_MINT_PORT"
+export CDK_ITESTS_MINT_PORT_2="$CDK_REGTEST_LDK_MINT_PORT"
+
 echo "=============================================="
-echo "Starting CDK Regtest with Direct Process Management"
+echo "Starting CDK Regtest Environment"
 echo "=============================================="
-echo "Temp directory: $CDK_ITESTS_DIR"
-echo "Database type: $CDK_MINTD_DATABASE"
+if [ -n "$CDK_REGTEST_LOADED_ENV_FILE" ]; then
+    echo "Config file:    $CDK_REGTEST_LOADED_ENV_FILE"
+fi
+echo "Work directory: $CDK_ITESTS_DIR (keep on exit: $CDK_REGTEST_KEEP_DATA)"
+echo "Database type:  $CDK_REGTEST_DB"
+echo "Listen host:    $CDK_REGTEST_HOST"
+echo "Enabled mints:  $CDK_REGTEST_MINTS"
+echo "Runtime mode:   $([ "$CDK_REGTEST_HEADLESS" = "true" ] && echo "headless" || echo "mprocs")"
 echo
 
-export CDK_MINTD_DATABASE="$CDK_MINTD_DATABASE"
-
 # Build the necessary binaries
-echo "Building binaries..."
-cargo build -p cdk-integration-tests --bin start_regtest
-cargo build --bin cdk-mintd
+if [ "$CDK_REGTEST_SKIP_BUILD" != "true" ]; then
+    echo "Building binaries..."
+    cargo build -p cdk-integration-tests --bin start_regtest
+    if regtest_mint_enabled ldk; then
+        cargo build --bin cdk-mintd --features ldk-node
+    elif regtest_mint_enabled cln || regtest_mint_enabled lnd; then
+        cargo build --bin cdk-mintd
+    fi
+else
+    echo "Skipping cargo build (--skip-build)"
+fi
+
+# Clean up any leftover pipe/signal files when reusing a persistent work dir
+rm -f "$CDK_ITESTS_DIR/progress_pipe" "$CDK_ITESTS_DIR/signal_received"
+mkfifo "$CDK_ITESTS_DIR/progress_pipe"
+
+# Assemble start_regtest arguments
+START_REGTEST_ARGS=(
+    --enable-logging
+    --bitcoind-rpc-host "$CDK_REGTEST_BITCOIND_RPC_HOST"
+    --bitcoind-rpc-port "$CDK_REGTEST_BITCOIND_RPC_PORT"
+    --bitcoind-rpc-user "$CDK_REGTEST_BITCOIND_RPC_USER"
+    --bitcoind-rpc-password "$CDK_REGTEST_BITCOIND_RPC_PASSWORD"
+    --zmq-raw-block-port "$CDK_REGTEST_ZMQ_RAW_BLOCK_PORT"
+    --zmq-raw-tx-port "$CDK_REGTEST_ZMQ_RAW_TX_PORT"
+    --initial-blocks "$CDK_REGTEST_INITIAL_BLOCKS"
+    --cln1-port "$CDK_REGTEST_CLN1_PORT"
+    --cln2-port "$CDK_REGTEST_CLN2_PORT"
+    --lnd1-port "$CDK_REGTEST_LND1_PORT"
+    --lnd1-rpc-port "$CDK_REGTEST_LND1_RPC_PORT"
+    --lnd2-port "$CDK_REGTEST_LND2_PORT"
+    --lnd2-rpc-port "$CDK_REGTEST_LND2_RPC_PORT"
+    --ldk-setup-port "$CDK_REGTEST_LDK_SETUP_PORT"
+)
+
+if [ "$CDK_REGTEST_SKIP_LN" = "true" ]; then
+    START_REGTEST_ARGS+=(--skip-ln)
+elif ! regtest_mint_enabled ldk; then
+    START_REGTEST_ARGS+=(--skip-ldk)
+fi
+
+START_REGTEST_ARGS+=("$CDK_ITESTS_DIR")
 
 echo "Starting regtest network (Bitcoin + Lightning nodes)..."
-cargo run --bin start_regtest -- --enable-logging "$CDK_ITESTS_DIR" &
+cargo run --bin start_regtest -- "${START_REGTEST_ARGS[@]}" &
 export CDK_REGTEST_PID=$!
 
-# Create named pipe for progress tracking
-mkfifo "$CDK_ITESTS_DIR/progress_pipe"
-rm -f "$CDK_ITESTS_DIR/signal_received"
-
 # Start reading from pipe in background
-(while read line; do
+(while read -r line; do
     case "$line" in
         "checkpoint1")
             echo "✓ Regtest network is ready"
@@ -142,11 +220,15 @@ rm -f "$CDK_ITESTS_DIR/signal_received"
     esac
 done < "$CDK_ITESTS_DIR/progress_pipe") &
 
-# Wait for regtest setup (up to 120 seconds)
+# Wait for regtest setup (up to 220 seconds)
 echo "Waiting for regtest network to be ready..."
 for ((i=0; i<220; i++)); do
     if [ -f "$CDK_ITESTS_DIR/signal_received" ]; then
         break
+    fi
+    if ! kill -0 "$CDK_REGTEST_PID" 2>/dev/null; then
+        echo "❌ start_regtest exited unexpectedly"
+        exit 1
     fi
     sleep 1
 done
@@ -156,32 +238,30 @@ if [ ! -f "$CDK_ITESTS_DIR/signal_received" ]; then
     exit 1
 fi
 
-# Create work directories for mints
-mkdir -p "$CDK_ITESTS_DIR/cln_mint"
-mkdir -p "$CDK_ITESTS_DIR/lnd_mint"
-mkdir -p "$CDK_ITESTS_DIR/ldk_node_mint"
+export CDK_TEST_MINT_URL=""
+export CDK_TEST_MINT_URL_2=""
+export CDK_TEST_MINT_URL_3=""
 
-# Set environment variables for easy access
-export CDK_TEST_MINT_URL="http://$CDK_ITESTS_MINT_ADDR:$CDK_ITESTS_MINT_PORT_0"
-export CDK_TEST_MINT_URL_2="http://$CDK_ITESTS_MINT_ADDR:$CDK_ITESTS_MINT_PORT_1"
-export CDK_TEST_MINT_URL_3="http://$CDK_ITESTS_MINT_ADDR:$CDK_ITESTS_MINT_PORT_2"
+# Configure CLN Mint
+if regtest_mint_enabled cln; then
+    mkdir -p "$CDK_ITESTS_DIR/cln_mint"
+    export CDK_TEST_MINT_URL="http://$CDK_REGTEST_HOST:$CDK_REGTEST_CLN_MINT_PORT"
 
-MINTD_DATABASE_ENGINE=$(printf '%s' "$CDK_MINTD_DATABASE" | tr '[:upper:]' '[:lower:]')
-
-cat > "$CDK_ITESTS_DIR/cln_mint/config.toml" << EOF
+    cat > "$CDK_ITESTS_DIR/cln_mint/config.toml" << EOF
 [info]
 url = "$CDK_TEST_MINT_URL"
-listen_host = "$CDK_ITESTS_MINT_ADDR"
-listen_port = $CDK_ITESTS_MINT_PORT_0
+listen_host = "$CDK_REGTEST_HOST"
+listen_port = $CDK_REGTEST_CLN_MINT_PORT
 mnemonic = "env:CDK_MINTD_MNEMONIC"
+input_fee_ppk = $CDK_REGTEST_INPUT_FEE_PPK
 
 [info.logging]
-output = "both"
-console_level = "debug"
-file_level = "debug"
+output = "$CDK_REGTEST_LOG_OUTPUT"
+console_level = "$CDK_REGTEST_CONSOLE_LOG_LEVEL"
+file_level = "$CDK_REGTEST_FILE_LOG_LEVEL"
 
 [database]
-engine = "$MINTD_DATABASE_ENGINE"
+engine = "$CDK_REGTEST_DB"
 
 [database.postgres]
 url = "env:CDK_MINTD_DATABASE_URL"
@@ -200,27 +280,60 @@ onchain_backend = "bdk"
 mnemonic = "env:CDK_MINTD_MNEMONIC"
 network = "regtest"
 chain_source_type = "bitcoinrpc"
-bitcoind_rpc_host = "127.0.0.1"
-bitcoind_rpc_port = 18443
-bitcoind_rpc_user = "testuser"
+bitcoind_rpc_host = "$CDK_REGTEST_BITCOIND_RPC_HOST"
+bitcoind_rpc_port = $CDK_REGTEST_BITCOIND_RPC_PORT
+bitcoind_rpc_user = "$CDK_REGTEST_BITCOIND_RPC_USER"
 bitcoind_rpc_password = "env:CDK_REGTEST_BITCOIND_RPC_PASSWORD"
-num_confs = 1
+num_confs = $CDK_REGTEST_BDK_NUM_CONFS
 EOF
 
-cat > "$CDK_ITESTS_DIR/lnd_mint/config.toml" << EOF
+    cat > "$CDK_ITESTS_DIR/start_cln_mint.sh" << EOF
+#!/usr/bin/env bash
+set -e
+
+cd "$PROJECT_ROOT"
+export CDK_MINTD_WORK_DIR="$CDK_ITESTS_DIR/cln_mint"
+export CDK_MINTD_MNEMONIC="$CDK_REGTEST_CLN_MNEMONIC"
+export RUST_BACKTRACE=1
+export CDK_MINTD_DATABASE="$CDK_REGTEST_DB"
+export CDK_MINTD_DATABASE_URL="$CDK_REGTEST_CLN_POSTGRES_URL"
+export CDK_REGTEST_BITCOIND_RPC_PASSWORD="$CDK_REGTEST_BITCOIND_RPC_PASSWORD"
+
+echo "Starting CLN Mint on $CDK_REGTEST_HOST:$CDK_REGTEST_CLN_MINT_PORT..."
+echo "Project root: $PROJECT_ROOT"
+echo "Working directory: \$CDK_MINTD_WORK_DIR"
+echo "Database type: \$CDK_MINTD_DATABASE"
+echo "---"
+
+if ! cargo run --bin cdk-mintd -- --work-dir "\$CDK_MINTD_WORK_DIR" config show >/dev/null 2>&1; then
+    cargo run --bin cdk-mintd -- --work-dir "\$CDK_MINTD_WORK_DIR" config init --new-mint --file "\$CDK_MINTD_WORK_DIR/config.toml"
+fi
+
+exec cargo run --bin cdk-mintd -- --work-dir "\$CDK_MINTD_WORK_DIR"
+EOF
+    chmod +x "$CDK_ITESTS_DIR/start_cln_mint.sh"
+fi
+
+# Configure LND Mint
+if regtest_mint_enabled lnd; then
+    mkdir -p "$CDK_ITESTS_DIR/lnd_mint"
+    export CDK_TEST_MINT_URL_2="http://$CDK_REGTEST_HOST:$CDK_REGTEST_LND_MINT_PORT"
+
+    cat > "$CDK_ITESTS_DIR/lnd_mint/config.toml" << EOF
 [info]
 url = "$CDK_TEST_MINT_URL_2"
-listen_host = "$CDK_ITESTS_MINT_ADDR"
-listen_port = $CDK_ITESTS_MINT_PORT_1
+listen_host = "$CDK_REGTEST_HOST"
+listen_port = $CDK_REGTEST_LND_MINT_PORT
 mnemonic = "env:CDK_MINTD_MNEMONIC"
+input_fee_ppk = $CDK_REGTEST_INPUT_FEE_PPK
 
 [info.logging]
-output = "both"
-console_level = "debug"
-file_level = "debug"
+output = "$CDK_REGTEST_LOG_OUTPUT"
+console_level = "$CDK_REGTEST_CONSOLE_LOG_LEVEL"
+file_level = "$CDK_REGTEST_FILE_LOG_LEVEL"
 
 [database]
-engine = "$MINTD_DATABASE_ENGINE"
+engine = "$CDK_REGTEST_DB"
 
 [database.postgres]
 url = "env:CDK_MINTD_DATABASE_URL"
@@ -230,7 +343,7 @@ backend = "lnd"
 unit = "sat"
 
 [lnd]
-address = "https://localhost:10010"
+address = "https://localhost:$CDK_REGTEST_LND2_RPC_PORT"
 cert_file = "$CDK_ITESTS_DIR/lnd/two/tls.cert"
 macaroon_file = "$CDK_ITESTS_DIR/lnd/two/data/chain/bitcoin/regtest/admin.macaroon"
 
@@ -241,27 +354,60 @@ onchain_backend = "bdk"
 mnemonic = "env:CDK_MINTD_MNEMONIC"
 network = "regtest"
 chain_source_type = "bitcoinrpc"
-bitcoind_rpc_host = "127.0.0.1"
-bitcoind_rpc_port = 18443
-bitcoind_rpc_user = "testuser"
+bitcoind_rpc_host = "$CDK_REGTEST_BITCOIND_RPC_HOST"
+bitcoind_rpc_port = $CDK_REGTEST_BITCOIND_RPC_PORT
+bitcoind_rpc_user = "$CDK_REGTEST_BITCOIND_RPC_USER"
 bitcoind_rpc_password = "env:CDK_REGTEST_BITCOIND_RPC_PASSWORD"
-num_confs = 1
+num_confs = $CDK_REGTEST_BDK_NUM_CONFS
 EOF
 
-cat > "$CDK_ITESTS_DIR/ldk_node_mint/config.toml" << EOF
+    cat > "$CDK_ITESTS_DIR/start_lnd_mint.sh" << EOF
+#!/usr/bin/env bash
+set -e
+
+cd "$PROJECT_ROOT"
+export CDK_MINTD_WORK_DIR="$CDK_ITESTS_DIR/lnd_mint"
+export CDK_MINTD_MNEMONIC="$CDK_REGTEST_LND_MNEMONIC"
+export RUST_BACKTRACE=1
+export CDK_MINTD_DATABASE="$CDK_REGTEST_DB"
+export CDK_MINTD_DATABASE_URL="$CDK_REGTEST_LND_POSTGRES_URL"
+export CDK_REGTEST_BITCOIND_RPC_PASSWORD="$CDK_REGTEST_BITCOIND_RPC_PASSWORD"
+
+echo "Starting LND Mint on $CDK_REGTEST_HOST:$CDK_REGTEST_LND_MINT_PORT..."
+echo "Project root: $PROJECT_ROOT"
+echo "Working directory: \$CDK_MINTD_WORK_DIR"
+echo "Database type: \$CDK_MINTD_DATABASE"
+echo "---"
+
+if ! cargo run --bin cdk-mintd -- --work-dir "\$CDK_MINTD_WORK_DIR" config show >/dev/null 2>&1; then
+    cargo run --bin cdk-mintd -- --work-dir "\$CDK_MINTD_WORK_DIR" config init --new-mint --file "\$CDK_MINTD_WORK_DIR/config.toml"
+fi
+
+exec cargo run --bin cdk-mintd -- --work-dir "\$CDK_MINTD_WORK_DIR"
+EOF
+    chmod +x "$CDK_ITESTS_DIR/start_lnd_mint.sh"
+fi
+
+# Configure LDK Node Mint
+if regtest_mint_enabled ldk; then
+    mkdir -p "$CDK_ITESTS_DIR/ldk_node_mint"
+    export CDK_TEST_MINT_URL_3="http://$CDK_REGTEST_HOST:$CDK_REGTEST_LDK_MINT_PORT"
+
+    cat > "$CDK_ITESTS_DIR/ldk_node_mint/config.toml" << EOF
 [info]
 url = "$CDK_TEST_MINT_URL_3"
-listen_host = "$CDK_ITESTS_MINT_ADDR"
-listen_port = $CDK_ITESTS_MINT_PORT_2
+listen_host = "$CDK_REGTEST_HOST"
+listen_port = $CDK_REGTEST_LDK_MINT_PORT
 mnemonic = "env:CDK_MINTD_MNEMONIC"
+input_fee_ppk = $CDK_REGTEST_INPUT_FEE_PPK
 
 [info.logging]
-output = "both"
-console_level = "debug"
-file_level = "debug"
+output = "$CDK_REGTEST_LOG_OUTPUT"
+console_level = "$CDK_REGTEST_CONSOLE_LOG_LEVEL"
+file_level = "$CDK_REGTEST_FILE_LOG_LEVEL"
 
 [database]
-engine = "$MINTD_DATABASE_ENGINE"
+engine = "$CDK_REGTEST_DB"
 
 [database.postgres]
 url = "env:CDK_MINTD_DATABASE_URL"
@@ -273,15 +419,15 @@ unit = "sat"
 [ldk_node]
 bitcoin_network = "regtest"
 chain_source_type = "bitcoinrpc"
-bitcoind_rpc_host = "127.0.0.1"
-bitcoind_rpc_port = 18443
-bitcoind_rpc_user = "testuser"
+bitcoind_rpc_host = "$CDK_REGTEST_BITCOIND_RPC_HOST"
+bitcoind_rpc_port = $CDK_REGTEST_BITCOIND_RPC_PORT
+bitcoind_rpc_user = "$CDK_REGTEST_BITCOIND_RPC_USER"
 bitcoind_rpc_password = "env:CDK_REGTEST_BITCOIND_RPC_PASSWORD"
 storage_dir_path = "$CDK_ITESTS_DIR/ldk_mint"
 ldk_node_host = "127.0.0.1"
-ldk_node_port = 8090
-fee_percent = 0.02
-reserve_fee_min = 2
+ldk_node_port = $CDK_REGTEST_LDK_NODE_PORT
+fee_percent = $CDK_REGTEST_LDK_FEE_PERCENT
+reserve_fee_min = $CDK_REGTEST_LDK_RESERVE_FEE_MIN
 
 [onchain]
 onchain_backend = "bdk"
@@ -290,90 +436,30 @@ onchain_backend = "bdk"
 mnemonic = "env:CDK_MINTD_MNEMONIC"
 network = "regtest"
 chain_source_type = "bitcoinrpc"
-bitcoind_rpc_host = "127.0.0.1"
-bitcoind_rpc_port = 18443
-bitcoind_rpc_user = "testuser"
+bitcoind_rpc_host = "$CDK_REGTEST_BITCOIND_RPC_HOST"
+bitcoind_rpc_port = $CDK_REGTEST_BITCOIND_RPC_PORT
+bitcoind_rpc_user = "$CDK_REGTEST_BITCOIND_RPC_USER"
 bitcoind_rpc_password = "env:CDK_REGTEST_BITCOIND_RPC_PASSWORD"
-num_confs = 1
+num_confs = $CDK_REGTEST_BDK_NUM_CONFS
 EOF
 
-# Create state file for other terminal sessions
-ENV_FILE="/tmp/cdk_regtest_env"
-echo "export CDK_ITESTS_DIR=\"$CDK_ITESTS_DIR\"" > "$ENV_FILE"
-echo "export CDK_TEST_MINT_URL=\"$CDK_TEST_MINT_URL\"" >> "$ENV_FILE"
-echo "export CDK_TEST_MINT_URL_2=\"$CDK_TEST_MINT_URL_2\"" >> "$ENV_FILE"
-echo "export CDK_TEST_MINT_URL_3=\"$CDK_TEST_MINT_URL_3\"" >> "$ENV_FILE"
-echo "export CDK_REGTEST_PID=\"$CDK_REGTEST_PID\"" >> "$ENV_FILE"
-echo "export CDK_MINTD_DATABASE=\"$CDK_MINTD_DATABASE\"" >> "$ENV_FILE"
-
-# Get the project root directory (where justfile is located)
-PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-
-# Create environment setup scripts for mprocs to use
-cat > "$CDK_ITESTS_DIR/start_cln_mint.sh" << EOF
-#!/usr/bin/env bash
-set -e
-
-cd "$PROJECT_ROOT"
-export CDK_MINTD_WORK_DIR="$CDK_ITESTS_DIR/cln_mint"
-export CDK_MINTD_MNEMONIC="eye survey guilt napkin crystal cup whisper salt luggage manage unveil loyal"
-export RUST_BACKTRACE=1
-export CDK_MINTD_DATABASE="$CDK_MINTD_DATABASE"
-export CDK_REGTEST_BITCOIND_RPC_PASSWORD="testpass"
-
-echo "Starting CLN Mint on port 8085..."
-echo "Project root: $PROJECT_ROOT"
-echo "Working directory: \$CDK_MINTD_WORK_DIR"
-echo "Database type: \$CDK_MINTD_DATABASE"
-echo "---"
-
-if ! cargo run --bin cdk-mintd -- --work-dir "\$CDK_MINTD_WORK_DIR" config show >/dev/null 2>&1; then
-    cargo run --bin cdk-mintd -- --work-dir "\$CDK_MINTD_WORK_DIR" config init --new-mint --file "\$CDK_MINTD_WORK_DIR/config.toml"
-fi
-
-exec cargo run --bin cdk-mintd -- --work-dir "\$CDK_MINTD_WORK_DIR"
-EOF
-
-cat > "$CDK_ITESTS_DIR/start_lnd_mint.sh" << EOF
-#!/usr/bin/env bash
-set -e
-
-cd "$PROJECT_ROOT"
-export CDK_MINTD_WORK_DIR="$CDK_ITESTS_DIR/lnd_mint"
-export CDK_MINTD_MNEMONIC="cattle gold bind busy sound reduce tone addict baby spend february strategy"
-export RUST_BACKTRACE=1
-export CDK_MINTD_DATABASE="$CDK_MINTD_DATABASE"
-export CDK_REGTEST_BITCOIND_RPC_PASSWORD="testpass"
-
-echo "Starting LND Mint on port 8087..."
-echo "Project root: $PROJECT_ROOT"
-echo "Working directory: \$CDK_MINTD_WORK_DIR"
-echo "Database type: \$CDK_MINTD_DATABASE"
-echo "---"
-
-if ! cargo run --bin cdk-mintd -- --work-dir "\$CDK_MINTD_WORK_DIR" config show >/dev/null 2>&1; then
-    cargo run --bin cdk-mintd -- --work-dir "\$CDK_MINTD_WORK_DIR" config init --new-mint --file "\$CDK_MINTD_WORK_DIR/config.toml"
-fi
-
-exec cargo run --bin cdk-mintd -- --work-dir "\$CDK_MINTD_WORK_DIR"
-EOF
-
-cat > "$CDK_ITESTS_DIR/start_ldk_node_mint.sh" << EOF
+    cat > "$CDK_ITESTS_DIR/start_ldk_node_mint.sh" << EOF
 #!/usr/bin/env bash
 set -e
 
 cd "$PROJECT_ROOT"
 export CDK_MINTD_WORK_DIR="$CDK_ITESTS_DIR/ldk_node_mint"
-export CDK_MINTD_MNEMONIC="abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+export CDK_MINTD_MNEMONIC="$CDK_REGTEST_LDK_MNEMONIC"
 export RUST_BACKTRACE=1
-export CDK_MINTD_DATABASE="$CDK_MINTD_DATABASE"
-export CDK_REGTEST_BITCOIND_RPC_PASSWORD="testpass"
+export CDK_MINTD_DATABASE="$CDK_REGTEST_DB"
+export CDK_MINTD_DATABASE_URL="$CDK_REGTEST_LDK_POSTGRES_URL"
+export CDK_REGTEST_BITCOIND_RPC_PASSWORD="$CDK_REGTEST_BITCOIND_RPC_PASSWORD"
 
-echo "Starting LDK Node Mint on port 8089..."
+echo "Starting LDK Node Mint on $CDK_REGTEST_HOST:$CDK_REGTEST_LDK_MINT_PORT..."
 echo "Project root: $PROJECT_ROOT"
 echo "Working directory: \$CDK_MINTD_WORK_DIR"
-echo "Bitcoin RPC: 127.0.0.1:18443 (testuser/testpass)"
-echo "LDK Node listen: 127.0.0.1:8090"
+echo "Bitcoin RPC: $CDK_REGTEST_BITCOIND_RPC_HOST:$CDK_REGTEST_BITCOIND_RPC_PORT"
+echo "LDK Node listen: 127.0.0.1:$CDK_REGTEST_LDK_NODE_PORT"
 echo "Storage directory: $CDK_ITESTS_DIR/ldk_mint"
 echo "Database type: \$CDK_MINTD_DATABASE"
 echo "---"
@@ -384,11 +470,11 @@ fi
 
 exec cargo run --bin cdk-mintd --features ldk-node -- --work-dir "\$CDK_MINTD_WORK_DIR"
 EOF
+    chmod +x "$CDK_ITESTS_DIR/start_ldk_node_mint.sh"
+fi
 
-# Make scripts executable
-chmod +x "$CDK_ITESTS_DIR/start_cln_mint.sh"
-chmod +x "$CDK_ITESTS_DIR/start_lnd_mint.sh"
-chmod +x "$CDK_ITESTS_DIR/start_ldk_node_mint.sh"
+# Create state file for other terminal sessions
+regtest_write_state_file "$CDK_REGTEST_ENV_STATE_FILE"
 
 echo
 echo "=============================================="
@@ -396,69 +482,108 @@ echo "🎉 CDK Regtest Environment is Ready!"
 echo "=============================================="
 echo
 echo "Network Information:"
-echo "  • Bitcoin RPC: 127.0.0.1:18443 (user: testuser, pass: testpass)"
-echo "  • CLN Node 1: $CDK_ITESTS_DIR/cln/one/regtest/lightning-rpc"
-echo "  • CLN Node 2: $CDK_ITESTS_DIR/cln/two/regtest/lightning-rpc"
-echo "  • LND Node 1: https://localhost:10009"
-echo "  • LND Node 2: https://localhost:10010"
+echo "  • Bitcoin RPC: $CDK_REGTEST_BITCOIND_RPC_HOST:$CDK_REGTEST_BITCOIND_RPC_PORT (user: $CDK_REGTEST_BITCOIND_RPC_USER)"
+if [ "$CDK_REGTEST_SKIP_LN" != "true" ]; then
+    echo "  • CLN Node 1:  $CDK_ITESTS_DIR/cln/one/regtest/lightning-rpc"
+    echo "  • CLN Node 2:  $CDK_ITESTS_DIR/cln/two/regtest/lightning-rpc"
+    echo "  • LND Node 1:  https://localhost:$CDK_REGTEST_LND1_RPC_PORT"
+    echo "  • LND Node 2:  https://localhost:$CDK_REGTEST_LND2_RPC_PORT"
+fi
 echo
-echo "CDK Mints (will be managed by mprocs):"
-echo "  • CLN Mint:       $CDK_TEST_MINT_URL"
-echo "  • LND Mint:       $CDK_TEST_MINT_URL_2"
-echo "  • LDK Node Mint:  $CDK_TEST_MINT_URL_3"
+echo "CDK Mints:"
+[ -n "$CDK_TEST_MINT_URL" ] && echo "  • CLN Mint:       $CDK_TEST_MINT_URL"
+[ -n "$CDK_TEST_MINT_URL_2" ] && echo "  • LND Mint:       $CDK_TEST_MINT_URL_2"
+[ -n "$CDK_TEST_MINT_URL_3" ] && echo "  • LDK Node Mint:  $CDK_TEST_MINT_URL_3"
+if [ "$CDK_REGTEST_MINTS" = "none" ]; then
+    echo "  • (none — Bitcoin/LN only)"
+fi
 echo
 echo "Files and Directories:"
-echo "  • Working Directory:  $CDK_ITESTS_DIR"
-echo "  • Start Scripts:      $CDK_ITESTS_DIR/start_{cln,lnd,ldk_node}_mint.sh"
-echo
-echo "Environment Variables (available in other terminals):"
-echo "  • CDK_TEST_MINT_URL=\"$CDK_TEST_MINT_URL\""
-echo "  • CDK_TEST_MINT_URL_2=\"$CDK_TEST_MINT_URL_2\""
-echo "  • CDK_TEST_MINT_URL_3=\"$CDK_TEST_MINT_URL_3\""
-echo "  • CDK_ITESTS_DIR=\"$CDK_ITESTS_DIR\""
-echo
-echo "Starting mprocs with direct process management..."
-echo
-echo "In mprocs you can:"
-echo "  • 's' to start a process"
-echo "  • 'k' to kill a process"
-echo "  • 'r' to restart a process"
-echo "  • 'Enter' to focus on a process"
-echo "  • 'q' to quit and stop the environment"
+echo "  • Working Directory:  $CDK_ITESTS_DIR (keep on exit: $CDK_REGTEST_KEEP_DATA)"
+echo "  • State File:         $CDK_REGTEST_ENV_STATE_FILE"
 echo "=============================================="
+
+# Headless mode: start enabled mints in background and wait for Ctrl+C
+if [ "$CDK_REGTEST_HEADLESS" = "true" ]; then
+    if regtest_mint_enabled cln; then
+        "$CDK_ITESTS_DIR/start_cln_mint.sh" > "$CDK_ITESTS_DIR/cln_mint/mintd.log" 2>&1 &
+        CDK_MINTD_PID=$!
+    fi
+    if regtest_mint_enabled lnd; then
+        "$CDK_ITESTS_DIR/start_lnd_mint.sh" > "$CDK_ITESTS_DIR/lnd_mint/mintd.log" 2>&1 &
+        CDK_MINTD_LND_PID=$!
+    fi
+    if regtest_mint_enabled ldk; then
+        "$CDK_ITESTS_DIR/start_ldk_node_mint.sh" > "$CDK_ITESTS_DIR/ldk_node_mint/mintd.log" 2>&1 &
+        CDK_MINTD_LDK_PID=$!
+    fi
+
+    regtest_write_state_file "$CDK_REGTEST_ENV_STATE_FILE"
+
+    if [ -n "$CDK_TEST_MINT_URL" ]; then
+        wait_for_endpoint "$CDK_TEST_MINT_URL/v1/info" 60 "$CDK_MINTD_PID"
+    fi
+    if [ -n "$CDK_TEST_MINT_URL_2" ]; then
+        wait_for_endpoint "$CDK_TEST_MINT_URL_2/v1/info" 60 "$CDK_MINTD_LND_PID"
+    fi
+    if [ -n "$CDK_TEST_MINT_URL_3" ]; then
+        wait_for_endpoint "$CDK_TEST_MINT_URL_3/v1/info" 90 "$CDK_MINTD_LDK_PID"
+    fi
+
+    echo
+    echo "Headless regtest running. Press Ctrl+C to stop."
+    wait "$CDK_REGTEST_PID"
+    exit 0
+fi
 
 # Wait a moment for everything to settle
 sleep 2
 
 # Create mprocs configuration with direct process management
 MPROCS_CONFIG="$CDK_ITESTS_DIR/mprocs.yaml"
-cat > "$MPROCS_CONFIG" << EOF
-procs:
+{
+    echo "procs:"
+    if regtest_mint_enabled cln; then
+        cat << EOF
   cln-mint:
     shell: "$CDK_ITESTS_DIR/start_cln_mint.sh"
     autostart: true
     env:
       CDK_ITESTS_DIR: "$CDK_ITESTS_DIR"
-      CDK_MINTD_DATABASE: "$CDK_MINTD_DATABASE"
+      CDK_MINTD_DATABASE: "$CDK_REGTEST_DB"
 
+EOF
+    fi
+    if regtest_mint_enabled lnd; then
+        cat << EOF
   lnd-mint:
     shell: "$CDK_ITESTS_DIR/start_lnd_mint.sh"
     autostart: true
     env:
       CDK_ITESTS_DIR: "$CDK_ITESTS_DIR"
-      CDK_MINTD_DATABASE: "$CDK_MINTD_DATABASE"
+      CDK_MINTD_DATABASE: "$CDK_REGTEST_DB"
 
+EOF
+    fi
+    if regtest_mint_enabled ldk; then
+        cat << EOF
   ldk-node-mint:
     shell: "$CDK_ITESTS_DIR/start_ldk_node_mint.sh"
     autostart: true
     env:
       CDK_ITESTS_DIR: "$CDK_ITESTS_DIR"
-      CDK_MINTD_DATABASE: "$CDK_MINTD_DATABASE"
+      CDK_MINTD_DATABASE: "$CDK_REGTEST_DB"
 
+EOF
+    fi
+    cat << EOF
   bitcoind:
     shell: "while [ ! -f $CDK_ITESTS_DIR/bitcoin/regtest/debug.log ]; do sleep 1; done && tail -f $CDK_ITESTS_DIR/bitcoin/regtest/debug.log"
     autostart: true
 
+EOF
+    if [ "$CDK_REGTEST_SKIP_LN" != "true" ]; then
+        cat << EOF
   cln-one:
     shell: "while [ ! -f $CDK_ITESTS_DIR/cln/one/debug.log ]; do sleep 1; done && tail -f $CDK_ITESTS_DIR/cln/one/debug.log"
     autostart: true
@@ -475,10 +600,17 @@ procs:
     shell: "while [ ! -f $CDK_ITESTS_DIR/lnd/two/logs/bitcoin/regtest/lnd.log ]; do sleep 1; done && tail -f $CDK_ITESTS_DIR/lnd/two/logs/bitcoin/regtest/lnd.log"
     autostart: true
 
+EOF
+        if regtest_mint_enabled ldk; then
+            cat << EOF
   ldk-node:
     shell: "while [ ! -f $CDK_ITESTS_DIR/ldk_mint/ldk_node.log ]; do sleep 1; done && $PROJECT_ROOT/misc/scripts/filtered_ldk_node_log.sh $CDK_ITESTS_DIR/ldk_mint/ldk_node.log"
     autostart: true
 
+EOF
+        fi
+    fi
+    cat << 'EOF'
 settings:
   mouse_scroll_speed: 3
   proc_list_width: 20
@@ -490,8 +622,8 @@ settings:
     focus_process: 'Enter'
     show_keymap: '?'
 EOF
+} > "$MPROCS_CONFIG"
 
-# Start mprocs with direct process management
 echo "Starting mprocs..."
 cd "$CDK_ITESTS_DIR"
 mprocs --config "$MPROCS_CONFIG"

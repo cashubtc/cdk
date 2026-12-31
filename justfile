@@ -735,10 +735,17 @@ fake-auth-mint-itest db openid_discovery:
   bash ./misc/fake_auth_itests.sh "{{db}}" "{{openid_discovery}}"
 
 # Start interactive regtest environment (Bitcoin + 4 LN nodes + 3 CDK mints)
-regtest db="sqlite" host="127.0.0.1":
+# Supports CLI flags (--help), env vars (CDK_REGTEST_*), .env.regtest, and positional [db] [host]
+regtest *ARGS:
   #!/usr/bin/env bash
   set -euo pipefail
-  bash ./misc/interactive_regtest_mprocs.sh {{db}} "{{host}}"
+  bash ./misc/interactive_regtest_mprocs.sh "$@"
+
+# Interactive wizard to create or update .env.regtest
+regtest-setup *ARGS:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  bash ./misc/regtest_setup.sh "$@"
 
 # Lightning Network Commands (require regtest environment to be running)
 

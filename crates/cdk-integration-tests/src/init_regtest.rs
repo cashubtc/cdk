@@ -38,6 +38,74 @@ pub const LND_TWO_RPC_ADDR: &str = "localhost:10010";
 pub const CLN_ADDR: &str = "127.0.0.1:19846";
 pub const CLN_TWO_ADDR: &str = "127.0.0.1:19847";
 
+/// Network configuration for Bitcoin Core and Lightning nodes in regtest
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegtestNetworkConfig {
+    /// Bitcoin Core RPC host (e.g. `127.0.0.1`)
+    pub bitcoind_rpc_host: String,
+    /// Bitcoin Core RPC port (e.g. `18443`)
+    pub bitcoind_rpc_port: u16,
+    /// Bitcoin Core RPC username
+    pub bitcoind_rpc_user: String,
+    /// Bitcoin Core RPC password
+    pub bitcoind_rpc_password: String,
+    /// Bitcoin Core ZMQ rawblock port
+    pub zmq_raw_block_port: u16,
+    /// Bitcoin Core ZMQ rawtx port
+    pub zmq_raw_tx_port: u16,
+    /// Number of initial regtest blocks to ensure exist
+    pub initial_blocks: u64,
+    /// CLN node 1 P2P port
+    pub cln1_port: u16,
+    /// CLN node 2 P2P port
+    pub cln2_port: u16,
+    /// LND node 1 P2P port
+    pub lnd1_port: u16,
+    /// LND node 1 gRPC port
+    pub lnd1_rpc_port: u16,
+    /// LND node 2 P2P port
+    pub lnd2_port: u16,
+    /// LND node 2 gRPC port
+    pub lnd2_rpc_port: u16,
+}
+
+impl Default for RegtestNetworkConfig {
+    fn default() -> Self {
+        Self {
+            bitcoind_rpc_host: "127.0.0.1".to_string(),
+            bitcoind_rpc_port: 18443,
+            bitcoind_rpc_user: BITCOIN_RPC_USER.to_string(),
+            bitcoind_rpc_password: BITCOIN_RPC_PASS.to_string(),
+            zmq_raw_block_port: 28332,
+            zmq_raw_tx_port: 28333,
+            initial_blocks: 200,
+            cln1_port: 19846,
+            cln2_port: 19847,
+            lnd1_port: 18449,
+            lnd1_rpc_port: 10009,
+            lnd2_port: 18410,
+            lnd2_rpc_port: 10010,
+        }
+    }
+}
+
+impl RegtestNetworkConfig {
+    /// Full Bitcoin Core RPC address (`host:port`)
+    pub fn bitcoind_rpc_addr(&self) -> String {
+        format!("{}:{}", self.bitcoind_rpc_host, self.bitcoind_rpc_port)
+    }
+
+    /// ZMQ rawblock endpoint URI
+    pub fn zmq_raw_block_uri(&self) -> String {
+        format!("tcp://127.0.0.1:{}", self.zmq_raw_block_port)
+    }
+
+    /// ZMQ rawtx endpoint URI
+    pub fn zmq_raw_tx_uri(&self) -> String {
+        format!("tcp://127.0.0.1:{}", self.zmq_raw_tx_port)
+    }
+}
+
 /// Configuration for regtest environment
 pub struct RegtestConfig {
     pub mint_addr: String,
@@ -381,15 +449,56 @@ pub async fn start_regtest_end(
     ldk_node: Option<Arc<Node>>,
     skip_ln: bool,
 ) -> anyhow::Result<()> {
-    let mut bitcoind = init_bitcoind(work_dir);
+    start_regtest_end_with_config(
+        work_dir,
+        &RegtestNetworkConfig::default(),
+        sender,
+        notify,
+        ldk_node,
+        skip_ln,
+    )
+    .await
+}
+
+/// Start regtest Bitcoin and Lightning network with explicit network configuration
+pub async fn start_regtest_end_with_config(
+    work_dir: &Path,
+    config: &RegtestNetworkConfig,
+    sender: Sender<()>,
+    notify: Arc<Notify>,
+    ldk_node: Option<Arc<Node>>,
+    skip_ln: bool,
+) -> anyhow::Result<()> {
+    let bitcoind_rpc_addr = config.bitcoind_rpc_addr();
+    let zmq_raw_block = config.zmq_raw_block_uri();
+    let zmq_raw_tx = config.zmq_raw_tx_uri();
+
+    let mut bitcoind = Bitcoind::new(
+        get_bitcoin_dir(work_dir),
+        PathBuf::from(&bitcoind_rpc_addr),
+        config.bitcoind_rpc_user.clone(),
+        config.bitcoind_rpc_password.clone(),
+        zmq_raw_block.clone(),
+        zmq_raw_tx.clone(),
+    );
     bitcoind.start_bitcoind()?;
 
-    let bitcoin_client = init_bitcoin_client()?;
+    let bitcoin_client = BitcoinClient::new(
+        "wallet".to_string(),
+        PathBuf::from(&bitcoind_rpc_addr),
+        None,
+        Some(config.bitcoind_rpc_user.clone()),
+        Some(config.bitcoind_rpc_password.clone()),
+    )?;
     bitcoin_client.create_wallet().ok();
     bitcoin_client.load_wallet()?;
 
-    let new_add = bitcoin_client.get_new_address()?;
-    bitcoin_client.generate_blocks(&new_add, 200)?;
+    let current_blocks = bitcoin_client.get_block_count().unwrap_or(0);
+    let blocks_to_mine = config.initial_blocks.saturating_sub(current_blocks);
+    if blocks_to_mine > 0 {
+        let new_add = bitcoin_client.get_new_address()?;
+        bitcoin_client.generate_blocks(&new_add, blocks_to_mine)?;
+    }
 
     if skip_ln {
         // Send notification that regtest set up is complete
@@ -404,10 +513,11 @@ pub async fn start_regtest_end(
     let mut clnd = Clnd::new(
         get_bitcoin_dir(work_dir),
         cln_one_dir.clone(),
-        CLN_ADDR.into(),
-        BITCOIN_RPC_USER.to_string(),
-        BITCOIN_RPC_PASS.to_string(),
-    );
+        format!("127.0.0.1:{}", config.cln1_port).into(),
+        config.bitcoind_rpc_user.clone(),
+        config.bitcoind_rpc_password.clone(),
+    )
+    .with_bitcoin_rpc(config.bitcoind_rpc_host.clone(), config.bitcoind_rpc_port);
     clnd.start_clnd()?;
 
     let cln_client = ClnClient::new(cln_one_dir.clone(), None).await?;
@@ -421,10 +531,11 @@ pub async fn start_regtest_end(
     let mut clnd_two = Clnd::new(
         get_bitcoin_dir(work_dir),
         cln_two_dir.clone(),
-        CLN_TWO_ADDR.into(),
-        BITCOIN_RPC_USER.to_string(),
-        BITCOIN_RPC_PASS.to_string(),
-    );
+        format!("127.0.0.1:{}", config.cln2_port).into(),
+        config.bitcoind_rpc_user.clone(),
+        config.bitcoind_rpc_password.clone(),
+    )
+    .with_bitcoin_rpc(config.bitcoind_rpc_host.clone(), config.bitcoind_rpc_port);
     clnd_two.start_clnd()?;
 
     let cln_two_client = ClnClient::new(cln_two_dir.clone(), None).await?;
@@ -436,12 +547,24 @@ pub async fn start_regtest_end(
     let lnd_dir = get_lnd_dir(work_dir, "one");
     println!("{}", lnd_dir.display());
 
-    let mut lnd = init_lnd(work_dir, lnd_dir.clone(), LND_ADDR, LND_RPC_ADDR).await;
+    let lnd_one_addr = format!("0.0.0.0:{}", config.lnd1_port);
+    let lnd_one_rpc_addr = format!("localhost:{}", config.lnd1_rpc_port);
+    let mut lnd = Lnd::new(
+        get_bitcoin_dir(work_dir),
+        lnd_dir.clone(),
+        PathBuf::from(&lnd_one_addr),
+        lnd_one_rpc_addr.clone(),
+        config.bitcoind_rpc_user.clone(),
+        config.bitcoind_rpc_password.clone(),
+        zmq_raw_block.clone(),
+        zmq_raw_tx.clone(),
+    )
+    .with_bitcoin_rpc_host(bitcoind_rpc_addr.clone());
     lnd.start_lnd().unwrap();
     tracing::info!("Started lnd node");
 
     let lnd_client = LndClient::new(
-        format!("https://{LND_RPC_ADDR}"),
+        format!("https://{lnd_one_rpc_addr}"),
         get_lnd_cert_file_path(&lnd_dir),
         get_lnd_macaroon_path(&lnd_dir),
     )
@@ -459,20 +582,25 @@ pub async fn start_regtest_end(
     fund_ln(&bitcoin_client, &lnd_client).await.unwrap();
 
     // create second lnd node
-    let work_dir = get_temp_dir();
-    let lnd_two_dir = get_lnd_dir(&work_dir, "two");
-    let mut lnd_two = init_lnd(
-        &work_dir,
+    let lnd_two_dir = get_lnd_dir(work_dir, "two");
+    let lnd_two_addr = format!("0.0.0.0:{}", config.lnd2_port);
+    let lnd_two_rpc_addr = format!("localhost:{}", config.lnd2_rpc_port);
+    let mut lnd_two = Lnd::new(
+        get_bitcoin_dir(work_dir),
         lnd_two_dir.clone(),
-        LND_TWO_ADDR,
-        LND_TWO_RPC_ADDR,
+        PathBuf::from(&lnd_two_addr),
+        lnd_two_rpc_addr.clone(),
+        config.bitcoind_rpc_user.clone(),
+        config.bitcoind_rpc_password.clone(),
+        zmq_raw_block,
+        zmq_raw_tx,
     )
-    .await;
+    .with_bitcoin_rpc_host(bitcoind_rpc_addr);
     lnd_two.start_lnd().unwrap();
     tracing::info!("Started second lnd node");
 
     let lnd_two_client = LndClient::new(
-        format!("https://{LND_TWO_RPC_ADDR}"),
+        format!("https://{lnd_two_rpc_addr}"),
         get_lnd_cert_file_path(&lnd_two_dir),
         get_lnd_macaroon_path(&lnd_two_dir),
     )

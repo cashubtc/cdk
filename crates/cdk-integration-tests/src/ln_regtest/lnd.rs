@@ -13,6 +13,7 @@ pub struct Lnd {
     data_dir: PathBuf,
     bitcoin_data_dir: PathBuf,
     rpc_listen: String,
+    bitcoin_rpc_host: String,
     bitcoin_rpc_user: String,
     bitcoin_rpc_password: String,
     child: Option<Child>,
@@ -38,12 +39,19 @@ impl Lnd {
             bitcoin_data_dir,
             addr,
             rpc_listen,
+            bitcoin_rpc_host: "127.0.0.1:18443".to_string(),
             bitcoin_rpc_user,
             bitcoin_rpc_password,
             child: None,
             zmq_raw_block,
             zmq_raw_tx,
         }
+    }
+
+    /// Override Bitcoin Core RPC host:port
+    pub fn with_bitcoin_rpc_host(mut self, host: String) -> Self {
+        self.bitcoin_rpc_host = host;
+        self
     }
 
     /// Start lnd
@@ -62,6 +70,7 @@ impl Lnd {
             "--bitcoind.dir={}",
             self.bitcoin_data_dir.to_string_lossy()
         ));
+        cmd.arg(format!("--bitcoind.rpchost={}", self.bitcoin_rpc_host));
         cmd.arg(format!("--bitcoind.rpcuser={}", self.bitcoin_rpc_user));
         cmd.arg(format!("--bitcoind.rpcpass={}", self.bitcoin_rpc_password));
         cmd.arg(format!("--rpclisten={}", self.rpc_listen));
