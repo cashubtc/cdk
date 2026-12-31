@@ -88,8 +88,6 @@ impl CdkBdk {
                 conflicting_txid = %conflicting_txid,
                 "{context}: deferring batch with cached confirmed conflict to post-sync reconciliation"
             );
-            drop(batch_guard);
-            self.release_batch_lifecycle_lock_entry(batch_id).await;
             return;
         }
 
@@ -115,7 +113,6 @@ impl CdkBdk {
                 );
             }
         }
-        self.release_batch_lifecycle_lock_entry(batch_id).await;
     }
 
     fn log_batch_recovery_invariants(

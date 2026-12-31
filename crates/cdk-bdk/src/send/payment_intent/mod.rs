@@ -128,38 +128,29 @@ impl SendIntent<Pending> {
         storage: &BdkStorage,
         reason: String,
     ) -> Result<SendIntent<Failed>, Error> {
-        fail_intent(self, storage, None, reason).await
-    }
-}
+        let failed_at = crate::util::unix_now();
+        let transitioned = storage
+            .fail_send_intent(&self.intent_id, reason, failed_at)
+            .await?;
+        if !transitioned {
+            return Err(Error::Wallet(format!(
+                "send intent {} is no longer in an eligible state to fail",
+                self.intent_id
+            )));
+        }
 
-async fn fail_intent<S>(
-    intent: SendIntent<S>,
-    storage: &BdkStorage,
-    expected_batch_id: Option<Uuid>,
-    reason: String,
-) -> Result<SendIntent<Failed>, Error> {
-    let failed_at = crate::util::unix_now();
-    let transitioned = storage
-        .fail_send_intent(&intent.intent_id, expected_batch_id, reason, failed_at)
-        .await?;
-    if !transitioned {
-        return Err(Error::Wallet(format!(
-            "send intent {} is no longer in an eligible state to fail",
-            intent.intent_id
-        )));
+        Ok(SendIntent {
+            intent_id: self.intent_id,
+            quote_id: self.quote_id,
+            address: self.address,
+            amount: self.amount,
+            max_fee_amount: self.max_fee_amount,
+            tier: self.tier,
+            metadata: self.metadata,
+            created_at: self.created_at,
+            state: Failed,
+        })
     }
-
-    Ok(SendIntent {
-        intent_id: intent.intent_id,
-        quote_id: intent.quote_id,
-        address: intent.address,
-        amount: intent.amount,
-        max_fee_amount: intent.max_fee_amount,
-        tier: intent.tier,
-        metadata: intent.metadata,
-        created_at: intent.created_at,
-        state: Failed,
-    })
 }
 
 impl SendIntent<Batched> {

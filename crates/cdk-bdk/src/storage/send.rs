@@ -468,19 +468,14 @@ impl BdkStorage {
         Ok(true)
     }
 
-    /// Atomically transition an eligible send intent to `Failed`, remove any
-    /// active send outpoint index entry, and write a [`FailedSendAttemptRecord`]
-    /// in a single KV transaction.
+    /// Atomically transition a `Pending` send intent to `Failed` and write a
+    /// [`FailedSendAttemptRecord`] in a single KV transaction.
     ///
-    /// When `expected_batch_id` is `Some(batch_id)`, the transition succeeds
-    /// only if the stored intent is `Batched` or `AwaitingConfirmation` for
-    /// that batch. When `None`, the transition succeeds only if the stored
-    /// intent is `Pending`. Returns `Ok(false)` without mutating storage if the
-    /// intent is not in an eligible state.
+    /// Returns `Ok(false)` without mutating storage if the intent is no longer
+    /// `Pending`.
     pub async fn fail_send_intent(
         &self,
         intent_id: &Uuid,
-        expected_batch_id: Option<Uuid>,
         reason: String,
         failed_at: u64,
     ) -> Result<bool, Error> {
@@ -490,15 +485,7 @@ impl BdkStorage {
             .await
             .map_err(Error::from)?;
 
-        match fail_intent_in_tx(
-            tx.as_mut(),
-            *intent_id,
-            expected_batch_id,
-            &reason,
-            failed_at,
-        )
-        .await?
-        {
+        match fail_intent_in_tx(tx.as_mut(), *intent_id, None, &reason, failed_at).await? {
             FailIntentInTxOutcome::Missing => {
                 tx.rollback().await.map_err(Error::from)?;
                 Err(Error::SendIntentNotFound(*intent_id))

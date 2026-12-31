@@ -423,7 +423,7 @@ impl CdkBdk {
                     let quote_id_str = intent.quote_id.clone();
                     match self
                         .storage
-                        .fail_send_intent(&intent_id, None, reason.clone(), now)
+                        .fail_send_intent(&intent_id, reason.clone(), now)
                         .await
                     {
                         Ok(true) => {
@@ -701,8 +701,6 @@ impl CdkBdk {
                     batch_id,
                     e
                 );
-                drop(batch_guard);
-                self.release_batch_lifecycle_lock_entry(batch_id).await;
                 // The Signed batch is already durable. Recovery will promote
                 // it to Broadcast and retry the network send.
                 return Err(e);
@@ -712,43 +710,32 @@ impl CdkBdk {
         // 6. Transition intents to AwaitingConfirmation before network send.
         //    Pair each intent with its assignment via intent_id rather than
         //    positional index, so any future reordering of either list is safe.
-        let assignment_by_intent: std::collections::HashMap<Uuid, &BatchOutputAssignment> =
+        let assignment_by_intent: HashMap<Uuid, &BatchOutputAssignment> =
             assignments.iter().map(|a| (a.intent_id, a)).collect();
         let txid_string = txid.to_string();
 
         for intent in broadcast_result.intents {
-            let assignment = match assignment_by_intent.get(&intent.intent_id) {
-                Some(assignment) => assignment,
-                None => {
-                    drop(batch_guard);
-                    self.release_batch_lifecycle_lock_entry(batch_id).await;
-                    return Err(Error::BatchAssignmentMissing {
-                        batch_id,
-                        intent_id: intent.intent_id,
-                    });
+            let assignment = assignment_by_intent.get(&intent.intent_id).ok_or_else(|| {
+                Error::BatchAssignmentMissing {
+                    batch_id,
+                    intent_id: intent.intent_id,
                 }
-            };
+            })?;
             let outpoint = OutPoint::new(txid, assignment.vout).to_string();
-            if let Err(err) = intent
+            intent
                 .mark_broadcast(
                     &self.storage,
                     txid_string.clone(),
                     outpoint,
                     assignment.fee_contribution_sat,
                 )
-                .await
-            {
-                drop(batch_guard);
-                self.release_batch_lifecycle_lock_entry(batch_id).await;
-                return Err(err);
-            }
+                .await?;
         }
 
         // 7. Broadcast (transfers `batch_guard` into the transport / blocking worker)
         let send_result = self
             .broadcast_transaction_with_guard(tx.clone(), batch_guard)
             .await;
-        self.release_batch_lifecycle_lock_entry(batch_id).await;
 
         match send_result {
             Ok(BroadcastOutcome::Accepted) => {}
@@ -822,11 +809,10 @@ impl CdkBdk {
         self.cleanup_completed_batches().await
     }
 
-    pub(crate) fn find_confirmed_conflict_with_min_confs(
-        &self,
+    fn find_confirmed_conflict_in_spends(
         wallet: &Wallet,
         tx: &Transaction,
-        min_confs: u32,
+        confirmed_spends: &HashMap<OutPoint, Txid>,
     ) -> Option<Txid> {
         if tx.input.is_empty() {
             return None;
@@ -876,56 +862,33 @@ impl CdkBdk {
             }
         }
 
-        let tip = wallet.latest_checkpoint().block_id();
-        let tip_height = tip.height;
-        let required_confs = min_confs.max(1);
-
-        // Iterate `tx_graph().list_canonical_txs(...)` rather than
-        // `wallet.transactions()` so confirmed replacement transactions without
-        // wallet-owned inputs or outputs (stored by BDK's Bitcoin Core block
-        // apply because they conflicted with an indexed wallet transaction) are
-        // still detected.
-        for candidate in wallet.tx_graph().list_canonical_txs(
-            wallet.local_chain(),
-            tip,
-            bdk_wallet::chain::CanonicalizationParams::default(),
-        ) {
-            if visited.contains(&candidate.tx_node.txid) {
-                continue;
-            }
-
-            let ChainPosition::Confirmed { anchor, .. } = candidate.chain_position else {
-                continue;
-            };
-
-            if tip_height < anchor.block_id.height
-                || tip_height - anchor.block_id.height + 1 < required_confs
-            {
-                continue;
-            }
-
-            if candidate
-                .tx_node
-                .tx
-                .input
-                .iter()
-                .any(|input| ancestor_outpoints.contains(&input.previous_output))
-            {
-                return Some(candidate.tx_node.txid);
+        for outpoint in &ancestor_outpoints {
+            if let Some(&spender_txid) = confirmed_spends.get(outpoint) {
+                if !visited.contains(&spender_txid) {
+                    return Some(spender_txid);
+                }
             }
         }
 
         None
     }
 
-    /// Detect a confirmed conflicting spend meeting the terminal failure
-    /// confirmation threshold (`num_confs.max(1)`).
-    pub(crate) fn find_confirmed_conflict(
+    pub(crate) fn find_confirmed_conflict_with_min_confs(
         &self,
         wallet: &Wallet,
         tx: &Transaction,
+        min_confs: u32,
     ) -> Option<Txid> {
-        self.find_confirmed_conflict_with_min_confs(wallet, tx, self.num_confs.max(1))
+        if tx.input.is_empty()
+            || wallet
+                .get_tx(tx.compute_txid())
+                .is_some_and(|wallet_tx| wallet_tx.chain_position.is_confirmed())
+        {
+            return None;
+        }
+
+        let confirmed_spends = confirmed_canonical_spends(wallet, min_confs);
+        Self::find_confirmed_conflict_in_spends(wallet, tx, &confirmed_spends)
     }
 
     /// Detect any confirmed conflicting spend (1+ confirmations), used during
@@ -1018,10 +981,6 @@ impl CdkBdk {
 
         self.rebroadcast_after.lock().await.remove(&batch_id);
 
-        drop(_batch_guard);
-        drop(batch_lock);
-        self.release_batch_lifecycle_lock_entry(batch_id).await;
-
         Ok(())
     }
 
@@ -1032,42 +991,53 @@ impl CdkBdk {
     pub(crate) async fn reconcile_conflicted_batches(&self) -> Result<(), Error> {
         let batches = self.storage.get_all_send_batches().await?;
 
-        let conflicted: Vec<(Uuid, Txid, Txid, Vec<BatchOutputAssignment>)> =
-            {
-                let wallet_with_db = self.wallet_with_db.lock().await;
-                batches
+        let broadcast_batches: Vec<(Uuid, Transaction, Vec<BatchOutputAssignment>)> = batches
+            .into_iter()
+            .filter_map(|rec| {
+                let SendBatchState::Broadcast {
+                    txid,
+                    tx_bytes,
+                    assignments,
+                    ..
+                } = rec.state
+                else {
+                    return None;
+                };
+
+                match bdk_wallet::bitcoin::consensus::deserialize::<Transaction>(&tx_bytes) {
+                    Ok(tx) => Some((rec.batch_id, tx, assignments)),
+                    Err(err) => {
+                        tracing::warn!(
+                            batch_id = %rec.batch_id,
+                            txid = %txid,
+                            "Skipping conflict check: failed to deserialize persisted tx: {err}"
+                        );
+                        None
+                    }
+                }
+            })
+            .collect();
+
+        if broadcast_batches.is_empty() {
+            return Ok(());
+        }
+
+        let conflicted: Vec<(Uuid, Txid, Txid, Vec<BatchOutputAssignment>)> = {
+            let wallet_with_db = self.wallet_with_db.lock().await;
+            let confirmed_spends =
+                confirmed_canonical_spends(&wallet_with_db.wallet, self.num_confs.max(1));
+            broadcast_batches
                 .into_iter()
-                .filter_map(|rec| {
-                    let SendBatchState::Broadcast {
-                        txid,
-                        tx_bytes,
-                        assignments,
-                        ..
-                    } = rec.state
-                    else {
-                        return None;
-                    };
-
-                    let tx = match bdk_wallet::bitcoin::consensus::deserialize::<Transaction>(
-                        &tx_bytes,
-                    ) {
-                        Ok(tx) => tx,
-                        Err(err) => {
-                            tracing::warn!(
-                                batch_id = %rec.batch_id,
-                                txid = %txid,
-                                "Skipping conflict check: failed to deserialize persisted tx: {err}"
-                            );
-                            return None;
-                        }
-                    };
-
-                    let conflicting_txid =
-                        self.find_confirmed_conflict(&wallet_with_db.wallet, &tx)?;
-                    Some((rec.batch_id, tx.compute_txid(), conflicting_txid, assignments))
+                .filter_map(|(batch_id, tx, assignments)| {
+                    let conflicting_txid = Self::find_confirmed_conflict_in_spends(
+                        &wallet_with_db.wallet,
+                        &tx,
+                        &confirmed_spends,
+                    )?;
+                    Some((batch_id, tx.compute_txid(), conflicting_txid, assignments))
                 })
                 .collect()
-            };
+        };
 
         let mut first_err = None;
         for (batch_id, txid, conflicting_txid, assignments) in conflicted {
@@ -1116,10 +1086,9 @@ impl CdkBdk {
                 tracing::info!("Cleaning up completed batch {}", batch.batch_id);
                 self.storage.delete_send_batch(&batch.batch_id).await?;
                 self.rebroadcast_after.lock().await.remove(&batch.batch_id);
-                self.release_batch_lifecycle_lock_entry(batch.batch_id)
-                    .await;
             }
         }
+        self.prune_batch_lifecycle_locks().await;
         Ok(())
     }
 
@@ -1672,6 +1641,41 @@ impl CdkBdk {
         let batches = self.storage.get_all_send_batches().await?;
         collect_reserved_batch_inputs(&batches)
     }
+}
+
+fn confirmed_canonical_spends(wallet: &Wallet, min_confs: u32) -> HashMap<OutPoint, Txid> {
+    let tip = wallet.latest_checkpoint().block_id();
+    let tip_height = tip.height;
+    let required_confs = min_confs.max(1);
+    let mut spends = HashMap::new();
+
+    // Iterate `tx_graph().list_canonical_txs(...)` rather than
+    // `wallet.transactions()` so confirmed replacement transactions without
+    // wallet-owned inputs or outputs (stored by BDK's Bitcoin Core block
+    // apply because they conflicted with an indexed wallet transaction) are
+    // still detected.
+    for candidate in wallet.tx_graph().list_canonical_txs(
+        wallet.local_chain(),
+        tip,
+        bdk_wallet::chain::CanonicalizationParams::default(),
+    ) {
+        let ChainPosition::Confirmed { anchor, .. } = candidate.chain_position else {
+            continue;
+        };
+
+        if tip_height < anchor.block_id.height
+            || tip_height - anchor.block_id.height + 1 < required_confs
+        {
+            continue;
+        }
+
+        let candidate_txid = candidate.tx_node.txid;
+        for input in &candidate.tx_node.tx.input {
+            spends.insert(input.previous_output, candidate_txid);
+        }
+    }
+
+    spends
 }
 
 fn collect_reserved_batch_inputs(batches: &[SendBatchRecord]) -> Result<HashSet<OutPoint>, Error> {
