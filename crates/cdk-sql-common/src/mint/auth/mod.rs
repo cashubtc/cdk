@@ -1,6 +1,6 @@
 //! SQL Mint Auth
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::str::FromStr;
 
@@ -53,6 +53,36 @@ where
 #[rustfmt::skip]
 mod migrations {
     include!(concat!(env!("OUT_DIR"), "/migrations_mint_auth.rs"));
+}
+
+/// Returns the raw `endpoint` keys stored in `protected_endpoints` whose
+/// deserialized and normalized [`ProtectedEndpoint`] matches any target.
+async fn matching_stored_endpoints<E>(
+    executor: &E,
+    targets: &HashSet<ProtectedEndpoint>,
+) -> Result<Vec<String>, database::Error>
+where
+    E: DatabaseExecutor,
+{
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let rows = query(r#"SELECT endpoint FROM protected_endpoints"#)?
+        .fetch_all(executor)
+        .await?;
+
+    let mut matched = Vec::new();
+    for row in rows {
+        let raw: String = column_as_string!(row.first().ok_or(Error::InvalidDbResponse)?);
+        if let Ok(parsed) = serde_json::from_str::<ProtectedEndpoint>(&raw) {
+            if targets.contains(&parsed.normalized()) {
+                matched.push(raw);
+            }
+        }
+    }
+
+    Ok(matched)
 }
 
 #[async_trait]
@@ -197,7 +227,36 @@ where
         &mut self,
         protected_endpoints: HashMap<ProtectedEndpoint, AuthRequired>,
     ) -> Result<(), database::Error> {
-        for (endpoint, auth) in protected_endpoints.iter() {
+        if protected_endpoints.is_empty() {
+            return Ok(());
+        }
+
+        let normalized_endpoints: HashMap<ProtectedEndpoint, AuthRequired> = protected_endpoints
+            .into_iter()
+            .map(|(endpoint, auth)| (endpoint.normalized(), auth))
+            .collect();
+        let targets: HashSet<ProtectedEndpoint> = normalized_endpoints.keys().cloned().collect();
+        let canonical_keys: HashSet<String> = targets
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<Result<_, _>>()?;
+
+        // Delete any pre-existing legacy mixed-case rows that normalize to an
+        // endpoint being updated so ON CONFLICT updates a single canonical row.
+        let legacy_rows: Vec<String> = matching_stored_endpoints(&self.inner, &targets)
+            .await?
+            .into_iter()
+            .filter(|raw| !canonical_keys.contains(raw))
+            .collect();
+
+        if !legacy_rows.is_empty() {
+            query(r#"DELETE FROM protected_endpoints WHERE endpoint IN (:endpoints)"#)?
+                .bind_vec("endpoints", legacy_rows)?
+                .execute(&self.inner)
+                .await?;
+        }
+
+        for (endpoint, auth) in normalized_endpoints.iter() {
             if let Err(err) = query(
                 r#"
                  INSERT INTO protected_endpoints
@@ -225,14 +284,22 @@ where
         &mut self,
         protected_endpoints: Vec<ProtectedEndpoint>,
     ) -> Result<(), database::Error> {
+        if protected_endpoints.is_empty() {
+            return Ok(());
+        }
+
+        let targets: HashSet<ProtectedEndpoint> = protected_endpoints
+            .into_iter()
+            .map(|endpoint| endpoint.normalized())
+            .collect();
+
+        let matched_rows = matching_stored_endpoints(&self.inner, &targets).await?;
+        if matched_rows.is_empty() {
+            return Ok(());
+        }
+
         query(r#"DELETE FROM protected_endpoints WHERE endpoint IN (:endpoints)"#)?
-            .bind_vec(
-                "endpoints",
-                protected_endpoints
-                    .iter()
-                    .map(serde_json::to_string)
-                    .collect::<Result<_, _>>()?,
-            )?
+            .bind_vec("endpoints", matched_rows)?
             .execute(&self.inner)
             .await?;
         Ok(())
@@ -301,7 +368,8 @@ where
         protected_endpoint: ProtectedEndpoint,
     ) -> Result<Option<AuthRequired>, Self::Err> {
         let conn = self.pool.acquire().await?;
-        Ok(
+        let protected_endpoint = protected_endpoint.normalized();
+        if let Some(auth) =
             query(r#"SELECT auth FROM protected_endpoints WHERE endpoint = :endpoint"#)?
                 .bind("endpoint", serde_json::to_string(&protected_endpoint)?)
                 .pluck(&conn)
@@ -313,8 +381,31 @@ where
                         serde_json::from_slice
                     ))
                 })
-                .transpose()?,
-        )
+                .transpose()?
+        {
+            return Ok(Some(auth));
+        }
+
+        // Fall back to scanning for legacy mixed-case rows stored by earlier versions.
+        for row in query(r#"SELECT endpoint, auth FROM protected_endpoints"#)?
+            .fetch_all(&conn)
+            .await?
+        {
+            let raw_endpoint: String =
+                column_as_string!(row.first().ok_or(Error::InvalidDbResponse)?);
+            if let Ok(stored_endpoint) = serde_json::from_str::<ProtectedEndpoint>(&raw_endpoint) {
+                if stored_endpoint.normalized() == protected_endpoint {
+                    let auth: AuthRequired = column_as_string!(
+                        row.get(1).ok_or(Error::InvalidDbResponse)?,
+                        serde_json::from_str,
+                        serde_json::from_slice
+                    );
+                    return Ok(Some(auth));
+                }
+            }
+        }
+
+        Ok(None)
     }
 
     async fn get_auth_for_endpoints(

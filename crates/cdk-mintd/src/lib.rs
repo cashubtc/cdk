@@ -2047,6 +2047,129 @@ async fn reconcile_canonical_configuration(
     Ok(())
 }
 
+/// Build the per-method protected endpoint rules derived from `[auth]` settings.
+fn build_payment_method_auth_endpoints(
+    auth_settings: &config::Auth,
+    custom_methods: &[String],
+) -> HashMap<ProtectedEndpoint, AuthRequired> {
+    let mut protected_endpoints = HashMap::new();
+
+    let to_auth_required = |auth_type: &AuthType| match auth_type {
+        AuthType::Clear => Some(AuthRequired::Clear),
+        AuthType::Blind => Some(AuthRequired::Blind),
+        AuthType::None => None,
+    };
+
+    let mint_quote_auth = to_auth_required(&auth_settings.get_mint_quote);
+    let check_mint_quote_auth = to_auth_required(&auth_settings.check_mint_quote);
+    let mint_auth = to_auth_required(&auth_settings.mint);
+    let melt_quote_auth = to_auth_required(&auth_settings.get_melt_quote);
+    let check_melt_quote_auth = to_auth_required(&auth_settings.check_melt_quote);
+    let melt_auth = to_auth_required(&auth_settings.melt);
+
+    for method_name in custom_methods {
+        let normalized_method = PaymentMethod::from(method_name.as_str()).to_string();
+        tracing::debug!(
+            "Adding auth endpoints for payment method: {}",
+            normalized_method
+        );
+
+        if let Some(auth) = mint_quote_auth {
+            protected_endpoints.insert(
+                ProtectedEndpoint::new(
+                    Method::Post,
+                    RoutePath::MintQuote(normalized_method.clone()),
+                ),
+                auth,
+            );
+        }
+        if let Some(auth) = check_mint_quote_auth {
+            protected_endpoints.insert(
+                ProtectedEndpoint::new(
+                    Method::Get,
+                    RoutePath::MintQuote(normalized_method.clone()),
+                ),
+                auth,
+            );
+        }
+        if let Some(auth) = mint_auth {
+            protected_endpoints.insert(
+                ProtectedEndpoint::new(Method::Post, RoutePath::Mint(normalized_method.clone())),
+                auth,
+            );
+        }
+        if let Some(auth) = melt_quote_auth {
+            protected_endpoints.insert(
+                ProtectedEndpoint::new(
+                    Method::Post,
+                    RoutePath::MeltQuote(normalized_method.clone()),
+                ),
+                auth,
+            );
+        }
+        if let Some(auth) = check_melt_quote_auth {
+            protected_endpoints.insert(
+                ProtectedEndpoint::new(
+                    Method::Get,
+                    RoutePath::MeltQuote(normalized_method.clone()),
+                ),
+                auth,
+            );
+        }
+        if let Some(auth) = melt_auth {
+            protected_endpoints.insert(
+                ProtectedEndpoint::new(Method::Post, RoutePath::Melt(normalized_method.clone())),
+                auth,
+            );
+        }
+    }
+
+    protected_endpoints
+}
+
+/// Replace stored per-method auth rules in `auth_db` with the rules for the
+/// currently configured payment methods.
+async fn sync_payment_method_auth_endpoints(
+    auth_settings: &config::Auth,
+    auth_db: &cdk_common::database::DynMintAuthDatabase,
+    custom_methods: &[String],
+) -> Result<()> {
+    let existing_endpoints = auth_db.get_auth_for_endpoints().await?;
+    let payment_method_endpoints_to_remove: Vec<ProtectedEndpoint> = existing_endpoints
+        .keys()
+        .filter(|endpoint| {
+            matches!(
+                endpoint.path,
+                RoutePath::MintQuote(_)
+                    | RoutePath::Mint(_)
+                    | RoutePath::MeltQuote(_)
+                    | RoutePath::Melt(_)
+            )
+        })
+        .cloned()
+        .collect();
+
+    if !payment_method_endpoints_to_remove.is_empty() {
+        tracing::debug!(
+            "Removing {} old payment method endpoints from database",
+            payment_method_endpoints_to_remove.len()
+        );
+        let mut tx = auth_db.begin_transaction().await?;
+        tx.remove_protected_endpoints(payment_method_endpoints_to_remove)
+            .await?;
+        tx.commit().await?;
+    }
+
+    let protected_endpoints = build_payment_method_auth_endpoints(auth_settings, custom_methods);
+    if !protected_endpoints.is_empty() {
+        let mut tx = auth_db.begin_transaction().await?;
+        tx.add_protected_endpoints(protected_endpoints).await?;
+        tx.commit().await?;
+    }
+
+    Ok(())
+}
+
 /// A mint daemon with every resource built and all database reconciliation
 /// completed, ready to start its services.
 struct PreparedMintd {
@@ -2178,7 +2301,14 @@ impl PreparedMintd {
         let nut05_methods = mint_info.nuts.nut05.supported_methods();
 
         // Get custom payment methods from payment processors
-        let mut custom_methods = mint.get_custom_payment_methods().await?;
+        let mut seen_methods = HashSet::new();
+        let mut custom_methods: Vec<String> = mint
+            .get_custom_payment_methods()
+            .await?
+            .into_iter()
+            .map(|method| PaymentMethod::from(method.as_str()).to_string())
+            .filter(|method| seen_methods.insert(method.clone()))
+            .collect();
 
         // Add bolt11 if it's supported by any payment processor
         let bolt11_method = PaymentMethod::Known(KnownMethod::Bolt11);
@@ -2194,20 +2324,14 @@ impl PreparedMintd {
         let onchain_supported =
             nut04_methods.contains(&&onchain_method) || nut05_methods.contains(&&onchain_method);
 
-        if bolt11_supported
-            && !custom_methods.contains(&PaymentMethod::Known(KnownMethod::Bolt11).to_string())
-        {
-            custom_methods.push(PaymentMethod::Known(KnownMethod::Bolt11).to_string());
+        if bolt11_supported && seen_methods.insert(bolt11_method.to_string()) {
+            custom_methods.push(bolt11_method.to_string());
         }
-        if bolt12_supported
-            && !custom_methods.contains(&PaymentMethod::Known(KnownMethod::Bolt12).to_string())
-        {
-            custom_methods.push(PaymentMethod::Known(KnownMethod::Bolt12).to_string());
+        if bolt12_supported && seen_methods.insert(bolt12_method.to_string()) {
+            custom_methods.push(bolt12_method.to_string());
         }
-        if onchain_supported
-            && !custom_methods.contains(&PaymentMethod::Known(KnownMethod::Onchain).to_string())
-        {
-            custom_methods.push(PaymentMethod::Known(KnownMethod::Onchain).to_string());
+        if onchain_supported && seen_methods.insert(onchain_method.to_string()) {
+            custom_methods.push(onchain_method.to_string());
         }
 
         tracing::info!("Payment methods: {:?}", custom_methods);
@@ -2215,152 +2339,7 @@ impl PreparedMintd {
         // Configure auth for custom payment methods if auth is enabled
         if let (Some(ref auth_settings), Some(auth_db)) = (&settings.auth, &auth_localstore) {
             if auth_settings.auth_enabled {
-                use std::collections::HashMap;
-
-                use cdk::nuts::nut21::{Method, ProtectedEndpoint, RoutePath};
-                use cdk::nuts::AuthRequired;
-
-                use crate::config::AuthType;
-
-                // First, remove all existing payment-method-related endpoints from the database
-                // to ensure old payment methods don't persist when configuration changes
-                let existing_endpoints = auth_db.get_auth_for_endpoints().await?;
-                let payment_method_endpoints_to_remove: Vec<ProtectedEndpoint> = existing_endpoints
-                    .keys()
-                    .filter(|endpoint| {
-                        matches!(
-                            endpoint.path,
-                            RoutePath::MintQuote(_)
-                                | RoutePath::Mint(_)
-                                | RoutePath::MeltQuote(_)
-                                | RoutePath::Melt(_)
-                        )
-                    })
-                    .cloned()
-                    .collect();
-
-                if !payment_method_endpoints_to_remove.is_empty() {
-                    tracing::debug!(
-                        "Removing {} old payment method endpoints from database",
-                        payment_method_endpoints_to_remove.len()
-                    );
-                    let mut tx = auth_db.begin_transaction().await?;
-                    tx.remove_protected_endpoints(payment_method_endpoints_to_remove)
-                        .await?;
-                    tx.commit().await?;
-                }
-
-                // Now add endpoints for current payment methods
-                if !custom_methods.is_empty() {
-                    let mut protected_endpoints = HashMap::new();
-
-                    for method_name in &custom_methods {
-                        tracing::debug!(
-                            "Adding auth endpoints for payment method: {}",
-                            method_name
-                        );
-
-                        // Determine auth type based on settings
-                        let mint_quote_auth = match auth_settings.get_mint_quote {
-                            AuthType::Clear => Some(AuthRequired::Clear),
-                            AuthType::Blind => Some(AuthRequired::Blind),
-                            AuthType::None => None,
-                        };
-
-                        let check_mint_quote_auth = match auth_settings.check_mint_quote {
-                            AuthType::Clear => Some(AuthRequired::Clear),
-                            AuthType::Blind => Some(AuthRequired::Blind),
-                            AuthType::None => None,
-                        };
-
-                        let mint_auth = match auth_settings.mint {
-                            AuthType::Clear => Some(AuthRequired::Clear),
-                            AuthType::Blind => Some(AuthRequired::Blind),
-                            AuthType::None => None,
-                        };
-
-                        let melt_quote_auth = match auth_settings.get_melt_quote {
-                            AuthType::Clear => Some(AuthRequired::Clear),
-                            AuthType::Blind => Some(AuthRequired::Blind),
-                            AuthType::None => None,
-                        };
-
-                        let check_melt_quote_auth = match auth_settings.check_melt_quote {
-                            AuthType::Clear => Some(AuthRequired::Clear),
-                            AuthType::Blind => Some(AuthRequired::Blind),
-                            AuthType::None => None,
-                        };
-
-                        let melt_auth = match auth_settings.melt {
-                            AuthType::Clear => Some(AuthRequired::Clear),
-                            AuthType::Blind => Some(AuthRequired::Blind),
-                            AuthType::None => None,
-                        };
-
-                        // Create endpoints for each payment method operation
-                        if let Some(auth) = mint_quote_auth {
-                            protected_endpoints.insert(
-                                ProtectedEndpoint::new(
-                                    Method::Post,
-                                    RoutePath::MintQuote(method_name.clone()),
-                                ),
-                                auth,
-                            );
-                        }
-                        if let Some(auth) = check_mint_quote_auth {
-                            protected_endpoints.insert(
-                                ProtectedEndpoint::new(
-                                    Method::Get,
-                                    RoutePath::MintQuote(method_name.clone()),
-                                ),
-                                auth,
-                            );
-                        }
-                        if let Some(auth) = mint_auth {
-                            protected_endpoints.insert(
-                                ProtectedEndpoint::new(
-                                    Method::Post,
-                                    RoutePath::Mint(method_name.clone()),
-                                ),
-                                auth,
-                            );
-                        }
-                        if let Some(auth) = melt_quote_auth {
-                            protected_endpoints.insert(
-                                ProtectedEndpoint::new(
-                                    Method::Post,
-                                    RoutePath::MeltQuote(method_name.clone()),
-                                ),
-                                auth,
-                            );
-                        }
-                        if let Some(auth) = check_melt_quote_auth {
-                            protected_endpoints.insert(
-                                ProtectedEndpoint::new(
-                                    Method::Get,
-                                    RoutePath::MeltQuote(method_name.clone()),
-                                ),
-                                auth,
-                            );
-                        }
-                        if let Some(auth) = melt_auth {
-                            protected_endpoints.insert(
-                                ProtectedEndpoint::new(
-                                    Method::Post,
-                                    RoutePath::Melt(method_name.clone()),
-                                ),
-                                auth,
-                            );
-                        }
-                    }
-
-                    // Add all custom endpoints in one transaction
-                    if !protected_endpoints.is_empty() {
-                        let mut tx = auth_db.begin_transaction().await?;
-                        tx.add_protected_endpoints(protected_endpoints).await?;
-                        tx.commit().await?;
-                    }
-                }
+                sync_payment_method_auth_endpoints(auth_settings, auth_db, &custom_methods).await?;
             }
         }
 
@@ -6039,5 +6018,223 @@ backend = "fakewallet"
                 "{key} should be named, got {err}"
             );
         }
+    }
+
+    #[test]
+    fn build_payment_method_auth_endpoints_generates_expected_normalized_rules() {
+        let auth_settings = config::Auth {
+            auth_enabled: true,
+            get_mint_quote: AuthType::Clear,
+            check_mint_quote: AuthType::None,
+            mint: AuthType::Blind,
+            get_melt_quote: AuthType::Blind,
+            check_melt_quote: AuthType::Clear,
+            melt: AuthType::Clear,
+            ..Default::default()
+        };
+
+        let methods = vec![
+            "bolt11".to_string(),
+            "BOLT12".to_string(),
+            "PayPal".to_string(),
+        ];
+        let rules = build_payment_method_auth_endpoints(&auth_settings, &methods);
+
+        assert_eq!(rules.len(), 15);
+        for canonical in ["bolt11", "bolt12", "paypal"] {
+            assert_eq!(
+                rules.get(&ProtectedEndpoint::new(
+                    Method::Post,
+                    RoutePath::MintQuote(canonical.to_string()),
+                )),
+                Some(&AuthRequired::Clear)
+            );
+            assert_eq!(
+                rules.get(&ProtectedEndpoint::new(
+                    Method::Get,
+                    RoutePath::MintQuote(canonical.to_string()),
+                )),
+                None
+            );
+            assert_eq!(
+                rules.get(&ProtectedEndpoint::new(
+                    Method::Post,
+                    RoutePath::Mint(canonical.to_string()),
+                )),
+                Some(&AuthRequired::Blind)
+            );
+            assert_eq!(
+                rules.get(&ProtectedEndpoint::new(
+                    Method::Post,
+                    RoutePath::MeltQuote(canonical.to_string()),
+                )),
+                Some(&AuthRequired::Blind)
+            );
+            assert_eq!(
+                rules.get(&ProtectedEndpoint::new(
+                    Method::Get,
+                    RoutePath::MeltQuote(canonical.to_string()),
+                )),
+                Some(&AuthRequired::Clear)
+            );
+            assert_eq!(
+                rules.get(&ProtectedEndpoint::new(
+                    Method::Post,
+                    RoutePath::Melt(canonical.to_string()),
+                )),
+                Some(&AuthRequired::Clear)
+            );
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn sync_payment_method_auth_endpoints_updates_sqlite_and_removes_stale_and_legacy_rows() {
+        use cdk_common::database::DynMintAuthDatabase;
+        use cdk_sql_common::database::SqlBackend;
+        use cdk_sql_common::stmt::{query, Column};
+        use cdk_sqlite::mint::MintSqliteAuthDatabase;
+        use cdk_sqlite::{SqliteBackend, SqliteConfig};
+
+        let temp_dir = crate::test_utils::TestTempDir::new("cdk_mintd_auth_sync");
+        let db_path = temp_dir.path().join("auth.sqlite");
+        let config = SqliteConfig::file(&db_path).expect("valid sqlite path");
+        #[cfg(feature = "sqlcipher")]
+        let config = config.with_password("test".parse().expect("non-empty key"));
+
+        let auth_db: DynMintAuthDatabase = Arc::new(
+            MintSqliteAuthDatabase::new(config.clone())
+                .await
+                .expect("auth db"),
+        );
+        let raw_backend = SqliteBackend::new(config).expect("raw backend");
+        let conn = raw_backend.acquire().await.expect("raw connection");
+
+        // Keep a non-payment-method endpoint and seed a stale canonical payment-method endpoint.
+        {
+            let mut tx = auth_db.begin_transaction().await.expect("tx");
+            tx.add_protected_endpoints(HashMap::from([
+                (
+                    ProtectedEndpoint::new(Method::Post, RoutePath::MintBlindAuth),
+                    AuthRequired::Clear,
+                ),
+                (
+                    ProtectedEndpoint::new(Method::Post, RoutePath::Mint("stale".to_string())),
+                    AuthRequired::Clear,
+                ),
+            ]))
+            .await
+            .expect("seed endpoints");
+            tx.commit().await.expect("commit endpoints");
+        }
+
+        // Seed legacy mixed-case rows using the old serialized JSON format to simulate an upgrade.
+        let legacy_rows = [
+            (
+                r#"{"method":"POST","path":"/v1/mint/OldCustom"}"#,
+                r#""Clear""#,
+            ),
+            (
+                r#"{"method":"GET","path":"/v1/mint/quote/BOLT11"}"#,
+                r#""Clear""#,
+            ),
+            (
+                r#"{"method":"POST","path":"/v1/mint/quote/BOLT11"}"#,
+                r#""Blind""#,
+            ),
+            (
+                r#"{"method":"POST","path":"/v1/mint/PayPal"}"#,
+                r#""Clear""#,
+            ),
+        ];
+        for (endpoint_json, auth_json) in legacy_rows {
+            query(r#"INSERT INTO protected_endpoints (endpoint, auth) VALUES (:endpoint, :auth)"#)
+                .expect("insert query")
+                .bind("endpoint", endpoint_json)
+                .bind("auth", auth_json)
+                .execute(&conn)
+                .await
+                .expect("seed legacy mixed-case row");
+        }
+
+        let auth_settings = config::Auth {
+            auth_enabled: true,
+            get_mint_quote: AuthType::Clear,
+            check_mint_quote: AuthType::None,
+            mint: AuthType::Blind,
+            get_melt_quote: AuthType::Blind,
+            check_melt_quote: AuthType::Clear,
+            melt: AuthType::Clear,
+            ..Default::default()
+        };
+        let configured_methods = vec![
+            "bolt11".to_string(),
+            "BOLT12".to_string(),
+            "PayPal".to_string(),
+        ];
+
+        sync_payment_method_auth_endpoints(&auth_settings, &auth_db, &configured_methods)
+            .await
+            .expect("sync payment method auth endpoints");
+
+        let mut expected = HashMap::from([(
+            ProtectedEndpoint::new(Method::Post, RoutePath::MintBlindAuth),
+            Some(AuthRequired::Clear),
+        )]);
+        for method in ["bolt11", "bolt12", "paypal"] {
+            expected.insert(
+                ProtectedEndpoint::new(Method::Post, RoutePath::MintQuote(method.to_string())),
+                Some(AuthRequired::Clear),
+            );
+            expected.insert(
+                ProtectedEndpoint::new(Method::Post, RoutePath::Mint(method.to_string())),
+                Some(AuthRequired::Blind),
+            );
+            expected.insert(
+                ProtectedEndpoint::new(Method::Post, RoutePath::MeltQuote(method.to_string())),
+                Some(AuthRequired::Blind),
+            );
+            expected.insert(
+                ProtectedEndpoint::new(Method::Get, RoutePath::MeltQuote(method.to_string())),
+                Some(AuthRequired::Clear),
+            );
+            expected.insert(
+                ProtectedEndpoint::new(Method::Post, RoutePath::Melt(method.to_string())),
+                Some(AuthRequired::Clear),
+            );
+        }
+
+        let stored = auth_db
+            .get_auth_for_endpoints()
+            .await
+            .expect("read stored endpoints");
+        assert_eq!(stored, expected);
+
+        // Verify the underlying SQLite table has only canonical rows and no stale/legacy rows left.
+        let raw_rows: HashMap<String, String> =
+            query(r#"SELECT endpoint, auth FROM protected_endpoints"#)
+                .expect("select query")
+                .fetch_all(&conn)
+                .await
+                .expect("fetch raw rows")
+                .into_iter()
+                .map(|row| match (&row[0], &row[1]) {
+                    (Column::Text(endpoint), Column::Text(auth)) => {
+                        (endpoint.clone(), auth.clone())
+                    }
+                    other => panic!("unexpected row types: {other:?}"),
+                })
+                .collect();
+
+        let expected_raw: HashMap<String, String> = expected
+            .into_iter()
+            .map(|(endpoint, auth)| {
+                (
+                    serde_json::to_string(&endpoint).expect("serialize endpoint"),
+                    serde_json::to_string(&auth.expect("auth required")).expect("serialize auth"),
+                )
+            })
+            .collect();
+        assert_eq!(raw_rows, expected_raw);
     }
 }
