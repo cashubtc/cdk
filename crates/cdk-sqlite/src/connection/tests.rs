@@ -862,3 +862,451 @@ fn dropping_a_runtime_does_not_hang_on_a_live_connection() {
         .recv_timeout(std::time::Duration::from_secs(10))
         .expect("the runtime shut down while a connection was still alive");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn pooled_writers_serialize_in_fifo_order() {
+    let directory = TestDirectory::new();
+    let backend = SqliteBackend::new(config_for(&directory.file("fifo.sqlite"))).unwrap();
+    backend
+        .acquire()
+        .await
+        .unwrap()
+        .batch(query("CREATE TABLE test (seq INTEGER PRIMARY KEY, writer INTEGER)").unwrap())
+        .await
+        .unwrap();
+
+    let first = backend.begin_transaction().await.unwrap();
+    let second = backend.acquire().await.unwrap();
+    let third = backend.acquire().await.unwrap();
+
+    let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (second_entered, second_entered_rx) = oneshot::channel();
+    let (release_second, wait_second) = oneshot::channel::<()>();
+
+    let second_task = tokio::spawn({
+        let order = order.clone();
+        async move {
+            let tx = second.begin_transaction().await.unwrap();
+            order.lock().unwrap().push(2_i64);
+            second_entered.send(()).unwrap();
+            wait_second.await.unwrap();
+            tx.execute(query("INSERT INTO test VALUES (2, 2)").unwrap())
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+    });
+    // Let `second_task` enqueue on the write lock before `third_task`.
+    tokio::task::yield_now().await;
+
+    let third_task = tokio::spawn({
+        let order = order.clone();
+        async move {
+            let tx = third.begin_transaction().await.unwrap();
+            order.lock().unwrap().push(3_i64);
+            tx.execute(query("INSERT INTO test VALUES (3, 3)").unwrap())
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+    });
+    tokio::task::yield_now().await;
+
+    assert!(backend.inner.write_lock().try_lock().is_err());
+    first
+        .execute(query("INSERT INTO test VALUES (1, 1)").unwrap())
+        .await
+        .unwrap();
+    first.commit().await.unwrap();
+
+    // `second_task` must run before `third_task`, and `third_task` must stay
+    // blocked until `second_task` commits.
+    tokio::time::timeout(Duration::from_secs(2), second_entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*order.lock().unwrap(), vec![2]);
+    assert!(backend.inner.write_lock().try_lock().is_err());
+
+    release_second.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), second_task)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), third_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*order.lock().unwrap(), vec![2, 3]);
+    assert_eq!(count(&backend).await, 3);
+    backend.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pool_writer_wait_is_bounded_and_reports_sqlite_busy() {
+    let directory = TestDirectory::new();
+    let backend = SqliteBackend::new(config_for(&directory.file("writer.sqlite"))).unwrap();
+    let first = backend.begin_transaction().await.unwrap();
+    let second = backend.acquire().await.unwrap();
+
+    tokio::time::pause();
+    let mut waiting = Box::pin(second.begin_transaction());
+    assert!(
+        tokio::time::timeout(
+            WRITE_LOCK_TIMEOUT.saturating_sub(Duration::from_millis(1)),
+            &mut waiting,
+        )
+        .await
+        .is_err(),
+        "writer wait must not expire before the busy timeout"
+    );
+    let err = waiting.await.unwrap_err();
+    tokio::time::resume();
+
+    let Error::Database(source) = err else {
+        panic!("expected a database error, got: {err:?}");
+    };
+    let sqlite = source
+        .downcast_ref::<sqlite_thin::Error>()
+        .expect("database error should wrap sqlite_thin::Error");
+    assert_eq!(
+        sqlite.sqlite_error_code(),
+        Some(sqlite_thin::ErrorCode::DatabaseBusy)
+    );
+
+    first.commit().await.unwrap();
+    backend
+        .begin_transaction()
+        .await
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+    backend.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_begin_holds_write_lock_until_rollback_completes() {
+    let directory = TestDirectory::new();
+    let backend = SqliteBackend::new(config_for(&directory.file("cancel-begin.sqlite"))).unwrap();
+    backend
+        .acquire()
+        .await
+        .unwrap()
+        .batch(query("CREATE TABLE test (id INTEGER PRIMARY KEY)").unwrap())
+        .await
+        .unwrap();
+
+    // Part 1: cancel `begin_transaction` after submission while
+    // `BEGIN IMMEDIATE` is blocked on the connection worker.
+    let first = backend.acquire().await.unwrap();
+    let second = backend.acquire().await.unwrap();
+    let release = block_worker(&first).await;
+    cancel_after_submission(first.begin_transaction()).await;
+
+    assert!(backend.inner.write_lock().try_lock().is_err());
+    let mut next = Box::pin(second.begin_transaction());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), &mut next)
+            .await
+            .is_err(),
+        "second writer must wait until cancelled begin finishes cleanup rollback"
+    );
+
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), next)
+        .await
+        .unwrap()
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+
+    // Part 2: cancel an open transaction while a write query is in flight so
+    // SQLite holds the write lock until cleanup finishes `ROLLBACK`.
+    let tx = backend.begin_transaction().await.unwrap();
+    let second = backend.acquire().await.unwrap();
+    let (started, entered) = oneshot::channel();
+    let (release, blocked) = mpsc::channel();
+    let task = tokio::spawn(async move {
+        tx.0.run(move |conn| {
+            conn.execute_batch("INSERT INTO test VALUES (1)").unwrap();
+            started.send(()).unwrap();
+            blocked.recv().unwrap();
+            Ok(())
+        })
+        .await
+    });
+    entered.await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+
+    assert!(backend.inner.write_lock().try_lock().is_err());
+    let mut next = Box::pin(second.begin_transaction());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), &mut next)
+            .await
+            .is_err(),
+        "second writer must wait until cancelled transaction rolls back"
+    );
+
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), next)
+        .await
+        .unwrap()
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+    assert_eq!(count(&backend).await, 0);
+    backend.close().await.unwrap();
+}
+
+#[test]
+fn failed_commit_holds_write_lock_until_rollback_completes() {
+    let directory = TestDirectory::new();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+
+    runtime.block_on(async {
+        let backend =
+            SqliteBackend::new(config_for(&directory.file("failed-commit.sqlite"))).unwrap();
+        let first = backend.acquire().await.unwrap();
+        first
+            .batch(
+                query(
+                    r#"
+                    PRAGMA foreign_keys = ON;
+                    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+                    CREATE TABLE child (
+                        parent_id INTEGER NOT NULL
+                            REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED
+                    );
+                    "#,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let second = backend.acquire().await.unwrap();
+
+        let tx = first.begin_transaction().await.unwrap();
+        tx.execute(query("INSERT INTO parent VALUES (1)").unwrap())
+            .await
+            .unwrap();
+        tx.execute(query("INSERT INTO child VALUES (999)").unwrap())
+            .await
+            .unwrap();
+
+        // Deferred foreign-key failure leaves SQLite's transaction open;
+        // dropping `tx` on return queues asynchronous `ROLLBACK` cleanup.
+        assert!(tx.commit().await.is_err());
+
+        // On this single-worker current-thread runtime, claim the sole blocking
+        // worker before the spawned cleanup task can execute `ROLLBACK`.
+        let (started, entered) = oneshot::channel();
+        let (release, blocked) = mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = blocked.recv();
+        });
+        entered.await.unwrap();
+
+        assert!(backend.inner.write_lock().try_lock().is_err());
+        let mut next = Box::pin(second.begin_transaction());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut next)
+                .await
+                .is_err(),
+            "second writer must wait until failed commit's rollback finishes"
+        );
+
+        drop(release);
+        blocker.await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), next)
+            .await
+            .unwrap()
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+
+        let conn = backend.acquire().await.unwrap();
+        assert_eq!(
+            conn.pluck(query("SELECT COUNT(*) FROM parent").unwrap())
+                .await
+                .unwrap(),
+            Some(Value::Integer(0))
+        );
+        assert_eq!(
+            conn.pluck(query("SELECT COUNT(*) FROM child").unwrap())
+                .await
+                .unwrap(),
+            Some(Value::Integer(0))
+        );
+        drop(conn);
+        backend.close().await.unwrap();
+    });
+}
+
+#[tokio::test]
+async fn disposal_after_failed_rollback_holds_write_lock_until_close_finishes() {
+    let directory = TestDirectory::new();
+    let backend = SqliteBackend::new(config_for(&directory.file("discard-close.sqlite"))).unwrap();
+    backend
+        .acquire()
+        .await
+        .unwrap()
+        .batch(query("CREATE TABLE test (id INTEGER PRIMARY KEY)").unwrap())
+        .await
+        .unwrap();
+
+    let first = backend.acquire().await.unwrap();
+    let second = backend.acquire().await.unwrap();
+    assert_eq!(backend.inner.pool().status().size, 2);
+
+    let tx = first.begin_transaction().await.unwrap();
+    tx.execute(query("INSERT INTO test VALUES (1)").unwrap())
+        .await
+        .unwrap();
+
+    // Hold `OpenConnections::closing` on an OS thread so `Closer::drop` pauses
+    // right before dropping the physical SQLite connection.
+    let (locked_tx, locked_rx) = oneshot::channel();
+    let (release_close, wait_close) = mpsc::channel::<()>();
+    let close_gate = {
+        let backend = backend.clone();
+        std::thread::spawn(move || {
+            let _closing = backend.inner.pool().manager().lock_closing();
+            locked_tx.send(()).unwrap();
+            let _ = wait_close.recv();
+        })
+    };
+    locked_rx.await.unwrap();
+
+    // Panicking inside the transaction poisons the connection mutex so cleanup
+    // `ROLLBACK` fails and discards the handle via `Closer`.
+    assert!(tx
+        .0
+        .run::<(), _>(|_| panic!("controlled worker failure"))
+        .await
+        .is_err());
+    drop(tx);
+
+    // Wait until cleanup has finished detaching the handle from Deadpool.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while backend.inner.pool().status().size != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cleanup detached discarded handle");
+
+    // The handle is gone from Deadpool, yet its physical connection has not
+    // closed yet, so the write lock must remain held.
+    assert_eq!(backend.inner.pool().manager().open_count(), 2);
+    assert!(backend.inner.write_lock().try_lock().is_err());
+    let mut next = Box::pin(second.begin_transaction());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), &mut next)
+            .await
+            .is_err(),
+        "second writer must wait until discarded connection finishes closing"
+    );
+
+    drop(release_close);
+    close_gate.join().unwrap();
+
+    let tx2 = tokio::time::timeout(Duration::from_secs(2), next)
+        .await
+        .unwrap()
+        .unwrap();
+    tx2.execute(query("INSERT INTO test VALUES (2)").unwrap())
+        .await
+        .unwrap();
+    tx2.commit().await.unwrap();
+
+    let conn = backend.acquire().await.unwrap();
+    assert_eq!(
+        conn.fetch_all(query("SELECT id FROM test ORDER BY id").unwrap())
+            .await
+            .unwrap(),
+        vec![vec![Value::Integer(2)]]
+    );
+    drop(conn);
+    backend.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn cleanup_timeout_holds_write_lock_until_discarded_connection_closes() {
+    let directory = TestDirectory::new();
+    let backend =
+        SqliteBackend::new(config_for(&directory.file("timeout-discard.sqlite"))).unwrap();
+    backend
+        .acquire()
+        .await
+        .unwrap()
+        .batch(query("CREATE TABLE test (id INTEGER PRIMARY KEY)").unwrap())
+        .await
+        .unwrap();
+
+    let first = backend.acquire().await.unwrap();
+    let second = backend.acquire().await.unwrap();
+    let tx = first.begin_transaction().await.unwrap();
+
+    let (started, entered) = oneshot::channel();
+    let (release, blocked) = mpsc::channel::<()>();
+    let task = tokio::spawn(async move {
+        tx.0.run(move |conn| {
+            conn.execute_batch("INSERT INTO test VALUES (1)").unwrap();
+            started.send(()).unwrap();
+            let _ = blocked.recv();
+            Ok(())
+        })
+        .await
+    });
+    entered.await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+
+    tokio::time::pause();
+    tokio::task::yield_now().await;
+    tokio::time::advance(CLEANUP_TIMEOUT + Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    tokio::time::resume();
+
+    // Cleanup timed out and detached the handle from Deadpool, but the stuck
+    // worker still owns the SQLite connection so `Closer` must keep the write
+    // lock until that worker exits and closes the connection.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while backend.inner.pool().status().size != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cleanup timeout detached handle");
+
+    assert!(backend.inner.write_lock().try_lock().is_err());
+    let mut next = Box::pin(second.begin_transaction());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), &mut next)
+            .await
+            .is_err(),
+        "second writer must wait until timed-out discarded connection closes"
+    );
+
+    drop(release);
+    tokio::time::timeout(Duration::from_secs(2), next)
+        .await
+        .unwrap()
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+    assert_eq!(count(&backend).await, 0);
+    backend.close().await.unwrap();
+}

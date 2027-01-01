@@ -10,7 +10,7 @@ use cdk_sql_common::database::{
 };
 use cdk_sql_common::stmt::{Column, Statement};
 use sqlite_thin::Connection;
-use tokio::sync::{oneshot, Mutex, OwnedRwLockReadGuard};
+use tokio::sync::{oneshot, Mutex, OwnedMutexGuard, OwnedRwLockReadGuard};
 
 use super::backend::{database_error, BackendInner};
 use super::manager::{Object, BUSY_TIMEOUT_MS};
@@ -18,6 +18,10 @@ use super::query;
 
 /// Driver name reported to the SQL stores.
 const BACKEND_NAME: &str = "sqlite";
+
+/// Upper bound for waiting on the pool-wide async write lock, matching
+/// SQLite's own busy timeout.
+const WRITE_LOCK_TIMEOUT: Duration = Duration::from_millis(BUSY_TIMEOUT_MS);
 
 /// Extra time above [`BUSY_TIMEOUT_MS`] to schedule and run `ROLLBACK` after a
 /// cancelled blocking operation finishes waiting on SQLite.
@@ -37,14 +41,30 @@ enum ConnectionError {
     TransactionEnded,
 }
 
+/// Acquire the pool-wide write lock without constructing a Tokio timer when
+/// the lock is uncontended, bounding contended waits to [`WRITE_LOCK_TIMEOUT`].
+async fn acquire_write_lock(write_lock: &Arc<Mutex<()>>) -> Result<OwnedMutexGuard<()>, Error> {
+    if let Ok(guard) = write_lock.clone().try_lock_owned() {
+        return Ok(guard);
+    }
+    tokio::time::timeout(WRITE_LOCK_TIMEOUT, write_lock.clone().lock_owned())
+        .await
+        .map_err(|_| query::sqlite_busy())
+}
+
 /// Owned checkout resources whose drop order releases the pooled connection
-/// before updating active-connection metrics and releasing the close barrier.
+/// before releasing the write lock, updating active-connection metrics, and
+/// releasing the close barrier.
 #[derive(Debug)]
 struct CheckedOut {
     object: Object,
+    // Keep the pool-wide write permit until SQLite has finished the
+    // transaction or closed the discarded connection.
+    write_guard: Option<OwnedMutexGuard<()>>,
     _metrics: ConnectionMetrics,
-    // Drop after `object` and `_metrics` so `close` only completes once the
-    // pooled connection and active-connection gauge have been released.
+    // Drop after `object`, `write_guard`, and `_metrics` so `close` only
+    // completes once the pooled connection, write lock, and active-connection
+    // gauge have been released.
     _lifecycle: OwnedRwLockReadGuard<()>,
 }
 
@@ -52,15 +72,19 @@ impl CheckedOut {
     fn release(self, owner: &BackendInner, outcome: CleanupOutcome) {
         let Self {
             object,
+            write_guard,
             _metrics,
             _lifecycle,
         } = self;
         outcome.record(DbBackend::Sqlite);
         match outcome {
-            CleanupOutcome::RolledBack => drop(object),
+            CleanupOutcome::RolledBack => {
+                drop(object);
+                drop(write_guard);
+            }
             CleanupOutcome::Discarded(_) => {
                 owner.discard_memory();
-                drop(Object::take(object));
+                Object::take(object).close_with_write_guard(write_guard);
             }
         }
         drop(_metrics);
@@ -100,6 +124,21 @@ impl Lease {
             .as_ref()
             .expect("lease owns its checkout until drop")
             .object
+    }
+
+    fn set_write_guard(&mut self, write_guard: OwnedMutexGuard<()>) {
+        let checkout = self
+            .checkout
+            .as_mut()
+            .expect("lease owns its checkout until drop");
+        debug_assert!(checkout.write_guard.is_none());
+        checkout.write_guard = Some(write_guard);
+    }
+
+    fn clear_write_guard(&mut self) {
+        if let Some(checkout) = self.checkout.as_mut() {
+            checkout.write_guard = None;
+        }
     }
 }
 
@@ -218,6 +257,7 @@ impl SqliteConnection {
             lease: Mutex::new(Some(Lease {
                 checkout: Some(CheckedOut {
                     object,
+                    write_guard: None,
                     _metrics: ConnectionMetrics::acquired(),
                     _lifecycle: lifecycle,
                 }),
@@ -240,6 +280,18 @@ impl SqliteConnection {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, Error> + Send + 'static,
     {
+        self.run_inner(None, operation).await
+    }
+
+    async fn run_inner<T, F>(
+        &self,
+        write_guard: Option<OwnedMutexGuard<()>>,
+        operation: F,
+    ) -> Result<T, Error>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, Error> + Send + 'static,
+    {
         tokio::runtime::Handle::try_current()
             .map_err(|_| Error::Internal("SQLite operations require a Tokio runtime".to_owned()))?;
         let mut slot = self.lease.lock().await;
@@ -248,6 +300,9 @@ impl SqliteConnection {
         let mut lease = slot
             .take()
             .ok_or_else(|| database_error(ConnectionError::Consumed))?;
+        if let Some(write_guard) = write_guard {
+            lease.set_write_guard(write_guard);
+        }
         let (finished, pending) = oneshot::channel();
         lease.state = LeaseState::InFlight(pending);
         let result = lease
@@ -262,6 +317,7 @@ impl SqliteConnection {
         lease.state = LeaseState::InTransaction;
         let (output, is_autocommit) = result.map_err(database_error)?;
         if is_autocommit {
+            lease.clear_write_guard();
             lease.state = LeaseState::Clean;
         }
         *slot = Some(lease);
@@ -274,7 +330,19 @@ impl SqlConnection for SqliteConnection {
     type Transaction = SqliteTransaction;
 
     async fn begin_transaction(self) -> Result<Self::Transaction, Error> {
-        self.run(|conn| {
+        tokio::runtime::Handle::try_current()
+            .map_err(|_| Error::Internal("SQLite operations require a Tokio runtime".to_owned()))?;
+        let mut conn = self;
+        let write_lock = conn
+            .lease
+            .get_mut()
+            .as_ref()
+            .ok_or_else(|| database_error(ConnectionError::Consumed))?
+            .owner
+            .write_lock()
+            .clone();
+        let write_guard = acquire_write_lock(&write_lock).await?;
+        conn.run_inner(Some(write_guard), |conn| {
             query::execute_raw(conn, "BEGIN IMMEDIATE")?;
             assert!(
                 !conn.is_autocommit(),
@@ -283,7 +351,7 @@ impl SqlConnection for SqliteConnection {
             Ok(())
         })
         .await?;
-        Ok(SqliteTransaction(self))
+        Ok(SqliteTransaction(conn))
     }
 }
 

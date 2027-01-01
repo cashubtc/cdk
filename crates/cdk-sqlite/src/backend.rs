@@ -8,7 +8,7 @@ use cdk_common::database::Error;
 use cdk_sql_common::database::SqlBackend;
 use deadpool::managed::{TimeoutType, Timeouts};
 use deadpool::Runtime;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use super::common::{Location, SqliteConfig};
 use super::connection::{SqliteConnection, SqliteTransaction};
@@ -52,6 +52,9 @@ pub struct SqliteBackend {
 #[derive(Debug)]
 pub(crate) struct BackendInner {
     pool: Pool,
+    // Serializes write transactions across pooled connections in FIFO order
+    // before SQLite's busy-wait polling.
+    write_lock: Arc<Mutex<()>>,
     // Read guards cover in-flight acquisitions, checked-out leases, and async
     // rollback cleanup. `close` takes the write guard before draining idle
     // connections from Deadpool and waiting for every physical connection to
@@ -62,6 +65,10 @@ pub(crate) struct BackendInner {
 impl BackendInner {
     pub(crate) fn pool(&self) -> &Pool {
         &self.pool
+    }
+
+    pub(crate) fn write_lock(&self) -> &Arc<Mutex<()>> {
+        &self.write_lock
     }
 
     pub(crate) fn discard_memory(&self) {
@@ -106,6 +113,7 @@ impl SqlBackend for SqliteBackend {
         Ok(Self {
             inner: Arc::new(BackendInner {
                 pool,
+                write_lock: Arc::new(Mutex::new(())),
                 lifecycle: Arc::new(RwLock::new(())),
             }),
         })

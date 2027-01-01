@@ -59,6 +59,14 @@ fn to_sqlite_error(err: SqliteError) -> Error {
     }
 }
 
+/// Construct the database error SQLite returns when a busy wait expires.
+pub(crate) fn sqlite_busy() -> Error {
+    to_sqlite_error(SqliteError::SqliteFailure(
+        sqlite_thin::SqliteError::new(ffi::SQLITE_BUSY),
+        None,
+    ))
+}
+
 pub(crate) fn execute(conn: &Connection, statement: Statement) -> Result<usize, Error> {
     run_stmt(conn, statement, |stmt| stmt.raw_execute())
 }
