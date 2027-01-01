@@ -7,6 +7,19 @@
 
 ## [Unreleased]
 
+## [0.18.10](https://github.com/cashubtc/cdk/releases/tag/v0.18.10)
+
+### Summary
+
+Version 0.18.10 fixes how the mint handles expired melt quotes and how the BDK backend selects funds, estimates fees, and retries unconfirmed payouts.
+
+### Fixed
+
+- cdk: The mint rejects expired melt quotes before starting payment. Input proofs and change outputs remain reusable (#3281) ([thesimplekid]).
+- cdk-bdk: On-chain quotes, payouts, and spendable balances exclude unconfirmed deposits and ineligible change. Payouts can still use verified wallet change within the 20-ancestor limit (#3285) ([thesimplekid]).
+- cdk-bdk: Fee quotes inspect at most four times `quote_max_input_count` unspent outputs (minimum 32), including skipped outputs. A quote can fail if eligible funds lie beyond that window (#3285) ([thesimplekid]).
+- cdk-bdk: The wallet retries broadcasting unconfirmed batches even when it already has the transaction locally. Coin selection and fee estimates exclude inputs reserved by outstanding `Signed` and `Broadcast` batches (#3285) ([thesimplekid]).
+
 ## [0.18.9](https://github.com/cashubtc/cdk/releases/tag/v0.18.9)
 
 ### Summary
