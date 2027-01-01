@@ -380,54 +380,30 @@ impl MintQuote {
     }
 }
 
-/// Amounts and next scan positions recovered during a restore operation.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// Amounts found and added during a restore operation
+///
+/// `spent`, `unspent` and `pending` are scan totals: they count every proof the
+/// mint reported in that state, including proofs this wallet already stored.
+/// They are not the wallet balance and not the amount added by this call.
+///
+/// `newly_added_unspent` and `newly_added_pending` count only the proofs this
+/// call stored that were not stored before. They are per call: a repeat
+/// restore, or a retry after a partial restore, only reports what that call
+/// added. A zero newly added amount does not mean the wallet holds no funds.
+#[derive(Debug, Clone, Hash, PartialEq, Eq, Default)]
 pub struct Restored {
-    /// Amount in the restore that has already been spent.
+    /// Total amount found in the scan that has already been spent
     pub spent: Amount,
-    /// Amount restored that is unspent.
+    /// Total amount found in the scan that is unspent, including proofs that
+    /// were already stored
     pub unspent: Amount,
-    /// Amount restored that is pending.
+    /// Total amount found in the scan that is pending, including proofs that
+    /// were already stored
     pub pending: Amount,
-    /// Next derivation index to scan for each keyset in this wallet.
-    ///
-    /// For a completed keyset scan, this is one past the highest recovered
-    /// signature index in this call (or this call's starting index if nothing was
-    /// recovered). When returned inside [`Error::RestoreInterrupted`], the
-    /// interrupted keyset records the start of the failed batch while
-    /// completed keysets record their final next index and unstarted keysets
-    /// record their initial start index.
-    ///
-    /// Pass this map to [`RestoreStart::KeysetIndices`] to continue scanning
-    /// from each keyset's next index (resuming an interrupted keyset at its
-    /// failed batch while completed keysets still re-probe their `max_gap`
-    /// empty tail from their next index).
-    pub next_keyset_indices: HashMap<Id, u32>,
-}
-
-/// Starting position for each keyset during a seed restore.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum RestoreStart {
-    /// Scan every keyset from index zero.
-    #[default]
-    FromZero,
-    /// Inclusive starting indices by keyset ID. Missing wallet keysets start
-    /// at zero; unknown keyset IDs not belonging to this wallet are rejected.
-    /// An index of `u32::MAX` indicates an exhausted keyset with nothing left
-    /// to scan. Empty batches below the stored counter do not count toward the
-    /// gap limit.
-    ///
-    /// Obtain per-keyset positions from [`Restored::next_keyset_indices`] after
-    /// a completed restore or from [`Error::RestoreInterrupted`] after an
-    /// interrupted restore.
-    KeysetIndices(HashMap<Id, u32>),
-    /// Subtract this lookback from each keyset's stored next derivation index,
-    /// clamped to zero. Keysets without a stored counter start at zero.
-    ///
-    /// Batches starting before the stored counter do not count toward the gap
-    /// limit. The counter tracks secret allocation, not completed recovery work,
-    /// so this mode can skip earlier proofs and is not a reliable scan checkpoint.
-    Lookback(u32),
+    /// Amount of unspent proofs this call added that were not already stored
+    pub newly_added_unspent: Amount,
+    /// Amount of pending proofs this call added that were not already stored
+    pub newly_added_pending: Amount,
 }
 
 /// Options for restoring a wallet from seed.
