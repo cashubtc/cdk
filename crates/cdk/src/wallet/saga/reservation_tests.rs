@@ -21,6 +21,8 @@ use crate::Amount;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Boundary {
+    /// Observed at the commit of `add_saga`'s transaction, which the saga
+    /// insert shares with the mint row it references.
     SagaSaved,
     BeforeCommit,
     AfterCommit,
@@ -118,6 +120,7 @@ impl SqlConnection for Connection {
             gate: self.gate,
             counter_hook: self.counter_hook,
             writes_proofs: AtomicBool::new(false),
+            writes_saga: AtomicBool::new(false),
         })
     }
 }
@@ -128,17 +131,22 @@ struct Transaction {
     gate: SharedGate,
     counter_hook: SharedCounterHook,
     writes_proofs: AtomicBool,
+    writes_saga: AtomicBool,
 }
 
 #[async_trait::async_trait]
 impl SqlTransaction for Transaction {
     async fn commit(self) -> Result<(), Error> {
         let writes_proofs = self.writes_proofs.load(Ordering::SeqCst);
+        let writes_saga = self.writes_saga.load(Ordering::SeqCst);
         if writes_proofs {
             pause(&self.gate, Boundary::BeforeCommit).await;
         }
         let gate = self.gate.clone();
         self.inner.commit().await?;
+        if writes_saga {
+            pause(&gate, Boundary::SagaSaved).await;
+        }
         if writes_proofs {
             // Withhold the acknowledgement after the actual SQLite COMMIT.
             // Cancellation must not rely on rolling this write back.
@@ -164,7 +172,7 @@ fn normalized_sql(statement: &Statement) -> Result<String, Error> {
 }
 
 macro_rules! gated_executor {
-    ($type:ty, $writes_proofs:expr) => {
+    ($type:ty, $writes_proofs:expr, $writes_saga:expr) => {
         #[async_trait::async_trait]
         impl DatabaseExecutor for $type {
             fn name() -> &'static str {
@@ -178,11 +186,10 @@ macro_rules! gated_executor {
                 {
                     ($writes_proofs)(self);
                 }
-                let result = self.inner.execute(statement).await?;
                 if sql.starts_with("INSERT INTO wallet_sagas ") {
-                    pause(&self.gate, Boundary::SagaSaved).await;
+                    ($writes_saga)(self);
                 }
-                Ok(result)
+                self.inner.execute(statement).await
             }
 
             async fn fetch_one(&self, statement: Statement) -> Result<Option<Vec<Column>>, Error> {
@@ -226,10 +233,12 @@ macro_rules! gated_executor {
     };
 }
 
-gated_executor!(Connection, |_: &Connection| ());
-gated_executor!(Transaction, |tx: &Transaction| tx
-    .writes_proofs
-    .store(true, Ordering::SeqCst));
+gated_executor!(Connection, |_: &Connection| (), |_: &Connection| ());
+gated_executor!(
+    Transaction,
+    |tx: &Transaction| tx.writes_proofs.store(true, Ordering::SeqCst),
+    |tx: &Transaction| tx.writes_saga.store(true, Ordering::SeqCst)
+);
 
 #[derive(Debug, Clone, Copy)]
 enum Preparation {
