@@ -58,9 +58,9 @@ type Request = Pin<Box<dyn Future<Output = Result<(), tokio_postgres::Error>> + 
 /// Carries published events between instances sharing a PostgreSQL database.
 ///
 /// Delivery to peers is best effort. An event that does not fit in a
-/// notification, that arrives while the outbound queue is full, or that was
-/// queued when the session was lost is not forwarded. The instance then tells
-/// its peers that it lost events, and each peer reports it through
+/// notification, that arrives while the outbound queue is full, or that is still
+/// queued when another was lost is not forwarded. The instance then tells its
+/// peers that it lost events, and each peer reports it through
 /// [`PgBus::connected`] so that its subscribers resynchronize from the
 /// database.
 pub struct PgBus<S>
@@ -252,10 +252,9 @@ async fn run<S>(
         let ended = match connected {
             Ok(session) => {
                 if lost {
-                    // Events queued while the session was down are older than
-                    // what peers may have seen since, and whatever was in
-                    // flight is gone. Tell peers to resynchronize instead.
-                    while queued.try_recv().is_ok() {}
+                    // Whatever was in flight is gone. The new session starts
+                    // by telling peers to resynchronize, which also discards
+                    // the events queued while there was none.
                     peers.gap.mark();
                 }
                 match session {
@@ -428,6 +427,15 @@ where
                 }
                 _ = peers.gap.wake.notified(), if idle => {
                     if peers.gap.take() {
+                        // Peers read the current state once they see the
+                        // marker. An event queued before it may be older than
+                        // that state, and must not follow it. Bounded, so a
+                        // busy publisher cannot hold the session here.
+                        for _ in 0..OUTBOUND_CAPACITY {
+                            if queued.try_recv().is_err() {
+                                break;
+                            }
+                        }
                         tracing::warn!("Some events did not reach peers; asking them to resynchronize");
                         let marker = format!("{GAP_PREFIX}{}", peers.origin);
                         in_flight = Some((self.send(vec![marker]), Instant::now() + REQUEST_TIMEOUT));
@@ -590,6 +598,44 @@ mod tests {
         assert!(!publisher_connected
             .has_changed()
             .expect("publisher bus running"));
+    }
+
+    /// Peers read the current state once they are told to resynchronize, so an
+    /// event published before the lost one must not reach them afterwards.
+    #[tokio::test]
+    async fn older_events_do_not_follow_the_resynchronization() {
+        let test_id = cdk_common::pub_sub::test::unique_id("gap_order");
+        // Fits every event of this test except the one with the largest value.
+        let limit = encode(&Origin::new(), &Message { foo: 2, bar: 9_999 }, usize::MAX)
+            .expect("encode")
+            .len();
+        let mut nodes = provide_limited(&test_id, &[limit, MAX_NOTIFY_PAYLOAD]).await;
+        let (peer, mut peer_connected) = nodes.pop().expect("peer");
+        let (publisher, _) = nodes.pop().expect("publisher");
+        let mut there = peer.subscribe(SubscriptionReq::Foo(2)).expect("subscribe");
+
+        // Nothing here yields, so the older events are still queued when the
+        // last one turns out not to fit.
+        for bar in 1..=1_000 {
+            publisher.publish(Message { foo: 2, bar });
+        }
+        publisher.publish(Message {
+            foo: 2,
+            bar: u64::MAX,
+        });
+        tokio::time::timeout(Duration::from_secs(10), peer_connected.changed())
+            .await
+            .expect("peer told to resynchronize")
+            .expect("peer bus running");
+        // Whatever arrived before the marker precedes the resynchronization.
+        while there.try_recv().is_some() {}
+
+        publisher.publish(Message { foo: 2, bar: 2_000 });
+        let next = tokio::time::timeout(Duration::from_secs(10), there.recv())
+            .await
+            .expect("events flow again")
+            .expect("subscription open");
+        assert_eq!(next.bar, 2_000, "an event older than the gap followed it");
     }
 
     #[tokio::test]
