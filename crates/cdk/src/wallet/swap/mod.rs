@@ -2,7 +2,10 @@
 //!
 //! This module provides functionality for swapping proofs.
 
+use std::collections::{HashMap, HashSet};
+
 use cdk_common::amount::FeeAndAmounts;
+use cdk_common::wallet::PersistedPreMint;
 use cdk_common::Id;
 use tracing::instrument;
 
@@ -10,7 +13,7 @@ use crate::amount::SplitTarget;
 use crate::fees::ProofsFeeBreakdown;
 use crate::nuts::nut00::ProofsMethods;
 use crate::nuts::nut01::SecretKey;
-use crate::nuts::{PreMintSecrets, PreSwap, Proofs, SpendingConditions, SwapRequest};
+use crate::nuts::{PreMintSecrets, PreSwap, Proofs, PublicKey, SpendingConditions, SwapRequest};
 use crate::{Amount, Error, Wallet};
 
 pub(crate) mod saga;
@@ -39,6 +42,17 @@ pub(crate) struct SwapPlan {
     /// Send outputs with spending conditions (random secrets, no counter).
     /// `Some` when spending conditions were provided.
     conditional_send: Option<(PreMintSecrets, Option<Vec<SecretKey>>)>,
+}
+
+/// Swap payload and recovery metadata returned by [`Wallet::create_swap`].
+pub(crate) struct CreatedSwap {
+    pub pre_swap: PreSwap,
+    pub counter_start: u32,
+    pub counter_end: u32,
+    /// Non-deterministic pre-mint secrets (and P2BK ephemeral pubkeys) to persist before submission.
+    pub persisted_premints: Vec<PersistedPreMint>,
+    /// Blinded secrets (`B_`) belonging to send outputs, in sorted output order.
+    pub send_blinded_secrets: Vec<PublicKey>,
 }
 
 impl Wallet {
@@ -283,7 +297,7 @@ impl Wallet {
         proofs: Proofs,
         plan: SwapPlan,
         proofs_fee_breakdown: &ProofsFeeBreakdown,
-    ) -> Result<(PreSwap, u32, u32), Error> {
+    ) -> Result<CreatedSwap, Error> {
         tracing::info!("Creating swap");
 
         // If a non None split target is passed use that
@@ -377,24 +391,69 @@ impl Wallet {
             }
         };
 
+        let mut p2bk_pubkeys = HashMap::new();
+        if let Some(ref ephemeral_keys) = p2bk_ephemeral_key {
+            for (i, premint) in desired_messages.secrets.iter().enumerate() {
+                let e_key = if ephemeral_keys.len() == 1 {
+                    ephemeral_keys.first()
+                } else {
+                    ephemeral_keys.get(i)
+                };
+                if let Some(e_key) = e_key {
+                    p2bk_pubkeys.insert(premint.blinded_message.blinded_secret, e_key.public_key());
+                }
+            }
+        }
+
+        let send_blinded_set: HashSet<PublicKey> = if plan.send_amount.is_some() {
+            desired_messages
+                .secrets
+                .iter()
+                .map(|pm| pm.blinded_message.blinded_secret)
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
         // Combine the BlindedMessages totaling the desired amount with change
         desired_messages.combine(change_messages);
         // Sort the premint secrets to avoid finger printing
         desired_messages.sort_secrets();
 
+        let send_blinded_secrets: Vec<PublicKey> = desired_messages
+            .secrets
+            .iter()
+            .map(|pm| pm.blinded_message.blinded_secret)
+            .filter(|b| send_blinded_set.contains(b))
+            .collect();
+
+        let persisted_premints: Vec<PersistedPreMint> = desired_messages
+            .secrets
+            .iter()
+            .filter(|pm| pm.derivation_index.is_none())
+            .map(|pm| PersistedPreMint {
+                p2pk_e: p2bk_pubkeys
+                    .get(&pm.blinded_message.blinded_secret)
+                    .copied(),
+                pre_mint: pm.clone(),
+            })
+            .collect();
+
         let swap_request = SwapRequest::new(proofs, desired_messages.blinded_messages());
 
-        Ok((
-            PreSwap {
+        Ok(CreatedSwap {
+            pre_swap: PreSwap {
                 pre_mint_secrets: desired_messages,
                 swap_request,
                 derived_secret_count: derived_secret_count as u32,
                 fee: proofs_fee_breakdown.total,
                 p2bk_secret_keys: p2bk_ephemeral_key,
             },
-            starting_counter,
+            counter_start: starting_counter,
             counter_end,
-        ))
+            persisted_premints,
+            send_blinded_secrets,
+        })
     }
 }
 

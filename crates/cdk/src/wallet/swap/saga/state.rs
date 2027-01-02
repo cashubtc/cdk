@@ -6,10 +6,11 @@
 
 use core::fmt;
 
-use cdk_common::wallet::{KeysetLoadPolicy, WalletSaga};
+use cdk_common::wallet::{KeysetLoadPolicy, PersistedPreMint, WalletSaga};
 use uuid::Uuid;
 
 use crate::nuts::{PreSwap, Proofs, PublicKey, SpendingConditions};
+use crate::wallet::swap::ProofReservation;
 use crate::Amount;
 
 /// Initial state - operation ID assigned but no work done yet.
@@ -21,6 +22,8 @@ pub struct Initial {
     pub operation_id: Uuid,
     /// Policy controlling how keysets are loaded during this saga
     pub keyset_policy: KeysetLoadPolicy,
+    /// Optional parent operation ID when this swap is a send preparation swap
+    pub parent_operation_id: Option<Uuid>,
 }
 
 /// Prepared state - swap request created, proofs reserved.
@@ -39,7 +42,14 @@ pub struct Prepared {
     pub spending_conditions: Option<SpendingConditions>,
     /// Pre-swap data (request and secrets)
     pub pre_swap: PreSwap,
-    /// Ephemeral key if P2BK was used
+    /// Whether this swap owns its proof reservation
+    pub proof_reservation: ProofReservation,
+    /// Optional parent operation ID when this swap is a send preparation swap
+    pub parent_operation_id: Option<Uuid>,
+    /// Non-deterministic pre-mint secrets to persist before submitting the swap
+    pub persisted_premints: Vec<PersistedPreMint>,
+    /// Blinded secrets (`B_`) identifying the send outputs in sorted order
+    pub send_blinded_secrets: Vec<PublicKey>,
     /// The persisted saga for optimistic locking (contains recovery data)
     pub saga: WalletSaga,
 }
@@ -88,6 +98,13 @@ impl fmt::Debug for Prepared {
                 "p2bk_secret_key_count",
                 &self.pre_swap.p2bk_secret_keys.as_ref().map(Vec::len),
             )
+            .field("proof_reservation", &self.proof_reservation)
+            .field("parent_operation_id", &self.parent_operation_id)
+            .field("persisted_premints_count", &self.persisted_premints.len())
+            .field(
+                "send_blinded_secrets_count",
+                &self.send_blinded_secrets.len(),
+            )
             .field("saga_id", &self.saga.id)
             .field("saga_state", &self.saga.state)
             .field("saga_version", &self.saga.version)
@@ -100,13 +117,20 @@ impl fmt::Debug for Prepared {
 /// After successful execution, the saga transitions to this state.
 /// The output proofs can be retrieved and the saga is complete.
 pub struct Finalized {
+    /// Unique operation identifier of this swap saga
+    pub operation_id: Uuid,
     /// Output proofs to send (if amount was specified)
     pub send_proofs: Option<Proofs>,
+    /// Derivation counter start allocated for this swap
+    pub counter_start: Option<u32>,
+    /// Derivation counter end allocated for this swap
+    pub counter_end: Option<u32>,
 }
 
 impl fmt::Debug for Finalized {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Finalized")
+            .field("operation_id", &self.operation_id)
             .field(
                 "send_proof_amounts",
                 &self
@@ -114,6 +138,8 @@ impl fmt::Debug for Finalized {
                     .as_ref()
                     .map(|proofs| proofs.iter().map(|proof| proof.amount).collect::<Vec<_>>()),
             )
+            .field("counter_start", &self.counter_start)
+            .field("counter_end", &self.counter_end)
             .finish()
     }
 }
@@ -147,6 +173,10 @@ mod tests {
                 counter_start: Some(0),
                 counter_end: Some(1),
                 blinded_messages: None,
+                pre_mint_secrets: None,
+                send_blinded_secrets: None,
+                input_ys: None,
+                parent_operation_id: None,
             }),
         )
     }
@@ -182,10 +212,17 @@ mod tests {
                 fee: Amount::from(0),
                 p2bk_secret_keys: None,
             },
+            proof_reservation: crate::wallet::swap::ProofReservation::Reserve,
+            parent_operation_id: None,
+            persisted_premints: Vec::new(),
+            send_blinded_secrets: Vec::new(),
             saga: swap_saga(operation_id),
         };
         let finalized = Finalized {
+            operation_id,
             send_proofs: Some(vec![input_proof]),
+            counter_start: Some(0),
+            counter_end: Some(1),
         };
 
         let prepared_debug = format!("{prepared:?}");

@@ -170,6 +170,10 @@ fn test_wallet_saga(mint_url: MintUrl) -> WalletSaga {
             counter_start: Some(0),
             counter_end: Some(10),
             blinded_messages: None,
+            pre_mint_secrets: None,
+            send_blinded_secrets: None,
+            input_ys: None,
+            parent_operation_id: None,
         }),
     )
 }
