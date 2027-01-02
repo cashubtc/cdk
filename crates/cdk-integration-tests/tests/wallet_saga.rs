@@ -8,13 +8,23 @@
 //! Basic happy-path flows are covered by other integration tests (fake_wallet.rs,
 //! integration_tests_pure.rs, etc.)
 
+use std::str::FromStr;
+
 use anyhow::Result;
+use bip39::Mnemonic;
 use cashu::{MeltQuoteState, PaymentMethod};
+use cdk::amount::SplitTarget;
 use cdk::nuts::nut00::ProofsMethods;
-use cdk::wallet::SendOptions;
+use cdk::nuts::{BlindedMessage, CurrencyUnit, PreMintSecrets, State, SwapRequest, Token};
+use cdk::wallet::{ReceiveOptions, RecoveryOutcome, SendOptions, Wallet};
 use cdk::Amount;
+use cdk_common::wallet::{
+    OperationData, OperationKind, ProofInfo, ReceiveOperationData, ReceiveSagaState,
+    TransactionDirection, TransactionStatus, WalletSaga, WalletSagaState,
+};
 use cdk_fake_wallet::create_fake_invoice;
 use cdk_integration_tests::init_pure_tests::*;
+use uuid::Uuid;
 
 // =============================================================================
 // Saga-Specific Tests
@@ -670,6 +680,654 @@ async fn test_send_with_swap_then_receive() -> Result<()> {
     // wallet2 balance should be exactly the send amount
     let wallet2_balance = wallet2.total_balance().await?;
     assert_eq!(wallet2_balance, send_amount);
+
+    Ok(())
+}
+
+// =============================================================================
+// Receive Saga Recovery Tests
+// =============================================================================
+
+/// An externally spent token leaves a receive saga in `SwapRequested` after
+/// `receive` fails with `TokenAlreadySpent`. Recovery must mark the incoming
+/// transaction `Failed` and compensate rather than completing it.
+#[tokio::test]
+async fn test_receive_externally_spent_token_recovery_marks_failed() -> Result<()> {
+    use cdk::wallet::{ReceiveOptions, RecoveryOutcome};
+    use cdk_common::wallet::{TransactionDirection, TransactionStatus};
+
+    setup_tracing();
+    let mint = create_and_start_test_mint().await?;
+    let payer = create_test_wallet_for_mint(mint.clone()).await?;
+    let thief = create_test_wallet_for_mint(mint.clone()).await?;
+    let victim = create_test_wallet_for_mint(mint.clone()).await?;
+
+    fund_wallet(&payer, 1000, None).await?;
+
+    let send_amount = Amount::from(100);
+    let prepared = payer
+        .prepare_send(send_amount, SendOptions::default())
+        .await?;
+    let token_str = prepared.confirm(None).await?.to_string();
+
+    // Thief redeems the bearer token first.
+    let stolen = thief.receive(&token_str, ReceiveOptions::default()).await?;
+    assert_eq!(stolen, send_amount);
+    assert_eq!(thief.total_balance().await?, send_amount);
+
+    // Victim tries to receive the already-spent token.
+    let receive_err = victim
+        .receive(&token_str, ReceiveOptions::default())
+        .await
+        .expect_err("receiving an already-spent token must fail");
+    assert!(
+        matches!(receive_err, cdk::Error::TokenAlreadySpent),
+        "expected TokenAlreadySpent, got {receive_err:?}"
+    );
+    assert_eq!(victim.localstore.get_incomplete_sagas().await?.len(), 1);
+    let pending_txs = victim
+        .list_transactions(Some(TransactionDirection::Incoming))
+        .await?;
+    assert_eq!(pending_txs.len(), 1);
+    assert_eq!(pending_txs[0].status, TransactionStatus::Pending);
+
+    // Recovery queries the mint: inputs are spent, /restore returns no signatures.
+    let report = victim.recover_incomplete_sagas().await?;
+    assert_eq!(report.compensated, 1);
+    assert_eq!(report.recovered, 0);
+    assert_eq!(report.skipped, 0);
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.operations.len(), 1);
+    let operation = &report.operations[0];
+    assert_eq!(operation.outcome, RecoveryOutcome::SpentElsewhere);
+    assert_eq!(operation.token.as_deref(), Some(token_str.as_str()));
+    let mut expected_ys = pending_txs[0].ys.clone();
+    expected_ys.sort();
+    assert_eq!(operation.input_ys, expected_ys);
+    assert_eq!(Some(operation.operation_id), pending_txs[0].saga_id);
+
+    assert_eq!(victim.total_balance().await?, Amount::ZERO);
+    assert!(victim.localstore.get_incomplete_sagas().await?.is_empty());
+    assert!(victim
+        .localstore
+        .get_proofs(None, None, None, None)
+        .await?
+        .is_empty());
+
+    let txs = victim
+        .list_transactions(Some(TransactionDirection::Incoming))
+        .await?;
+    assert_eq!(txs.len(), 1);
+    assert_eq!(txs[0].status, TransactionStatus::Failed);
+
+    Ok(())
+}
+
+/// Repeated receive attempts on an externally spent token before recovery runs
+/// must mark every resulting incoming transaction `Failed` and never `Completed`.
+#[tokio::test]
+async fn test_receive_duplicate_externally_spent_attempts_mark_all_failed() -> Result<()> {
+    use cdk::wallet::{ReceiveOptions, RecoveryOutcome};
+    use cdk_common::wallet::{TransactionDirection, TransactionStatus};
+
+    setup_tracing();
+    let mint = create_and_start_test_mint().await?;
+    let payer = create_test_wallet_for_mint(mint.clone()).await?;
+    let thief = create_test_wallet_for_mint(mint.clone()).await?;
+    let victim = create_test_wallet_for_mint(mint.clone()).await?;
+
+    fund_wallet(&payer, 1000, None).await?;
+
+    let send_amount = Amount::from(100);
+    let prepared = payer
+        .prepare_send(send_amount, SendOptions::default())
+        .await?;
+    let token_str = prepared.confirm(None).await?.to_string();
+
+    thief.receive(&token_str, ReceiveOptions::default()).await?;
+
+    for _ in 0..2 {
+        let err = victim
+            .receive(&token_str, ReceiveOptions::default())
+            .await
+            .expect_err("receiving spent token must fail");
+        assert!(matches!(err, cdk::Error::TokenAlreadySpent));
+    }
+
+    let report = victim.recover_incomplete_sagas().await?;
+    assert_eq!(report.compensated, 2);
+    assert_eq!(report.recovered, 0);
+    assert_eq!(report.skipped, 0);
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.operations.len(), 2);
+    for operation in &report.operations {
+        assert_eq!(operation.outcome, RecoveryOutcome::SpentElsewhere);
+        assert_eq!(operation.token.as_deref(), Some(token_str.as_str()));
+    }
+
+    assert_eq!(victim.total_balance().await?, Amount::ZERO);
+    assert!(victim.localstore.get_incomplete_sagas().await?.is_empty());
+    assert!(victim
+        .localstore
+        .get_proofs(None, None, None, None)
+        .await?
+        .is_empty());
+
+    let txs = victim
+        .list_transactions(Some(TransactionDirection::Incoming))
+        .await?;
+    assert_eq!(txs.len(), 2);
+    for tx in txs {
+        assert_eq!(tx.status, TransactionStatus::Failed);
+    }
+
+    Ok(())
+}
+
+/// When the mint executes a receive swap and the response is lost before the
+/// wallet persists the new proofs, recovery restores the outputs via NUT-09
+/// `/v1/restore`, stores unspent proofs, and marks the transaction `Completed`.
+#[tokio::test]
+async fn test_receive_lost_response_recovers_via_mint_restore() -> Result<()> {
+    use std::collections::HashMap;
+    use std::str::FromStr;
+
+    use bip39::Mnemonic;
+    use cdk::amount::SplitTarget;
+    use cdk::nuts::{CurrencyUnit, PreMintSecrets, State, SwapRequest, Token};
+    use cdk::wallet::RecoveryOutcome;
+    use cdk_common::wallet::{
+        OperationData, ProofInfo, ReceiveOperationData, ReceiveSagaState, Transaction,
+        TransactionDirection, TransactionStatus, WalletSaga, WalletSagaState,
+    };
+
+    setup_tracing();
+    let mint = create_and_start_test_mint().await?;
+    let payer = create_test_wallet_for_mint(mint.clone()).await?;
+    let victim_seed = Mnemonic::generate(12)?.to_seed_normalized("");
+    let victim = create_test_wallet_for_mint_with_seed(mint.clone(), victim_seed).await?;
+
+    fund_wallet(&payer, 1000, None).await?;
+
+    let send_amount = Amount::from(100);
+    let prepared = payer
+        .prepare_send(send_amount, SendOptions::default())
+        .await?;
+    let token_str = prepared.confirm(None).await?.to_string();
+    let token = Token::from_str(&token_str)?;
+    let input_proofs = token.proofs(&mint.keysets().keysets)?;
+
+    let active_keyset = victim.active_keyset().await?;
+    let fee_and_amounts = victim
+        .get_keyset_fees_and_amounts_by_id(active_keyset.id)
+        .await?;
+    let premints = PreMintSecrets::from_seed(
+        active_keyset.id,
+        0,
+        &victim_seed,
+        send_amount,
+        &SplitTarget::None,
+        &fee_and_amounts,
+    )?;
+    let outputs = premints.blinded_messages();
+    let output_count = outputs.len() as u32;
+    victim
+        .localstore
+        .increment_keyset_counter(&active_keyset.id, output_count)
+        .await?;
+
+    let saga_id = uuid::Uuid::now_v7();
+    let pending_infos: Vec<ProofInfo> = input_proofs
+        .iter()
+        .cloned()
+        .map(|proof| {
+            ProofInfo::new_with_operations(
+                proof,
+                victim.mint_url.clone(),
+                State::Pending,
+                CurrencyUnit::Sat,
+                Some(saga_id),
+                None,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let input_ys: Vec<_> = pending_infos.iter().map(|info| info.y).collect();
+    victim
+        .localstore
+        .update_proofs(pending_infos, vec![])
+        .await?;
+    victim
+        .localstore
+        .add_saga(WalletSaga::new(
+            saga_id,
+            WalletSagaState::Receive(ReceiveSagaState::SwapRequested),
+            send_amount,
+            victim.mint_url.clone(),
+            CurrencyUnit::Sat,
+            OperationData::Receive(ReceiveOperationData {
+                token: Some(token_str),
+                counter_start: Some(0),
+                counter_end: Some(output_count),
+                amount: Some(send_amount),
+                blinded_messages: Some(outputs.clone()),
+            }),
+        ))
+        .await?;
+    victim
+        .localstore
+        .add_transaction(Transaction {
+            mint_url: victim.mint_url.clone(),
+            direction: TransactionDirection::Incoming,
+            amount: send_amount,
+            fee: Amount::ZERO,
+            unit: CurrencyUnit::Sat,
+            ys: input_ys,
+            timestamp: 1,
+            memo: None,
+            metadata: HashMap::new(),
+            quote_id: None,
+            payment_request: None,
+            payment_proof: None,
+            payment_method: None,
+            saga_id: Some(saga_id),
+            status: TransactionStatus::Pending,
+        })
+        .await?;
+
+    // Execute the swap at the mint and drop the response to simulate a crash/network drop.
+    let _dropped_response = mint
+        .process_swap_request(SwapRequest::new(input_proofs, outputs))
+        .await?;
+    assert_eq!(victim.total_balance().await?, Amount::ZERO);
+
+    let report = victim.recover_incomplete_sagas().await?;
+    assert_eq!(report.recovered, 1);
+    assert_eq!(report.compensated, 0);
+    assert_eq!(report.skipped, 0);
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.operations.len(), 1);
+    assert_eq!(report.operations[0].operation_id, saga_id);
+    assert_eq!(report.operations[0].outcome, RecoveryOutcome::Completed);
+
+    assert_eq!(victim.total_balance().await?, send_amount);
+    assert!(victim.localstore.get_incomplete_sagas().await?.is_empty());
+
+    let txs = victim
+        .list_transactions(Some(TransactionDirection::Incoming))
+        .await?;
+    assert_eq!(txs.len(), 1);
+    assert_eq!(txs[0].status, TransactionStatus::Completed);
+
+    Ok(())
+}
+
+/// If the wallet crashes after persisting the new receive outputs but before
+/// finalizing the transaction and deleting the saga, recovery finishes cleanly
+/// without duplicating or corrupting proofs.
+#[tokio::test]
+async fn test_receive_recovery_idempotent_after_outputs_persisted() -> Result<()> {
+    use std::collections::HashMap;
+    use std::str::FromStr;
+
+    use bip39::Mnemonic;
+    use cdk::amount::SplitTarget;
+    use cdk::dhke::construct_proofs;
+    use cdk::nuts::{CurrencyUnit, PreMintSecrets, State, SwapRequest, Token};
+    use cdk_common::wallet::{
+        OperationData, ProofInfo, ReceiveOperationData, ReceiveSagaState, Transaction,
+        TransactionDirection, TransactionStatus, WalletSaga, WalletSagaState,
+    };
+
+    setup_tracing();
+    let mint = create_and_start_test_mint().await?;
+    let payer = create_test_wallet_for_mint(mint.clone()).await?;
+    let victim_seed = Mnemonic::generate(12)?.to_seed_normalized("");
+    let victim = create_test_wallet_for_mint_with_seed(mint.clone(), victim_seed).await?;
+
+    fund_wallet(&payer, 1000, None).await?;
+
+    let send_amount = Amount::from(100);
+    let prepared = payer
+        .prepare_send(send_amount, SendOptions::default())
+        .await?;
+    let token_str = prepared.confirm(None).await?.to_string();
+    let token = Token::from_str(&token_str)?;
+    let input_proofs = token.proofs(&mint.keysets().keysets)?;
+    let input_ys = input_proofs.ys()?;
+
+    let active_keyset = victim.active_keyset().await?;
+    let fee_and_amounts = victim
+        .get_keyset_fees_and_amounts_by_id(active_keyset.id)
+        .await?;
+    let premints = PreMintSecrets::from_seed(
+        active_keyset.id,
+        0,
+        &victim_seed,
+        send_amount,
+        &SplitTarget::None,
+        &fee_and_amounts,
+    )?;
+    let outputs = premints.blinded_messages();
+    let output_count = outputs.len() as u32;
+
+    let swap_response = mint
+        .process_swap_request(SwapRequest::new(input_proofs, outputs.clone()))
+        .await?;
+    let new_proofs = construct_proofs(
+        swap_response.signatures,
+        premints.rs(),
+        premints.secrets(),
+        &active_keyset.keys,
+    )?;
+    let new_proof_infos: Vec<ProofInfo> = new_proofs
+        .into_iter()
+        .map(|proof| {
+            ProofInfo::new(
+                proof,
+                victim.mint_url.clone(),
+                State::Unspent,
+                CurrencyUnit::Sat,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // Persist outputs as if `update_proofs(recv_proof_infos, proofs_ys)` finished,
+    // while the saga and pending transaction were not yet updated.
+    victim
+        .localstore
+        .update_proofs(new_proof_infos, vec![])
+        .await?;
+
+    let saga_id = uuid::Uuid::now_v7();
+    victim
+        .localstore
+        .add_saga(WalletSaga::new(
+            saga_id,
+            WalletSagaState::Receive(ReceiveSagaState::SwapRequested),
+            send_amount,
+            victim.mint_url.clone(),
+            CurrencyUnit::Sat,
+            OperationData::Receive(ReceiveOperationData {
+                token: Some(token_str),
+                counter_start: Some(0),
+                counter_end: Some(output_count),
+                amount: Some(send_amount),
+                blinded_messages: Some(outputs),
+            }),
+        ))
+        .await?;
+    victim
+        .localstore
+        .add_transaction(Transaction {
+            mint_url: victim.mint_url.clone(),
+            direction: TransactionDirection::Incoming,
+            amount: send_amount,
+            fee: Amount::ZERO,
+            unit: CurrencyUnit::Sat,
+            ys: input_ys,
+            timestamp: 1,
+            memo: None,
+            metadata: HashMap::new(),
+            quote_id: None,
+            payment_request: None,
+            payment_proof: None,
+            payment_method: None,
+            saga_id: Some(saga_id),
+            status: TransactionStatus::Pending,
+        })
+        .await?;
+
+    let report = victim.recover_incomplete_sagas().await?;
+    assert_eq!(report.recovered, 1);
+    assert_eq!(report.compensated, 0);
+    assert_eq!(report.skipped, 0);
+    assert_eq!(report.failed, 0);
+
+    assert_eq!(victim.total_balance().await?, send_amount);
+    assert!(victim.localstore.get_incomplete_sagas().await?.is_empty());
+
+    let txs = victim
+        .list_transactions(Some(TransactionDirection::Incoming))
+        .await?;
+    assert_eq!(txs.len(), 1);
+    assert_eq!(txs[0].status, TransactionStatus::Completed);
+
+    // Subsequent recovery pass is a clean no-op.
+    let second_report = victim.recover_incomplete_sagas().await?;
+    assert!(second_report.is_empty());
+
+    Ok(())
+}
+
+/// Send `amount` from `payer` and return the token.
+async fn send_token(payer: &Wallet, amount: Amount) -> Result<String> {
+    let prepared = payer.prepare_send(amount, SendOptions::default()).await?;
+    Ok(prepared.confirm(None).await?.to_string())
+}
+
+/// Send `amount` from `wallet`, let `recipient` claim it, and let `wallet` see
+/// the claim, which deletes the spent proofs.
+async fn spend_and_prune(wallet: &Wallet, recipient: &Wallet, amount: Amount) -> Result<()> {
+    let prepared = wallet.prepare_send(amount, SendOptions::default()).await?;
+    let send_id = prepared.operation_id();
+    let token = prepared.confirm(None).await?.to_string();
+    recipient.receive(&token, ReceiveOptions::default()).await?;
+    assert!(wallet.check_send_status(send_id).await?);
+    Ok(())
+}
+
+/// The saga that a receive leaves behind when it stops after sending its swap
+/// request. `outputs` use the first counters of the wallet.
+fn interrupted_receive_saga(
+    wallet: &Wallet,
+    saga_id: Uuid,
+    amount: Amount,
+    outputs: Vec<BlindedMessage>,
+) -> WalletSaga {
+    WalletSaga::new(
+        saga_id,
+        WalletSagaState::Receive(ReceiveSagaState::SwapRequested),
+        amount,
+        wallet.mint_url.clone(),
+        CurrencyUnit::Sat,
+        OperationData::Receive(ReceiveOperationData {
+            token: None,
+            counter_start: Some(0),
+            counter_end: Some(outputs.len() as u32),
+            amount: Some(amount),
+            blinded_messages: Some(outputs),
+        }),
+    )
+}
+
+/// Receive `token`, then put the wallet back to where a crash after storing the
+/// outputs, but before completing the transaction, leaves it.
+async fn receive_and_crash_after_storing_outputs(
+    wallet: &Wallet,
+    seed: &[u8; 64],
+    token: &str,
+) -> Result<()> {
+    let amount = wallet.receive(token, ReceiveOptions::default()).await?;
+
+    let stored = wallet.localstore.get_proofs(None, None, None, None).await?;
+    let keyset_id = stored[0].proof.keyset_id;
+    let mut outputs =
+        PreMintSecrets::restore_batch(keyset_id, seed, 0, stored.len() as u32)?.blinded_messages();
+    for info in stored {
+        let index = info.derivation_index.expect("outputs are deterministic");
+        outputs[index as usize].amount = info.proof.amount;
+    }
+
+    let mut transactions = wallet
+        .list_transactions(Some(TransactionDirection::Incoming))
+        .await?;
+    assert_eq!(transactions.len(), 1);
+    let mut transaction = transactions.remove(0);
+    let saga_id = transaction.saga_id.expect("a receive records its saga");
+    transaction.status = TransactionStatus::Pending;
+    wallet.localstore.add_transaction(transaction).await?;
+    wallet
+        .localstore
+        .add_saga(interrupted_receive_saga(wallet, saga_id, amount, outputs))
+        .await?;
+    Ok(())
+}
+
+/// Recover the only incomplete receive and check that it is reported and
+/// recorded as completed.
+async fn assert_receive_recovers_as_completed(wallet: &Wallet) -> Result<()> {
+    let report = wallet.recover_incomplete_sagas().await?;
+    let outcomes: Vec<_> = report.operations.iter().map(|o| o.outcome).collect();
+    assert_eq!(outcomes, vec![RecoveryOutcome::Completed]);
+
+    assert!(wallet.localstore.get_incomplete_sagas().await?.is_empty());
+    let transactions = wallet
+        .list_transactions(Some(TransactionDirection::Incoming))
+        .await?;
+    assert_eq!(transactions.len(), 1);
+    assert_eq!(transactions[0].status, TransactionStatus::Completed);
+    Ok(())
+}
+
+/// The wallet deletes spent proofs, so once it has spent every output of a
+/// receive nothing in the store shows that they were ever there. Recovery must
+/// not bring them back.
+#[tokio::test]
+async fn test_receive_recovery_does_not_bring_back_spent_outputs() -> Result<()> {
+    setup_tracing();
+    let mint = create_and_start_test_mint().await?;
+    let payer = create_test_wallet_for_mint(mint.clone()).await?;
+    let seed = Mnemonic::generate(12)?.to_seed_normalized("");
+    let wallet = create_test_wallet_for_mint_with_seed(mint.clone(), seed).await?;
+    fund_wallet(&payer, 1000, None).await?;
+
+    let amount = Amount::from(100);
+    let token = send_token(&payer, amount).await?;
+    receive_and_crash_after_storing_outputs(&wallet, &seed, &token).await?;
+    spend_and_prune(&wallet, &payer, amount).await?;
+    assert_eq!(wallet.total_balance().await?, Amount::ZERO);
+
+    assert_receive_recovers_as_completed(&wallet).await?;
+
+    assert_eq!(wallet.total_balance().await?, Amount::ZERO);
+    assert!(wallet.get_unspent_proofs().await?.is_empty());
+
+    Ok(())
+}
+
+/// The response of the swap was lost, and another wallet with the same seed
+/// spent some of the outputs. Recovery stores the rest.
+#[tokio::test]
+async fn test_receive_recovery_restores_only_unspent_outputs() -> Result<()> {
+    setup_tracing();
+    let mint = create_and_start_test_mint().await?;
+    let payer = create_test_wallet_for_mint(mint.clone()).await?;
+    let seed = Mnemonic::generate(12)?.to_seed_normalized("");
+    let wallet = create_test_wallet_for_mint_with_seed(mint.clone(), seed).await?;
+    let same_seed = create_test_wallet_for_mint_with_seed(mint.clone(), seed).await?;
+    fund_wallet(&payer, 1000, None).await?;
+
+    let amount = Amount::from(100);
+    let token = Token::from_str(&send_token(&payer, amount).await?)?;
+    let inputs = token.proofs(&mint.keysets().keysets)?;
+    let keyset_id = wallet.active_keyset().await?.id;
+    let outputs = PreMintSecrets::from_seed(
+        keyset_id,
+        0,
+        &seed,
+        amount,
+        &SplitTarget::None,
+        &wallet.get_keyset_fees_and_amounts_by_id(keyset_id).await?,
+    )?
+    .blinded_messages();
+    let saga_id = Uuid::now_v7();
+    let pending_inputs = inputs
+        .iter()
+        .map(|proof| {
+            ProofInfo::new_with_operations(
+                proof.clone(),
+                wallet.mint_url.clone(),
+                State::Pending,
+                CurrencyUnit::Sat,
+                Some(saga_id),
+                None,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    wallet
+        .localstore
+        .update_proofs(pending_inputs, vec![])
+        .await?;
+    wallet
+        .localstore
+        .add_saga(interrupted_receive_saga(
+            &wallet,
+            saga_id,
+            amount,
+            outputs.clone(),
+        ))
+        .await?;
+    let _lost_response = mint
+        .process_swap_request(SwapRequest::new(inputs, outputs))
+        .await?;
+
+    // The outputs are 64 + 32 + 4.
+    same_seed.restore().await?;
+    spend_and_prune(&same_seed, &payer, Amount::from(36)).await?;
+
+    assert_receive_recovers_as_completed(&wallet).await?;
+
+    let remaining = Amount::from(64);
+    assert_eq!(wallet.total_balance().await?, remaining);
+    // The mint still accepts what the wallet reports as its balance.
+    let token = send_token(&wallet, remaining).await?;
+    assert_eq!(
+        payer.receive(&token, ReceiveOptions::default()).await?,
+        remaining
+    );
+
+    Ok(())
+}
+
+/// Only some outputs are stored, and a pending send holds one of those. Recovery
+/// adds the missing output and leaves the send alone.
+#[tokio::test]
+async fn test_receive_recovery_completes_partly_stored_outputs() -> Result<()> {
+    setup_tracing();
+    let mint = create_and_start_test_mint().await?;
+    let payer = create_test_wallet_for_mint(mint.clone()).await?;
+    let seed = Mnemonic::generate(12)?.to_seed_normalized("");
+    let wallet = create_test_wallet_for_mint_with_seed(mint.clone(), seed).await?;
+    fund_wallet(&payer, 1000, None).await?;
+
+    let token = send_token(&payer, Amount::from(100)).await?;
+    receive_and_crash_after_storing_outputs(&wallet, &seed, &token).await?;
+
+    let sent = Token::from_str(&send_token(&wallet, Amount::from(4)).await?)?
+        .proofs(&mint.keysets().keysets)?
+        .ys()?;
+    let sent_before = wallet.localstore.get_proofs_by_ys(sent.clone()).await?;
+    assert_eq!(sent_before.len(), sent.len());
+    let missing = wallet.get_unspent_proofs().await?.remove(0);
+    wallet
+        .localstore
+        .update_proofs(vec![], vec![missing.y()?])
+        .await?;
+    assert_eq!(
+        wallet.total_balance().await?,
+        Amount::from(96) - missing.amount
+    );
+
+    let report = wallet.recover_incomplete_sagas().await?;
+    let receive = report
+        .operations
+        .iter()
+        .find(|operation| operation.kind == OperationKind::Receive)
+        .expect("the receive is reported");
+    assert_eq!(receive.outcome, RecoveryOutcome::Completed);
+
+    assert_eq!(wallet.total_balance().await?, Amount::from(96));
+    assert_eq!(wallet.localstore.get_proofs_by_ys(sent).await?, sent_before);
 
     Ok(())
 }

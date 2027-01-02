@@ -79,7 +79,7 @@ pub fn encode_key_set_info(info: KeySetInfo) -> Result<String, FfiError> {
 }
 
 /// FFI-compatible PublicKey
-#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 #[serde(transparent)]
 pub struct PublicKey {
     /// Hex-encoded public key

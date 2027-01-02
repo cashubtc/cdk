@@ -28,6 +28,11 @@ async fn main() -> anyhow::Result<()> {
     let report = wallet.recover_incomplete_sagas().await?;
     println!("Recovered: {}, Compensated: {}, Skipped: {}, Failed: {}",
         report.recovered, report.compensated, report.skipped, report.failed);
+    for operation in &report.operations {
+        // `RecoveryOutcome::SpentElsewhere` means a receive got nothing because
+        // its token had already been spent.
+        println!("{} {}: {:?}", operation.kind, operation.operation_id, operation.outcome);
+    }
 
     // Optional: Check and mint pending mint quotes (makes network calls)
     let minted = wallet.mint_unissued_quotes().await?;
