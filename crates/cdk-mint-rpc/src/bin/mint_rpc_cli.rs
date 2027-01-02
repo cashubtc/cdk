@@ -101,6 +101,8 @@ enum Commands {
     UpdateMeltMethod(subcommands::UpdateMeltMethodCommand),
     /// Enable or disable minting and melting
     UpdateDisabled(subcommands::UpdateDisabledCommand),
+    /// List payment backends, what each one is, and the units and methods it serves
+    ListPaymentBackends,
     /// Update quote ttl
     UpdateQuoteTtl(subcommands::UpdateQuoteTtlCommand),
     /// Get quote ttl
@@ -229,6 +231,10 @@ async fn main() -> Result<()> {
         Commands::UpdateDisabled(sub_command_args) => {
             let mut payment_method_client = PaymentMethodServiceClient::new(channel);
             subcommands::update_disabled(&mut payment_method_client, &sub_command_args).await?;
+        }
+        Commands::ListPaymentBackends => {
+            let mut payment_method_client = PaymentMethodServiceClient::new(channel);
+            subcommands::list_payment_backends(&mut payment_method_client).await?;
         }
         Commands::GetQuoteTtl => {
             let mut quote_client = QuoteServiceClient::new(channel);
