@@ -419,8 +419,8 @@ impl PubSubManager {
     /// Connection state of the notification bus: `None` without a bus.
     ///
     /// Events from peers may have been missed whenever it changes or is
-    /// notified, and while it is `Some(false)`, so connections served by this
-    /// instance then have to resubscribe from the database.
+    /// notified, and while it is `Some(false)`, so subscribers served by this
+    /// instance then need the current state from the database.
     pub fn bus_status(&self) -> watch::Receiver<Option<bool>> {
         let mut status = self.bus_status.clone();
         status.mark_unchanged();
