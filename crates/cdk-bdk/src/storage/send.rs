@@ -4,13 +4,114 @@ use uuid::Uuid;
 
 use super::{
     outpoint_to_key, BdkStorage, FailedSendAttemptRecord, FinalizedSendIntentRecord, BDK_NAMESPACE,
-    FINALIZED_INTENT_NAMESPACE, FINALIZED_SEND_INTENT_QUOTE_ID_NAMESPACE, SEND_INTENT_NAMESPACE,
+    FAILED_SEND_ATTEMPT_NAMESPACE, FINALIZED_INTENT_NAMESPACE,
+    FINALIZED_SEND_INTENT_QUOTE_ID_NAMESPACE, SEND_BATCH_NAMESPACE, SEND_INTENT_NAMESPACE,
     SEND_INTENT_QUOTE_ID_NAMESPACE, SEND_OUTPOINT_QUOTE_ID_BACKFILL_KEY,
     SEND_OUTPOINT_QUOTE_ID_NAMESPACE, STORAGE_MIGRATION_NAMESPACE,
 };
 use crate::error::Error;
 use crate::send::batch_transaction::record::{SendBatchRecord, SendBatchState};
 use crate::send::payment_intent::record::{SendIntentRecord, SendIntentState};
+
+enum FailIntentInTxOutcome {
+    Missing,
+    Ineligible,
+    CasConflict,
+    Failed { quote_id: String },
+}
+
+async fn fail_intent_in_tx(
+    tx: &mut (dyn cdk_common::database::KVStoreTransaction<cdk_common::database::Error>
+              + Send
+              + Sync),
+    intent_id: Uuid,
+    expected_batch_id: Option<Uuid>,
+    reason: &str,
+    failed_at: u64,
+) -> Result<FailIntentInTxOutcome, Error> {
+    let key = intent_id.to_string();
+    let Some(current_bytes) = tx
+        .kv_read(BDK_NAMESPACE, SEND_INTENT_NAMESPACE, &key)
+        .await
+        .map_err(Error::from)?
+    else {
+        return Ok(FailIntentInTxOutcome::Missing);
+    };
+
+    let mut intent: SendIntentRecord = serde_json::from_slice(&current_bytes)?;
+    let (created_at, previous_outpoint) = match (&intent.state, expected_batch_id) {
+        (SendIntentState::Pending { created_at }, None) => (*created_at, None),
+        (
+            SendIntentState::Batched {
+                batch_id,
+                created_at,
+            },
+            Some(expected),
+        ) if *batch_id == expected => (*created_at, None),
+        (
+            SendIntentState::AwaitingConfirmation {
+                batch_id,
+                outpoint,
+                created_at,
+                ..
+            },
+            Some(expected),
+        ) if *batch_id == expected => (*created_at, Some(outpoint.clone())),
+        _ => return Ok(FailIntentInTxOutcome::Ineligible),
+    };
+
+    intent.state = SendIntentState::Failed {
+        reason: reason.to_string(),
+        created_at,
+        failed_at,
+    };
+    let serialized_intent = serde_json::to_vec(&intent)?;
+
+    let updated = tx
+        .kv_write_if_equals(
+            BDK_NAMESPACE,
+            SEND_INTENT_NAMESPACE,
+            &key,
+            &current_bytes,
+            &serialized_intent,
+        )
+        .await
+        .map_err(Error::from)?;
+    if !updated {
+        return Ok(FailIntentInTxOutcome::CasConflict);
+    }
+
+    if let Some(outpoint) = previous_outpoint {
+        tx.kv_remove(
+            BDK_NAMESPACE,
+            SEND_OUTPOINT_QUOTE_ID_NAMESPACE,
+            &outpoint_to_key(&outpoint),
+        )
+        .await
+        .map_err(Error::from)?;
+    }
+
+    let attempt = FailedSendAttemptRecord {
+        attempt_id: Uuid::new_v4(),
+        intent_id,
+        quote_id: intent.quote_id.clone(),
+        reason: reason.to_string(),
+        failed_at,
+    };
+    let serialized_attempt = serde_json::to_vec(&attempt)?;
+    tx.kv_write(
+        BDK_NAMESPACE,
+        FAILED_SEND_ATTEMPT_NAMESPACE,
+        &attempt.attempt_id.to_string(),
+        &serialized_attempt,
+    )
+    .await
+    .map_err(Error::from)?;
+
+    Ok(FailIntentInTxOutcome::Failed {
+        quote_id: intent.quote_id,
+    })
+}
 
 impl BdkStorage {
     // ── Send Intent storage ──────────────────────────────────────────
@@ -258,6 +359,207 @@ impl BdkStorage {
             .map_err(Error::from)?;
         }
         tx.commit().await.map_err(Error::from)
+    }
+
+    /// Atomically transition a `Batched` intent belonging to `expected_batch_id`
+    /// into `AwaitingConfirmation` and record its send outpoint index.
+    ///
+    /// Returns `Ok(true)` if the transition was applied or if the stored intent
+    /// is already `AwaitingConfirmation` with matching `(expected_batch_id,
+    /// txid, outpoint, fee_contribution_sat)` (idempotent concurrent repair).
+    /// Returns `Ok(false)` if the stored intent is in a different state or
+    /// mismatched, or `Err(Error::SendIntentNotFound)` if the active intent was
+    /// already finalized/deleted before the transaction started.
+    pub async fn transition_batched_intent_to_awaiting(
+        &self,
+        intent_id: &Uuid,
+        expected_batch_id: Uuid,
+        txid: String,
+        outpoint: String,
+        fee_contribution_sat: u64,
+    ) -> Result<bool, Error> {
+        let matches_target = |state: &SendIntentState| {
+            matches!(
+                state,
+                SendIntentState::AwaitingConfirmation {
+                    batch_id,
+                    txid: stored_txid,
+                    outpoint: stored_outpoint,
+                    fee_contribution_sat: stored_fee,
+                    ..
+                } if *batch_id == expected_batch_id
+                    && *stored_txid == txid
+                    && *stored_outpoint == outpoint
+                    && *stored_fee == fee_contribution_sat
+            )
+        };
+
+        let key = intent_id.to_string();
+        let mut tx = self
+            .kv_store
+            .begin_transaction()
+            .await
+            .map_err(Error::from)?;
+
+        let Some(current_bytes) = tx
+            .kv_read(BDK_NAMESPACE, SEND_INTENT_NAMESPACE, &key)
+            .await
+            .map_err(Error::from)?
+        else {
+            tx.rollback().await.map_err(Error::from)?;
+            return Err(Error::SendIntentNotFound(*intent_id));
+        };
+
+        let mut intent: SendIntentRecord = serde_json::from_slice(&current_bytes)?;
+        if matches_target(&intent.state) {
+            tx.rollback().await.map_err(Error::from)?;
+            return Ok(true);
+        }
+        let created_at = match intent.state {
+            SendIntentState::Batched {
+                batch_id,
+                created_at,
+            } if batch_id == expected_batch_id => created_at,
+            _ => {
+                tx.rollback().await.map_err(Error::from)?;
+                return Ok(false);
+            }
+        };
+
+        intent.state = SendIntentState::AwaitingConfirmation {
+            batch_id: expected_batch_id,
+            txid: txid.clone(),
+            outpoint: outpoint.clone(),
+            fee_contribution_sat,
+            created_at,
+        };
+        let serialized = serde_json::to_vec(&intent)?;
+
+        let updated = tx
+            .kv_write_if_equals(
+                BDK_NAMESPACE,
+                SEND_INTENT_NAMESPACE,
+                &key,
+                &current_bytes,
+                &serialized,
+            )
+            .await
+            .map_err(Error::from)?;
+        if !updated {
+            tx.rollback().await.map_err(Error::from)?;
+            // If a concurrent reconciliation repair already committed the exact
+            // same AwaitingConfirmation state, treat this transition as idempotent.
+            let idempotent = self
+                .get_send_intent(intent_id)
+                .await?
+                .is_some_and(|current| matches_target(&current.state));
+            return Ok(idempotent);
+        }
+
+        tx.kv_write(
+            BDK_NAMESPACE,
+            SEND_OUTPOINT_QUOTE_ID_NAMESPACE,
+            &outpoint_to_key(&outpoint),
+            intent.quote_id.as_bytes(),
+        )
+        .await
+        .map_err(Error::from)?;
+        tx.commit().await.map_err(Error::from)?;
+        Ok(true)
+    }
+
+    /// Atomically transition a `Pending` send intent to `Failed` and write a
+    /// [`FailedSendAttemptRecord`] in a single KV transaction.
+    ///
+    /// Returns `Ok(false)` without mutating storage if the intent is no longer
+    /// `Pending`.
+    pub async fn fail_send_intent(
+        &self,
+        intent_id: &Uuid,
+        reason: String,
+        failed_at: u64,
+    ) -> Result<bool, Error> {
+        let mut tx = self
+            .kv_store
+            .begin_transaction()
+            .await
+            .map_err(Error::from)?;
+
+        match fail_intent_in_tx(tx.as_mut(), *intent_id, None, &reason, failed_at).await? {
+            FailIntentInTxOutcome::Missing => {
+                tx.rollback().await.map_err(Error::from)?;
+                Err(Error::SendIntentNotFound(*intent_id))
+            }
+            FailIntentInTxOutcome::Ineligible | FailIntentInTxOutcome::CasConflict => {
+                tx.rollback().await.map_err(Error::from)?;
+                Ok(false)
+            }
+            FailIntentInTxOutcome::Failed { .. } => {
+                tx.commit().await.map_err(Error::from)?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Atomically fail all eligible member intents of a conflicted `Broadcast`
+    /// batch, remove their active send outpoint index entries, write
+    /// [`FailedSendAttemptRecord`] tombstones, and delete the batch record in a
+    /// single KV transaction.
+    ///
+    /// Committing all member failures together with batch retirement guarantees
+    /// that a conflicted batch can never remain eligible for rebroadcast after
+    /// any terminal intent failure is exposed to the mint.
+    ///
+    /// Returns the quote IDs of the intents transitioned to `Failed`.
+    pub async fn retire_conflicted_batch(
+        &self,
+        batch_id: Uuid,
+        intent_ids: &[Uuid],
+        reason: String,
+        failed_at: u64,
+    ) -> Result<Vec<String>, Error> {
+        let batch_key = batch_id.to_string();
+        let mut tx = self
+            .kv_store
+            .begin_transaction()
+            .await
+            .map_err(Error::from)?;
+
+        let Some(batch_bytes) = tx
+            .kv_read(BDK_NAMESPACE, SEND_BATCH_NAMESPACE, &batch_key)
+            .await
+            .map_err(Error::from)?
+        else {
+            tx.rollback().await.map_err(Error::from)?;
+            return Ok(Vec::new());
+        };
+        let batch: SendBatchRecord = serde_json::from_slice(&batch_bytes)?;
+        if !matches!(batch.state, SendBatchState::Broadcast { .. }) {
+            tx.rollback().await.map_err(Error::from)?;
+            return Ok(Vec::new());
+        }
+
+        let mut failed_quote_ids = Vec::new();
+        for &intent_id in intent_ids {
+            match fail_intent_in_tx(tx.as_mut(), intent_id, Some(batch_id), &reason, failed_at)
+                .await?
+            {
+                FailIntentInTxOutcome::Missing | FailIntentInTxOutcome::Ineligible => continue,
+                FailIntentInTxOutcome::CasConflict => {
+                    tx.rollback().await.map_err(Error::from)?;
+                    return Err(Error::Wallet(format!(
+                        "Concurrent state change while retiring conflicted batch {batch_id} intent {intent_id}"
+                    )));
+                }
+                FailIntentInTxOutcome::Failed { quote_id } => failed_quote_ids.push(quote_id),
+            }
+        }
+
+        tx.kv_remove(BDK_NAMESPACE, SEND_BATCH_NAMESPACE, &batch_key)
+            .await
+            .map_err(Error::from)?;
+        tx.commit().await.map_err(Error::from)?;
+        Ok(failed_quote_ids)
     }
 
     /// Delete a send intent

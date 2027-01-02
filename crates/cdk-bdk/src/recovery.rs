@@ -63,6 +63,58 @@ impl CdkBdk {
         }
     }
 
+    async fn broadcast_recovered_batch(
+        &self,
+        batch_id: Uuid,
+        txid: &str,
+        tx: Transaction,
+        context: &str,
+    ) {
+        let batch_lock = self.batch_lifecycle_lock(batch_id).await;
+        let batch_guard = batch_lock.lock_owned().await;
+
+        let cached_conflict = {
+            let wallet_with_db = self.wallet_with_db.lock().await;
+            // Defer startup broadcast on ANY cached confirmed conflict
+            // (min_confs = 1), separate from the `num_confs` terminal failure
+            // threshold, so a below-threshold conflict is neither broadcast
+            // prematurely nor stranded if chain sync reorgs it out.
+            self.find_any_confirmed_conflict(&wallet_with_db.wallet, &tx)
+        };
+        if let Some(conflicting_txid) = cached_conflict {
+            tracing::info!(
+                batch_id = %batch_id,
+                txid = %txid,
+                conflicting_txid = %conflicting_txid,
+                "{context}: deferring batch with cached confirmed conflict to post-sync reconciliation"
+            );
+            return;
+        }
+
+        tracing::info!(batch_id = %batch_id, txid = %txid, "{context}: broadcasting recovered batch");
+        self.apply_recovered_send_tx(batch_id, context, &tx).await;
+
+        match self.broadcast_transaction_with_guard(tx, batch_guard).await {
+            Ok(BroadcastOutcome::Accepted) => {}
+            Ok(BroadcastOutcome::AlreadyKnown) => {
+                tracing::info!(
+                    batch_id = %batch_id,
+                    txid = %txid,
+                    "{context}: recovered tx was already known to backend"
+                );
+            }
+            Err(failure) => {
+                self.defer_rejected_broadcast(batch_id, &failure).await;
+                self.log_broadcast_failure(
+                    &format!("{context} broadcast failed"),
+                    batch_id,
+                    txid,
+                    &failure,
+                );
+            }
+        }
+    }
+
     fn log_batch_recovery_invariants(
         &self,
         batch_id: Uuid,
@@ -425,68 +477,25 @@ impl CdkBdk {
                         continue;
                     }
 
-                    tracing::info!(
-                        "Recovering signed batch {} by promoting to Broadcast and broadcasting transaction {}",
+                    self.broadcast_recovered_batch(
                         batch_record.batch_id,
-                        txid_str
-                    );
-
-                    self.apply_recovered_send_tx(
-                        batch_record.batch_id,
+                        &txid_str,
+                        tx,
                         "Signed batch recovery",
-                        &tx,
                     )
                     .await;
-
-                    match self.broadcast_transaction_internal(tx).await {
-                        Ok(BroadcastOutcome::Accepted) => {}
-                        Ok(BroadcastOutcome::AlreadyKnown) => {
-                            tracing::info!(
-                                "Recovered signed batch {} txid {} was already known to backend",
-                                batch_record.batch_id,
-                                txid_str
-                            );
-                        }
-                        Err(failure) => {
-                            self.log_broadcast_failure(
-                                "Signed batch recovery broadcast failed",
-                                batch_record.batch_id,
-                                &txid_str,
-                                &failure,
-                            );
-                        }
-                    }
                 }
                 SendBatchState::Broadcast { txid, tx_bytes, .. } => {
                     if let Ok(tx) =
                         bdk_wallet::bitcoin::consensus::deserialize::<Transaction>(&tx_bytes)
                     {
-                        // Broadcast state is persisted before the network send,
-                        // so recovery intentionally retries rebroadcast here if a
-                        // crash happened after persistence but before backend
-                        // acceptance was observed.
-                        tracing::info!("Re-broadcasting batch {} during recovery", txid);
-                        self.apply_recovered_send_tx(
+                        self.broadcast_recovered_batch(
                             batch_record.batch_id,
+                            &txid,
+                            tx,
                             "Broadcast batch recovery",
-                            &tx,
                         )
                         .await;
-
-                        match self.broadcast_transaction_internal(tx).await {
-                            Ok(BroadcastOutcome::Accepted) => {}
-                            Ok(BroadcastOutcome::AlreadyKnown) => {
-                                tracing::info!("Recovery rebroadcast tx {} already known", txid);
-                            }
-                            Err(failure) => {
-                                self.log_broadcast_failure(
-                                    "Broadcast batch recovery rebroadcast failed",
-                                    batch_record.batch_id,
-                                    &txid,
-                                    &failure,
-                                );
-                            }
-                        }
                     }
                 }
             }

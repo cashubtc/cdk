@@ -122,6 +122,12 @@ pub(crate) enum BroadcastOutcome {
     AlreadyKnown,
 }
 
+/// Owned by the transport until submission finishes, even if its caller times out.
+pub(crate) struct BroadcastGuards {
+    pub(crate) _batch: tokio::sync::OwnedMutexGuard<()>,
+    pub(crate) _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
 /// Classification for broadcast errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BroadcastErrorKind {
@@ -203,17 +209,44 @@ impl ChainSource {
         }
     }
 
-    pub(crate) async fn broadcast(
+    pub(crate) async fn broadcast_with_options(
         &self,
         tx: Transaction,
+        deadline: Option<std::time::Instant>,
+        cancel_token: Option<CancellationToken>,
+        #[cfg(feature = "electrum")] electrum_cache: Option<electrum::ElectrumBroadcastCache>,
+        guards: Option<crate::chain::BroadcastGuards>,
     ) -> Result<BroadcastOutcome, BroadcastFailure> {
         match self {
             #[cfg(feature = "esplora")]
-            ChainSource::Esplora(config) => esplora::broadcast_esplora(config, tx).await,
+            ChainSource::Esplora(config) => {
+                let _guards = guards;
+                let _ = (deadline, cancel_token);
+                esplora::broadcast_esplora(config, tx).await
+            }
             #[cfg(feature = "electrum")]
-            ChainSource::Electrum(config) => electrum::broadcast_electrum(config, tx).await,
+            ChainSource::Electrum(config) => {
+                electrum::broadcast_electrum_with_options(
+                    config,
+                    tx,
+                    deadline,
+                    cancel_token,
+                    electrum_cache,
+                    guards,
+                )
+                .await
+            }
             #[cfg(feature = "bitcoin-rpc")]
-            ChainSource::BitcoinRpc(config) => bitcoin_rpc::broadcast_bitcoin_rpc(config, tx).await,
+            ChainSource::BitcoinRpc(config) => {
+                bitcoin_rpc::broadcast_bitcoin_rpc_with_options(
+                    config,
+                    tx,
+                    deadline,
+                    cancel_token,
+                    guards,
+                )
+                .await
+            }
             #[allow(unreachable_patterns)]
             _ => unreachable!("ChainSource must have at least one feature enabled"),
         }

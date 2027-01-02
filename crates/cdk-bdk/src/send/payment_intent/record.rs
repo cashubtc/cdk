@@ -34,7 +34,8 @@ pub enum SendIntentState {
         /// When the intent was created (unix timestamp seconds)
         created_at: u64,
     },
-    /// Intent failed before a signed transaction was durably committed.
+    /// Intent failed before signing or after its broadcast transaction was
+    /// provably conflicted by a confirmed transaction.
     Failed {
         /// Human-readable failure reason
         reason: String,

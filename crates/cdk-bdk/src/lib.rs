@@ -129,9 +129,26 @@ pub(crate) struct BackgroundTasks {
 }
 
 struct PaymentEventStream {
+    subscriber_id: Option<u64>,
+    pending_failed: Arc<std::sync::Mutex<PendingFailedEvents>>,
+    failed_watch: tokio_stream::wrappers::WatchStream<u64>,
     receiver: BroadcastStream<Event>,
     cancel: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
     is_active: Arc<AtomicBool>,
+}
+
+impl PaymentEventStream {
+    fn unregister(&mut self) {
+        if let Some(subscriber_id) = self.subscriber_id.take() {
+            let mut pending = self
+                .pending_failed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !pending.unregister_subscriber(subscriber_id) {
+                self.is_active.store(false, Ordering::SeqCst);
+            }
+        }
+    }
 }
 
 impl Stream for PaymentEventStream {
@@ -140,12 +157,32 @@ impl Stream for PaymentEventStream {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
 
-        if this.cancel.as_mut().poll(cx).is_ready() {
-            this.is_active.store(false, Ordering::SeqCst);
-            return Poll::Ready(None);
-        }
-
         loop {
+            if this.cancel.as_mut().poll(cx).is_ready() {
+                this.unregister();
+                return Poll::Ready(None);
+            }
+
+            let Some(subscriber_id) = this.subscriber_id else {
+                return Poll::Ready(None);
+            };
+
+            if let Some(event) = this
+                .pending_failed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pop_for_subscriber(subscriber_id)
+            {
+                return Poll::Ready(Some(event));
+            }
+
+            // Register waker for newly enqueued `PaymentFailed` events. If a
+            // wakeup arrived after `pop_for_subscriber()`, loop immediately to
+            // pop it without risking broadcast lag or losing events on drop.
+            if let Poll::Ready(Some(_)) = Pin::new(&mut this.failed_watch).poll_next(cx) {
+                continue;
+            }
+
             match Pin::new(&mut this.receiver).poll_next(cx) {
                 Poll::Ready(Some(Ok(event))) => return Poll::Ready(Some(event)),
                 Poll::Ready(Some(Err(err))) => {
@@ -155,7 +192,7 @@ impl Stream for PaymentEventStream {
                     );
                 }
                 Poll::Ready(None) => {
-                    this.is_active.store(false, Ordering::SeqCst);
+                    this.unregister();
                     return Poll::Ready(None);
                 }
                 Poll::Pending => return Poll::Pending,
@@ -166,7 +203,7 @@ impl Stream for PaymentEventStream {
 
 impl Drop for PaymentEventStream {
     fn drop(&mut self) {
-        self.is_active.store(false, Ordering::SeqCst);
+        self.unregister();
     }
 }
 
@@ -180,11 +217,102 @@ impl WalletWithDb {
     }
 }
 
+/// Multi-subscriber coordinator for `Event::PaymentFailed` delivery.
+///
+/// - Retains a single sequence-ordered map of deduplicated failures and tracks
+///   each active `wait_payment_event()` stream by its next unread sequence
+///   cursor so every live subscriber receives every failure without cloning
+///   queues per subscriber.
+/// - Tracks `unconsumed_from` (the earliest sequence not yet delivered to any
+///   subscriber) so events emitted before any consumer attaches or across
+///   cancel/resubscribe handoffs are preserved until consumed, then pruned once
+///   no active subscriber still needs them.
+#[derive(Default)]
+pub(crate) struct PendingFailedEvents {
+    next_seq: u64,
+    unconsumed_from: u64,
+    entries: std::collections::BTreeMap<u64, (cdk_common::QuoteId, String)>,
+    index: std::collections::HashMap<cdk_common::QuoteId, u64>,
+    next_subscriber_id: u64,
+    subscribers: std::collections::HashMap<u64, u64>,
+}
+
+impl PendingFailedEvents {
+    fn insert(&mut self, quote_id: cdk_common::QuoteId, reason: String) {
+        let max_cursor = self
+            .subscribers
+            .values()
+            .copied()
+            .fold(self.unconsumed_from, u64::max);
+        if let Some(&seq) = self.index.get(&quote_id) {
+            if seq >= max_cursor {
+                if let Some((_, existing_reason)) = self.entries.get_mut(&seq) {
+                    *existing_reason = reason;
+                    return;
+                }
+            }
+        }
+
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.entries.insert(seq, (quote_id.clone(), reason));
+        self.index.insert(quote_id, seq);
+    }
+
+    fn register_subscriber(&mut self) -> u64 {
+        let id = self.next_subscriber_id;
+        self.next_subscriber_id = self.next_subscriber_id.wrapping_add(1);
+        self.subscribers.insert(id, self.unconsumed_from);
+        id
+    }
+
+    /// Unregister a subscriber and return `true` if any active subscribers remain.
+    fn unregister_subscriber(&mut self, subscriber_id: u64) -> bool {
+        self.subscribers.remove(&subscriber_id);
+        self.prune();
+        !self.subscribers.is_empty()
+    }
+
+    fn pop_for_subscriber(&mut self, subscriber_id: u64) -> Option<Event> {
+        let cursor = *self.subscribers.get(&subscriber_id)?;
+        let (&seq, (quote_id, reason)) = self.entries.range(cursor..).next()?;
+        let event = Event::PaymentFailed {
+            quote_id: quote_id.clone(),
+            reason: reason.clone(),
+        };
+        let next_cursor = seq.saturating_add(1);
+        if let Some(sub_cursor) = self.subscribers.get_mut(&subscriber_id) {
+            *sub_cursor = next_cursor;
+        }
+        self.unconsumed_from = self.unconsumed_from.max(next_cursor);
+        self.prune();
+        Some(event)
+    }
+
+    fn prune(&mut self) {
+        let floor = self
+            .subscribers
+            .values()
+            .copied()
+            .fold(self.unconsumed_from, u64::min);
+        while let Some((&seq, _)) = self.entries.first_key_value() {
+            if seq >= floor {
+                break;
+            }
+            if let Some((_, (quote_id, _))) = self.entries.pop_first() {
+                if self.index.get(&quote_id) == Some(&seq) {
+                    self.index.remove(&quote_id);
+                }
+            }
+        }
+    }
+}
+
 /// CDK onchain payment backend using BDK (Bitcoin Development Kit)
 #[derive(Clone)]
 pub struct CdkBdk {
     pub(crate) fee_reserve: FeeReserve,
-    pub(crate) wait_invoice_cancel_token: CancellationToken,
+    pub(crate) wait_invoice_cancel_token: Arc<std::sync::Mutex<CancellationToken>>,
     pub(crate) wait_invoice_is_active: Arc<AtomicBool>,
     pub(crate) payment_sender: tokio::sync::broadcast::Sender<Event>,
     pub(crate) tasks: Arc<Mutex<Option<BackgroundTasks>>>,
@@ -210,6 +338,27 @@ pub struct CdkBdk {
     pub(crate) sync_config: SyncConfig,
     /// Cache for fee rate estimation: Tier -> (sat_per_vb, timestamp)
     pub(crate) fee_rate_cache: Arc<Mutex<std::collections::HashMap<PaymentTier, (f64, u64)>>>,
+    /// Round-robin cursor for rotating rebroadcast candidates across ticks
+    pub(crate) rebroadcast_cursor: Arc<std::sync::atomic::AtomicUsize>,
+    /// Single-permit guard ensuring blocking rebroadcast workers never overlap across ticks
+    pub(crate) rebroadcast_in_flight: Arc<tokio::sync::Semaphore>,
+    /// Persistent zero-retry Electrum client reused across routine rebroadcasts
+    #[cfg(feature = "electrum")]
+    pub(crate) electrum_broadcast_client: crate::chain::electrum::ElectrumBroadcastCache,
+    /// Earliest next retry after a backend policy rejection.
+    pub(crate) rebroadcast_after:
+        Arc<Mutex<std::collections::HashMap<uuid::Uuid, tokio::time::Instant>>>,
+    /// Multi-subscriber FIFO deduplicated coordinator for `PaymentFailed`
+    /// events so events fan out to every live subscriber without loss across
+    /// startup races, subscriber turnover, or broadcast-channel bursts.
+    pub(crate) pending_failed_events: Arc<std::sync::Mutex<PendingFailedEvents>>,
+    /// Coalescing wakeup signal for `pending_failed_events`
+    pub(crate) failed_events_tx: tokio::sync::watch::Sender<u64>,
+    /// Per-batch lifecycle locks coordinating live broadcasts, rebroadcasts,
+    /// recovery, and conflict retirement so a retired batch can never race with
+    /// an in-flight submission.
+    pub(crate) batch_lifecycle_locks:
+        Arc<Mutex<std::collections::HashMap<uuid::Uuid, std::sync::Weak<Mutex<()>>>>>,
 }
 
 impl fmt::Debug for CdkBdk {
@@ -222,6 +371,37 @@ impl fmt::Debug for CdkBdk {
 }
 
 impl CdkBdk {
+    pub(crate) fn emit_payment_failed(&self, quote_id: cdk_common::QuoteId, reason: String) {
+        {
+            let mut pending = self
+                .pending_failed_events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pending.insert(quote_id, reason);
+        }
+        self.failed_events_tx.send_modify(|seq| {
+            *seq = seq.wrapping_add(1);
+        });
+    }
+
+    pub(crate) async fn batch_lifecycle_lock(&self, batch_id: uuid::Uuid) -> Arc<Mutex<()>> {
+        let mut locks = self.batch_lifecycle_locks.lock().await;
+        if let Some(lock) = locks.get(&batch_id).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(batch_id, Arc::downgrade(&lock));
+        lock
+    }
+
+    pub(crate) async fn prune_batch_lifecycle_locks(&self) {
+        self.batch_lifecycle_locks
+            .lock()
+            .await
+            .retain(|_, weak| weak.strong_count() > 0);
+    }
+
     pub(crate) fn sign_psbt(&self, wallet: &Wallet, psbt: &mut Psbt) -> Result<bool, SignerError> {
         wallet.sign_with_signers(
             psbt,
@@ -476,10 +656,11 @@ impl CdkBdk {
 
         let channel_capacity = batch_config.max_batch_size * 2 + 16;
         let (payment_sender, _) = tokio::sync::broadcast::channel(channel_capacity);
+        let (failed_events_tx, _) = tokio::sync::watch::channel(0u64);
 
         Ok(Self {
             fee_reserve,
-            wait_invoice_cancel_token: CancellationToken::new(),
+            wait_invoice_cancel_token: Arc::new(std::sync::Mutex::new(CancellationToken::new())),
             wait_invoice_is_active: Arc::new(AtomicBool::new(false)),
             payment_sender,
             tasks: Arc::new(Mutex::new(None)),
@@ -497,6 +678,14 @@ impl CdkBdk {
             sync_interval_secs,
             sync_config: sync_config.unwrap_or_default(),
             fee_rate_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            rebroadcast_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            rebroadcast_in_flight: Arc::new(tokio::sync::Semaphore::new(1)),
+            #[cfg(feature = "electrum")]
+            electrum_broadcast_client: Arc::new(std::sync::Mutex::new(None)),
+            rebroadcast_after: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            pending_failed_events: Arc::new(std::sync::Mutex::new(PendingFailedEvents::default())),
+            failed_events_tx,
+            batch_lifecycle_locks: Arc::new(Mutex::new(std::collections::HashMap::new())),
         })
     }
 }
@@ -616,7 +805,10 @@ impl MintPayment for CdkBdk {
     }
 
     async fn stop(&self) -> Result<(), Self::Err> {
-        self.wait_invoice_cancel_token.cancel();
+        self.wait_invoice_cancel_token
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cancel();
 
         let tasks_opt = {
             let mut tasks_lock = self.tasks.lock().await;
@@ -933,12 +1125,35 @@ impl MintPayment for CdkBdk {
     async fn wait_payment_event(
         &self,
     ) -> Result<Pin<Box<dyn Stream<Item = Event> + Send>>, Self::Err> {
-        self.wait_invoice_is_active.store(true, Ordering::SeqCst);
+        let cancel_token = {
+            let mut guard = self
+                .wait_invoice_cancel_token
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.is_cancelled() {
+                *guard = CancellationToken::new();
+            }
+            guard.clone()
+        };
 
         let receiver = self.payment_sender.subscribe();
+        let failed_watch =
+            tokio_stream::wrappers::WatchStream::from_changes(self.failed_events_tx.subscribe());
+        let subscriber_id = {
+            let mut pending = self
+                .pending_failed_events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let id = pending.register_subscriber();
+            self.wait_invoice_is_active.store(true, Ordering::SeqCst);
+            id
+        };
         let stream = PaymentEventStream {
+            subscriber_id: Some(subscriber_id),
+            pending_failed: Arc::clone(&self.pending_failed_events),
+            failed_watch,
             receiver: BroadcastStream::new(receiver),
-            cancel: Box::pin(self.wait_invoice_cancel_token.clone().cancelled_owned()),
+            cancel: Box::pin(cancel_token.cancelled_owned()),
             is_active: Arc::clone(&self.wait_invoice_is_active),
         };
 
@@ -1049,7 +1264,10 @@ impl MintPayment for CdkBdk {
     }
 
     fn cancel_payment_event_stream(&self) {
-        self.wait_invoice_cancel_token.cancel();
+        self.wait_invoice_cancel_token
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cancel();
     }
 }
 
@@ -2074,6 +2292,140 @@ mod tests {
             .expect("stream should observe cancellation promptly");
         assert!(next.is_none());
         assert!(!backend.is_payment_event_stream_active());
+    }
+
+    async fn next_failed_event(
+        stream: &mut Pin<Box<dyn Stream<Item = Event> + Send>>,
+    ) -> (QuoteId, String) {
+        let event = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("timed out waiting for PaymentFailed event")
+            .expect("stream closed unexpectedly");
+        match event {
+            Event::PaymentFailed { quote_id, reason } => (quote_id, reason),
+            other => panic!("expected PaymentFailed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_payment_failed_fans_out_to_concurrent_subscribers_when_orphan_polls_first() {
+        let backend = build_test_instance(5).await;
+
+        let mut orphan = backend
+            .wait_payment_event()
+            .await
+            .expect("orphan subscriber");
+        let mut live = backend.wait_payment_event().await.expect("live subscriber");
+        assert!(backend.is_payment_event_stream_active());
+
+        let q1 = QuoteId::new();
+        let q2 = QuoteId::new();
+        let q3 = QuoteId::new();
+        backend.emit_payment_failed(q1.clone(), "first failure".to_string());
+        backend.emit_payment_failed(q2.clone(), "second failure".to_string());
+
+        // Orphan subscriber polls first and then disconnects/drops.
+        assert_eq!(
+            next_failed_event(&mut orphan).await,
+            (q1.clone(), "first failure".to_string())
+        );
+        drop(orphan);
+        assert!(
+            backend.is_payment_event_stream_active(),
+            "dropping an orphan subscriber must not mark active stream inactive while live subscriber remains"
+        );
+
+        // Live subscriber must still receive both events in FIFO order.
+        assert_eq!(
+            next_failed_event(&mut live).await,
+            (q1, "first failure".to_string())
+        );
+        assert_eq!(
+            next_failed_event(&mut live).await,
+            (q2, "second failure".to_string())
+        );
+
+        // Subsequent events continue delivering to the live subscriber.
+        backend.emit_payment_failed(q3.clone(), "third failure".to_string());
+        assert_eq!(
+            next_failed_event(&mut live).await,
+            (q3, "third failure".to_string())
+        );
+
+        drop(live);
+        assert!(!backend.is_payment_event_stream_active());
+    }
+
+    #[tokio::test]
+    async fn test_payment_failed_unconsumed_startup_backlog_survives_orphan_subscriber() {
+        let backend = build_test_instance(5).await;
+
+        let q1 = QuoteId::new();
+        let q2 = QuoteId::new();
+        backend.emit_payment_failed(q1.clone(), "startup failure".to_string());
+
+        // Both subscribers attach before either polls the startup backlog.
+        let mut orphan = backend
+            .wait_payment_event()
+            .await
+            .expect("orphan subscriber");
+        let mut live = backend.wait_payment_event().await.expect("live subscriber");
+
+        assert_eq!(
+            next_failed_event(&mut orphan).await,
+            (q1.clone(), "startup failure".to_string())
+        );
+        drop(orphan);
+
+        // Live subscriber still receives the startup backlog event.
+        assert_eq!(
+            next_failed_event(&mut live).await,
+            (q1, "startup failure".to_string())
+        );
+
+        // A later subscriber attaching after `q1` was already consumed must not
+        // replay `q1`, and should receive newly emitted failures.
+        let mut late = backend.wait_payment_event().await.expect("late subscriber");
+        backend.emit_payment_failed(q2.clone(), "later failure".to_string());
+        assert_eq!(
+            next_failed_event(&mut late).await,
+            (q2.clone(), "later failure".to_string())
+        );
+        assert_eq!(
+            next_failed_event(&mut live).await,
+            (q2, "later failure".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_payment_failed_deduplicates_reason_updates_across_subscribers() {
+        let backend = build_test_instance(5).await;
+
+        let mut sub1 = backend.wait_payment_event().await.expect("sub1");
+        let mut sub2 = backend.wait_payment_event().await.expect("sub2");
+
+        let q1 = QuoteId::new();
+        let q2 = QuoteId::new();
+        backend.emit_payment_failed(q1.clone(), "first".to_string());
+        backend.emit_payment_failed(q2.clone(), "second".to_string());
+        backend.emit_payment_failed(q1.clone(), "updated".to_string());
+
+        assert_eq!(
+            next_failed_event(&mut sub1).await,
+            (q1.clone(), "updated".to_string())
+        );
+        assert_eq!(
+            next_failed_event(&mut sub1).await,
+            (q2.clone(), "second".to_string())
+        );
+        assert_eq!(
+            next_failed_event(&mut sub2).await,
+            (q1, "updated".to_string())
+        );
+        assert_eq!(
+            next_failed_event(&mut sub2).await,
+            (q2, "second".to_string())
+        );
     }
 
     #[test]
