@@ -59,6 +59,7 @@ pub struct Lnd {
     invoice_currency: Currency,
     fee_reserve: FeeReserve,
     allow_self_payment: bool,
+    expose_private_channels: bool,
     kv_store: DynKVStore,
     wait_invoice_cancel_token: CancellationToken,
     wait_invoice_is_active: Arc<AtomicBool>,
@@ -71,6 +72,7 @@ impl std::fmt::Debug for Lnd {
         f.debug_struct("Lnd")
             .field("fee_reserve", &self.fee_reserve)
             .field("allow_self_payment", &self.allow_self_payment)
+            .field("expose_private_channels", &self.expose_private_channels)
             .finish_non_exhaustive()
     }
 }
@@ -185,6 +187,7 @@ impl Lnd {
             invoice_currency,
             fee_reserve,
             allow_self_payment: true,
+            expose_private_channels: false,
             kv_store,
             wait_invoice_cancel_token: CancellationToken::new(),
             wait_invoice_is_active: Arc::new(AtomicBool::new(false)),
@@ -206,6 +209,14 @@ impl Lnd {
     /// Enable or disable circular payments back to this LND node (enabled by default).
     pub fn with_allow_self_payment(mut self, allow_self_payment: bool) -> Self {
         self.allow_self_payment = allow_self_payment;
+        self
+    }
+
+    /// Include route hints for private channels in BOLT11 invoices (disabled by default).
+    ///
+    /// Route hints disclose the hinted channels and peers to anyone who sees the invoice.
+    pub fn with_expose_private_channels(mut self, expose_private_channels: bool) -> Self {
+        self.expose_private_channels = expose_private_channels;
         self
     }
 
@@ -966,6 +977,7 @@ impl MintPayment for Lnd {
                         })
                         .transpose()?
                         .unwrap_or_default() as i64,
+                    private: self.expose_private_channels,
                     ..Default::default()
                 };
 

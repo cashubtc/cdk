@@ -24,6 +24,11 @@ Invoices for another network are rejected when quoting and before dispatch.
 When `allow_self_payment` is false, self-payments are rejected locally before
 dispatch. Existing paid or pending outgoing payments are reconciled first.
 
+By default, BOLT11 invoices carry no route hints for private (unannounced)
+channels, so a node reachable only through private channels may not receive
+external payments. Set `expose_private_channels` to `true` to let LND add those
+hints. They disclose the hinted channels and peers to anyone who sees the invoice.
+
 ## Installation
 
 Add this to your `Cargo.toml`:
@@ -48,6 +53,7 @@ macaroon_file = "/path/to/.lnd/data/chain/bitcoin/mainnet/admin.macaroon"
 fee_percent = 0.02       # Optional, defaults to 2%
 reserve_fee_min = 2      # Optional, defaults to 2 sats
 allow_self_payment = true # Optional, defaults to true
+expose_private_channels = false # Optional, defaults to false
 ```
 
 ### Environment Variables
@@ -63,6 +69,7 @@ All configuration can be set via environment variables:
 | `CDK_MINTD_LND_FEE_PERCENT` | Fee percentage (default: `0.02`) | No |
 | `CDK_MINTD_LND_RESERVE_FEE_MIN` | Minimum fee in sats (default: `2`) | No |
 | `CDK_MINTD_LND_ALLOW_SELF_PAYMENT` | Allow circular payments back to this LND node (default: `true`) | No |
+| `CDK_MINTD_LND_EXPOSE_PRIVATE_CHANNELS` | Include private channel route hints in BOLT11 invoices (default: `false`) | No |
 
 ### Example
 
