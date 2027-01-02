@@ -1494,6 +1494,8 @@ fn configure_fake_wallet_keyset_rotations_once(
             unit: rotation_cfg.unit.clone(),
             amounts,
             input_fee_ppk: rotation_cfg.input_fee_ppk,
+            active_from: None,
+            active_until: None,
             keyset_id_type,
             final_expiry,
         });

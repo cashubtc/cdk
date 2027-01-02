@@ -913,6 +913,8 @@ impl WalletDatabase<database::Error> for WalletRedbDatabase {
                     existing_keyset.active = keyset.active;
                     existing_keyset.input_fee_ppk = keyset.input_fee_ppk;
                     existing_keyset.final_expiry = keyset.final_expiry;
+                    existing_keyset.active_from = keyset.active_from;
+                    existing_keyset.active_until = keyset.active_until;
 
                     existing_keyset
                 } else {

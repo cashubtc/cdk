@@ -3963,6 +3963,8 @@ mod tests {
                 unit: keyset.unit.clone(),
                 active: true,
                 input_fee_ppk: keyset.input_fee_ppk,
+                active_from: None,
+                active_until: None,
                 final_expiry: keyset.final_expiry,
             }]);
 

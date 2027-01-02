@@ -666,7 +666,15 @@ async fn test_melt_signs_change_after_keyset_rotation() {
     let proofs = mint_test_proofs(&mint, Amount::from(10_000)).await.unwrap();
     let amounts = vec![1, 3, 9, 27, 81, 243, 729];
     let keyset = mint
-        .rotate_keyset(CurrencyUnit::Sat, amounts.clone(), 0, true, None)
+        .rotate_keyset(
+            CurrencyUnit::Sat,
+            amounts.clone(),
+            0,
+            true,
+            None,
+            None,
+            None,
+        )
         .await
         .unwrap();
     let quote = create_test_melt_quote(&mint, Amount::from(9_000)).await;
@@ -688,9 +696,17 @@ async fn test_melt_signs_change_after_keyset_rotation() {
     .await
     .unwrap();
 
-    mint.rotate_keyset(CurrencyUnit::Sat, vec![1, 2, 4, 8], 0, true, None)
-        .await
-        .unwrap();
+    mint.rotate_keyset(
+        CurrencyUnit::Sat,
+        vec![1, 2, 4, 8],
+        0,
+        true,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     assert!(!mint.get_keyset_info(&keyset.id).unwrap().active);
 
     let rejected = MeltSaga::new(
