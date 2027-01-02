@@ -18,6 +18,8 @@ pub(super) struct Parsed {
     pub(super) legacy_schema: Option<String>,
     /// TLS policy from the last `sslmode` parameter.
     pub(super) tls_policy: Option<TlsPolicy>,
+    /// Whether the connection string explicitly specified `keepalives_idle`.
+    pub(super) has_keepalives_idle: bool,
 }
 
 fn has_uri_scheme(input: &str) -> bool {
@@ -96,6 +98,7 @@ fn uri_parameters(uri: &str) -> Result<Parsed, ConfigError> {
     };
     let mut schema = None;
     let mut tls_policy = None;
+    let mut has_keepalives_idle = false;
     let mut has_query_param = false;
     if let Some(query) = query {
         for parameter in query.split('&').filter(|parameter| !parameter.is_empty()) {
@@ -105,7 +108,10 @@ fn uri_parameters(uri: &str) -> Result<Parsed, ConfigError> {
             match decode(key)?.as_str() {
                 "schema" => schema = Some(decode(value)?),
                 "sslmode" => tls_policy = Some(TlsPolicy::parse(&decode(value)?)?),
-                _ => {
+                other => {
+                    if other == "keepalives_idle" {
+                        has_keepalives_idle = true;
+                    }
                     url.push(match has_query_param {
                         true => '&',
                         false => '?',
@@ -124,6 +130,7 @@ fn uri_parameters(uri: &str) -> Result<Parsed, ConfigError> {
         schema,
         legacy_schema: None,
         tls_policy,
+        has_keepalives_idle,
     })
 }
 
@@ -141,6 +148,7 @@ fn keywords(mut input: &str) -> Result<Parsed, ConfigError> {
     let mut schema = None;
     let mut legacy_schema = None;
     let mut tls_policy = None;
+    let mut has_keepalives_idle = false;
     while !input.trim_start().is_empty() {
         input = input.trim_start();
         // A URI must not appear inside keyword syntax: stripping leading
@@ -193,7 +201,10 @@ fn keywords(mut input: &str) -> Result<Parsed, ConfigError> {
             // catch configuration typos. The policy is applied to the driver
             // configuration directly, so the parameter itself is dropped.
             "sslmode" => tls_policy = Some(TlsPolicy::parse(&decode_value(raw_value)?)?),
-            _ => {
+            other => {
+                if other == "keepalives_idle" {
+                    has_keepalives_idle = true;
+                }
                 if !output.is_empty() {
                     output.push(' ');
                 }
@@ -207,6 +218,7 @@ fn keywords(mut input: &str) -> Result<Parsed, ConfigError> {
         schema,
         legacy_schema,
         tls_policy,
+        has_keepalives_idle,
     })
 }
 

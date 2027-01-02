@@ -43,6 +43,7 @@ impl Mint {
             });
         }
 
+        self.refresh_shared_keysets().await?;
         if self.verify_outputs_keyset(&outputs)? != CurrencyUnit::Auth {
             return Err(Error::BlindAuthFailed);
         }

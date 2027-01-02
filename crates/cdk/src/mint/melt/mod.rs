@@ -1089,8 +1089,13 @@ impl Mint {
                 melt_request,
                 verification,
                 quote.payment_method.clone(),
-                |quote| {
-                    lease::MeltLease::owned(self.localstore.clone(), quote, self.operations.clone())
+                |quote, leased_at| {
+                    lease::MeltLease::owned(
+                        self.localstore.clone(),
+                        quote,
+                        leased_at,
+                        self.operations.clone(),
+                    )
                 },
             )
             .await?;

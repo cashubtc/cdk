@@ -106,7 +106,6 @@ pub struct Info {
     /// the shutdown begins. The shutdown as a whole takes longer than this,
     /// because stopping the services and closing the database come after it.
     pub shutdown_timeout_seconds: Option<u64>,
-
     /// Age, in seconds, at which the mint rotates an active keyset
     /// automatically.
     ///
@@ -1198,6 +1197,9 @@ pub struct Settings {
     /// Transaction limits for DoS protection
     #[serde(default)]
     pub limits: Limits,
+    /// Settings for replicas that share one PostgreSQL mint database
+    #[serde(default)]
+    pub replication: Replication,
     #[cfg(feature = "cln")]
     pub cln: Option<Cln>,
     #[cfg(feature = "lnd")]
@@ -1226,6 +1228,15 @@ pub struct Prometheus {
     pub enabled: bool,
     pub address: Option<String>,
     pub port: Option<u16>,
+}
+
+/// Settings for replicas that share one PostgreSQL mint database
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Replication {
+    /// Share WebSocket state updates with the other replicas over a PostgreSQL
+    /// `LISTEN`/`NOTIFY` session. Requires the PostgreSQL database engine.
+    pub enabled: bool,
 }
 
 /// Transaction and endpoint limits configuration
