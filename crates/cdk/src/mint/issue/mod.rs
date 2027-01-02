@@ -875,14 +875,24 @@ impl Mint {
 
                 // Determine the expected amount for this quote.
                 //
-                // For bolt11 (all-or-nothing): the expected amount is always the
-                // quote amount since bolt11 invoices are paid in full.
+                // For bolt11 (all-or-nothing): the expected amount is the quote
+                // amount, capped at what is mintable. A bolt11 invoice is paid in
+                // full, but a payment processor that converts units (e.g. sats in,
+                // a stablecoin unit out) may credit less than the quote amount.
+                // NUT-04 defines the mintable amount as `amount_paid - amount_issued`,
+                // so the wallet can still mint what was actually credited.
                 //
                 // For bolt12 and other methods: the expected amount comes from
                 // the batch `quote_amounts` field if present, otherwise it falls
                 // back to the full mintable amount (amount_paid - amount_issued).
                 let expected_amount = if mint_quote.payment_method.is_bolt11() {
-                    mint_quote.amount.clone().ok_or(Error::AmountUndefined)?
+                    let quote_amount = mint_quote.amount.clone().ok_or(Error::AmountUndefined)?;
+                    let mintable = mint_quote.amount_mintable();
+                    if mintable < quote_amount {
+                        mintable
+                    } else {
+                        quote_amount
+                    }
                 } else if let Some(expected) = entry.expected_amount {
                     Amount::new(expected, mint_quote.unit.clone())
                 } else {
@@ -1608,6 +1618,105 @@ mod batch_mint_tests {
 
         assert!(
             matches!(err, Error::AmountOutofLimitRange(_, _, _)),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    /// Store a bolt11 mint quote for `quote_amount` that a payment processor
+    /// credited with only `paid_amount`, as a unit-converting processor may do
+    async fn add_underpaid_bolt11_mint_quote(
+        mint: &Mint,
+        quote_amount: u64,
+        paid_amount: u64,
+    ) -> QuoteId {
+        let quote_id = QuoteId::new();
+        let now = cdk_common::util::unix_time();
+        let quote = MintQuote::new(
+            Some(quote_id.clone()),
+            "lnbcrt-underpaid-test".to_string(),
+            CurrencyUnit::Sat,
+            Some(Amount::new(quote_amount, CurrencyUnit::Sat)),
+            now + 600,
+            PaymentIdentifier::QuoteId(quote_id.clone()),
+            None,
+            Amount::new(0, CurrencyUnit::Sat),
+            Amount::new(0, CurrencyUnit::Sat),
+            PaymentMethod::Known(KnownMethod::Bolt11),
+            now,
+            now,
+            vec![],
+            vec![],
+            None,
+        );
+
+        let mut tx = mint.localstore().begin_transaction().await.unwrap();
+        let mut quote = tx.add_mint_quote(quote).await.unwrap();
+        quote
+            .add_payment(
+                Amount::new(paid_amount, CurrencyUnit::Sat),
+                "bolt11-underpaid-test-payment".to_string(),
+                None,
+            )
+            .unwrap();
+        tx.update_mint_quote(&mut quote).await.unwrap();
+        tx.commit().await.unwrap();
+
+        quote_id
+    }
+
+    #[tokio::test]
+    async fn test_bolt11_mint_issues_credited_amount_when_underpaid() {
+        let mint = create_test_mint().await;
+
+        let quote = add_underpaid_bolt11_mint_quote(&mint, 100, 64).await;
+        let request = mint_request_for_amount(&mint, quote.clone(), 64);
+
+        mint.process_mint_request(crate::mint::MintInput::Single(request))
+            .await
+            .expect("underpaid bolt11 quote must mint the credited amount");
+
+        let stored = mint
+            .localstore()
+            .get_mint_quote(&quote)
+            .await
+            .unwrap()
+            .expect("stored quote");
+        assert_eq!(stored.amount_issued(), Amount::new(64, CurrencyUnit::Sat));
+        assert_eq!(stored.state(), MintQuoteState::Issued);
+    }
+
+    #[tokio::test]
+    async fn test_bolt11_mint_rejects_quote_amount_when_underpaid() {
+        let mint = create_test_mint().await;
+
+        let quote = add_underpaid_bolt11_mint_quote(&mint, 100, 64).await;
+        let request = mint_request_for_amount(&mint, quote, 100);
+
+        let err = mint
+            .process_mint_request(crate::mint::MintInput::Single(request))
+            .await
+            .expect_err("minting more than was credited must be rejected");
+
+        assert!(
+            matches!(err, Error::TransactionUnbalanced(_, _, _)),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bolt11_mint_rejects_partial_mint_when_underpaid() {
+        let mint = create_test_mint().await;
+
+        let quote = add_underpaid_bolt11_mint_quote(&mint, 100, 64).await;
+        let request = mint_request_for_amount(&mint, quote, 32);
+
+        let err = mint
+            .process_mint_request(crate::mint::MintInput::Single(request))
+            .await
+            .expect_err("bolt11 stays all-or-nothing on the credited amount");
+
+        assert!(
+            matches!(err, Error::TransactionUnbalanced(_, _, _)),
             "unexpected error: {err:?}"
         );
     }
