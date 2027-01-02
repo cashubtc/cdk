@@ -8,12 +8,13 @@
 //! ```text
 //! [saga created] ──► ProofsPending ──► SwapRequested ──► [completed]
 //!                         │                  │
-//!                         │                  ├─ replay succeeds ───► [completed]
-//!                         │                  ├─ proofs spent ──────► [completed] (via /restore)
-//!                         │                  ├─ proofs not spent ──► [compensated]
-//!                         │                  └─ mint unreachable ──► [skipped]
+//!                         │                  ├─ replay succeeds ──────────────► [completed]
+//!                         │                  ├─ proofs spent + restored ──────► [completed] (via /restore)
+//!                         │                  ├─ proofs spent + empty restore ─► [compensated]
+//!                         │                  ├─ proofs not spent ─────────────► [compensated]
+//!                         │                  └─ mint or restore unavailable ──► [skipped]
 //!                         │
-//!                         └─ recovery ─────────────────────────────► [compensated]
+//!                         └─ recovery ────────────────────────────────────────► [compensated]
 //! ```
 //!
 //! # States
