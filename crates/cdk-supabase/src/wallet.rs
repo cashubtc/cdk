@@ -917,6 +917,18 @@ impl SupabaseWalletDatabase {
             Ok(Some(items))
         }
     }
+
+    /// Parse the JSON array returned by a `Prefer: return=representation`
+    /// request and return the number of affected rows.
+    fn parse_returned_row_count(op_name: &str, text: &str) -> Result<usize, DatabaseError> {
+        let rows: Vec<serde_json::Value> = serde_json::from_str(text).map_err(|e| {
+            DatabaseError::Internal(format!(
+                "{op_name} returned unexpected representation ({} bytes): {e}",
+                text.len()
+            ))
+        })?;
+        Ok(rows.len())
+    }
 }
 
 #[async_trait]
@@ -1867,14 +1879,14 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
 
     async fn add_mint_quote(&self, quote: MintQuote) -> Result<(), DatabaseError> {
         let expected_version = quote.version;
-        let mut item: MintQuoteTable = quote.try_into()?;
-
-        // Try UPDATE first: only matches a row whose stored version equals the
-        // expected version, bumping it to `expected_version + 1`.
-        item.version = Some(expected_version.wrapping_add(1) as i32);
+        let item: MintQuoteTable = quote.try_into()?;
+        // Try UPDATE first with an update projection that omits
+        // `used_by_operation`, so existing reservations are preserved and
+        // only reserve/release can change ownership.
+        let update = item.as_update(expected_version.wrapping_add(1));
 
         let path = format!(
-            "rest/v1/mint_quote?id=eq.{}&version=eq.{}",
+            "rest/v1/mint_quote?id=eq.{}&version=eq.{}&select=id",
             url_encode(&item.id),
             expected_version
         );
@@ -1882,7 +1894,7 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
         // Use `return=representation` so PostgREST returns the updated rows as JSON.
         // An empty array `[]` means the version filter matched nothing — the row either
         // doesn't exist yet or was concurrently modified.
-        let (status, response_text) = self.patch_request_returning(&path, &item).await?;
+        let (status, response_text) = self.patch_request_returning(&path, &update).await?;
 
         if !status.is_success() {
             return Err(DatabaseError::Internal(format!(
@@ -1891,9 +1903,7 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
             )));
         }
 
-        let updated: serde_json::Value =
-            serde_json::from_str(&response_text).unwrap_or(serde_json::Value::Null);
-        let row_count = updated.as_array().map(|a| a.len()).unwrap_or(0);
+        let row_count = Self::parse_returned_row_count("add_mint_quote", &response_text)?;
 
         if row_count > 0 {
             // PATCH updated an existing row — done.
@@ -1902,8 +1912,8 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
 
         // No rows updated: either the row doesn't exist yet (INSERT), or it exists
         // with a different version (concurrent update). Attempt a plain INSERT that
-        // stores the quote's own version and fails with 409 on a primary-key conflict.
-        item.version = Some(expected_version as i32);
+        // stores the quote's own version and `used_by_operation`, and fails with
+        // 409 on a primary-key conflict.
         let (status, response_text) = self.insert_request("rest/v1/mint_quote", &item).await?;
 
         if status.is_success() {
@@ -1936,14 +1946,14 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
 
     async fn add_melt_quote(&self, quote: wallet::MeltQuote) -> Result<(), DatabaseError> {
         let expected_version = quote.version;
-        let mut item: MeltQuoteTable = quote.try_into()?;
-
-        // Try UPDATE first: only matches a row whose stored version equals the
-        // expected version, bumping it to `expected_version + 1`.
-        item.version = Some(expected_version.wrapping_add(1) as i32);
+        let item: MeltQuoteTable = quote.try_into()?;
+        // Try UPDATE first with an update projection that omits
+        // `used_by_operation`, so existing reservations are preserved and
+        // only reserve/release can change ownership.
+        let update = item.as_update(expected_version.wrapping_add(1));
 
         let path = format!(
-            "rest/v1/melt_quote?id=eq.{}&version=eq.{}",
+            "rest/v1/melt_quote?id=eq.{}&version=eq.{}&select=id",
             url_encode(&item.id),
             expected_version
         );
@@ -1951,7 +1961,7 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
         // Use `return=representation` so PostgREST returns the updated rows as JSON.
         // An empty array `[]` means the version filter matched nothing — the row either
         // doesn't exist yet or was concurrently modified.
-        let (status, response_text) = self.patch_request_returning(&path, &item).await?;
+        let (status, response_text) = self.patch_request_returning(&path, &update).await?;
 
         if !status.is_success() {
             return Err(DatabaseError::Internal(format!(
@@ -1960,9 +1970,7 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
             )));
         }
 
-        let updated: serde_json::Value =
-            serde_json::from_str(&response_text).unwrap_or(serde_json::Value::Null);
-        let row_count = updated.as_array().map(|a| a.len()).unwrap_or(0);
+        let row_count = Self::parse_returned_row_count("add_melt_quote", &response_text)?;
 
         if row_count > 0 {
             // PATCH updated an existing row — done.
@@ -1971,8 +1979,8 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
 
         // No rows updated: either the row doesn't exist yet (INSERT), or it exists
         // with a different version (concurrent update). Attempt a plain INSERT that
-        // stores the quote's own version and fails with 409 on a primary-key conflict.
-        item.version = Some(expected_version as i32);
+        // stores the quote's own version and `used_by_operation`, and fails with
+        // 409 on a primary-key conflict.
         let (status, response_text) = self.insert_request("rest/v1/melt_quote", &item).await?;
 
         if status.is_success() {
@@ -2356,11 +2364,11 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
         // Use PostgREST filters on PATCH for atomic reservation.
         // We filter for both the quote ID and ensuring it is currently not reserved (used_by_operation IS NULL).
         let patch_path = format!(
-            "rest/v1/melt_quote?id=eq.{}&used_by_operation=is.null",
+            "rest/v1/melt_quote?id=eq.{}&used_by_operation=is.null&select=id",
             url_encode(quote_id)
         );
 
-        let (status, response_text) = self.patch_request(&patch_path, &update).await?;
+        let (status, response_text) = self.patch_request_returning(&patch_path, &update).await?;
 
         if !status.is_success() {
             return Err(DatabaseError::Internal(format!(
@@ -2369,17 +2377,12 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
             )));
         }
 
-        // Verify that the quote was actually updated by checking if it's reserved for this operation.
-        let quote = self.get_melt_quote(quote_id).await?;
-        match quote {
-            Some(q) => {
-                if q.used_by_operation.as_deref() == Some(&op_id_str) {
-                    Ok(())
-                } else {
-                    // Quote exists but was not reserved for us (already reserved by another operation).
-                    Err(DatabaseError::QuoteAlreadyInUse)
-                }
-            }
+        if Self::parse_returned_row_count("reserve_melt_quote", &response_text)? > 0 {
+            return Ok(());
+        }
+
+        match self.get_melt_quote(quote_id).await? {
+            Some(_) => Err(DatabaseError::QuoteAlreadyInUse),
             None => Err(DatabaseError::UnknownQuote),
         }
     }
@@ -2419,11 +2422,11 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
         // Use PostgREST filters on PATCH for atomic reservation.
         // We filter for both the quote ID and ensuring it is currently not reserved (used_by_operation IS NULL).
         let patch_path = format!(
-            "rest/v1/mint_quote?id=eq.{}&used_by_operation=is.null",
+            "rest/v1/mint_quote?id=eq.{}&used_by_operation=is.null&select=id",
             url_encode(quote_id)
         );
 
-        let (status, response_text) = self.patch_request(&patch_path, &update).await?;
+        let (status, response_text) = self.patch_request_returning(&patch_path, &update).await?;
 
         if !status.is_success() {
             return Err(DatabaseError::Internal(format!(
@@ -2432,17 +2435,12 @@ impl Database<DatabaseError> for SupabaseWalletDatabase {
             )));
         }
 
-        // Verify that the quote was actually updated by checking if it's reserved for this operation.
-        let quote = self.get_mint_quote(quote_id).await?;
-        match quote {
-            Some(q) => {
-                if q.used_by_operation.as_deref() == Some(&op_id_str) {
-                    Ok(())
-                } else {
-                    // Quote exists but was not reserved for us (already reserved by another operation).
-                    Err(DatabaseError::QuoteAlreadyInUse)
-                }
-            }
+        if Self::parse_returned_row_count("reserve_mint_quote", &response_text)? > 0 {
+            return Ok(());
+        }
+
+        match self.get_mint_quote(quote_id).await? {
+            Some(_) => Err(DatabaseError::QuoteAlreadyInUse),
             None => Err(DatabaseError::UnknownQuote),
         }
     }
@@ -2840,6 +2838,61 @@ struct MintQuoteTable {
     _extra: serde_json::Map<String, serde_json::Value>,
 }
 
+#[derive(Debug, Serialize)]
+struct MintQuoteUpdate<'a> {
+    id: &'a str,
+    mint_url: &'a str,
+    amount: i64,
+    unit: &'a str,
+    request: Option<&'a str>,
+    state: &'a str,
+    expiry: i64,
+    secret_key: Option<&'a str>,
+    payment_method: &'a str,
+    amount_issued: i64,
+    amount_paid: i64,
+    updated_at: i64,
+    version: i32,
+}
+
+impl MintQuoteTable {
+    fn as_update(&self, new_version: u32) -> MintQuoteUpdate<'_> {
+        let Self {
+            id,
+            mint_url,
+            amount,
+            unit,
+            request,
+            state,
+            expiry,
+            secret_key,
+            payment_method,
+            amount_issued,
+            amount_paid,
+            updated_at,
+            used_by_operation: _,
+            version: _,
+            _extra: _,
+        } = self;
+
+        MintQuoteUpdate {
+            id,
+            mint_url,
+            amount: *amount,
+            unit,
+            request: request.as_deref(),
+            state,
+            expiry: *expiry,
+            secret_key: secret_key.as_deref(),
+            payment_method,
+            amount_issued: *amount_issued,
+            amount_paid: *amount_paid,
+            updated_at: *updated_at,
+            version: new_version as i32,
+        }
+    }
+}
+
 impl TryInto<MintQuote> for MintQuoteTable {
     type Error = DatabaseError;
     fn try_into(self) -> Result<MintQuote, Self::Error> {
@@ -2923,6 +2976,64 @@ struct MeltQuoteTable {
     /// Extra fields from other applications (captured during deserialization, ignored during serialization)
     #[serde(default, skip_serializing, flatten)]
     _extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Serialize)]
+struct MeltQuoteUpdate<'a> {
+    id: &'a str,
+    unit: &'a str,
+    amount: i64,
+    request: &'a str,
+    fee_reserve: i64,
+    state: &'a str,
+    expiry: i64,
+    /// Left out when `None`, so an update without a payment proof keeps the
+    /// stored one
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payment_proof: Option<&'a str>,
+    payment_method: &'a str,
+    estimated_blocks: Option<i64>,
+    fee_index: Option<i64>,
+    mint_url: Option<&'a str>,
+    version: i32,
+}
+
+impl MeltQuoteTable {
+    fn as_update(&self, new_version: u32) -> MeltQuoteUpdate<'_> {
+        let Self {
+            id,
+            unit,
+            amount,
+            request,
+            fee_reserve,
+            state,
+            expiry,
+            payment_proof,
+            payment_method,
+            estimated_blocks,
+            fee_index,
+            mint_url,
+            used_by_operation: _,
+            version: _,
+            _extra: _,
+        } = self;
+
+        MeltQuoteUpdate {
+            id,
+            unit,
+            amount: *amount,
+            request,
+            fee_reserve: *fee_reserve,
+            state,
+            expiry: *expiry,
+            payment_proof: payment_proof.as_deref(),
+            payment_method,
+            estimated_blocks: *estimated_blocks,
+            fee_index: *fee_index,
+            mint_url: mint_url.as_deref(),
+            version: new_version as i32,
+        }
+    }
 }
 
 impl TryInto<wallet::MeltQuote> for MeltQuoteTable {
@@ -3503,7 +3614,471 @@ mod tests {
         let round_trip: MintQuote = table.try_into().expect("table row converts to quote");
         assert_eq!(round_trip.secret_key, Some(secret_key));
     }
-    use crate::SupabaseWalletDatabase;
+
+    #[tokio::test]
+    async fn add_mint_quote_patch_omits_used_by_operation_and_insert_keeps_it() {
+        let mut server = mockito::Server::new_async().await;
+        let db =
+            SupabaseWalletDatabase::new(Url::parse(&server.url()).unwrap(), "anon-key".to_owned())
+                .await
+                .unwrap();
+
+        let make_quote = |id: &str, used_by_operation: Option<String>, version: u32| MintQuote {
+            id: id.to_string(),
+            mint_url: MintUrl::from_str("https://example.com").unwrap(),
+            payment_method: cdk_common::PaymentMethod::BOLT11,
+            amount: Some(cdk_common::Amount::from(100)),
+            unit: CurrencyUnit::Sat,
+            request: "lnbc100...".to_string(),
+            state: cdk_common::nuts::MintQuoteState::Paid,
+            expiry: 2_000_000_000,
+            secret_key: None,
+            amount_issued: cdk_common::Amount::ZERO,
+            amount_paid: cdk_common::Amount::from(100),
+            updated_at: 10,
+            estimated_blocks: None,
+            used_by_operation,
+            version,
+        };
+
+        // 1. Update with used_by_operation: None must NOT send used_by_operation in PATCH
+        let quote_none = make_quote("mint-q-1", None, 0);
+        let expected_patch_body = serde_json::to_value(
+            MintQuoteTable::try_from(quote_none.clone())
+                .unwrap()
+                .as_update(1),
+        )
+        .unwrap();
+        assert!(expected_patch_body.get("used_by_operation").is_none());
+
+        let patch_none = server
+            .mock("PATCH", "/rest/v1/mint_quote")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("id".to_string(), "eq.mint-q-1".to_string()),
+                Matcher::UrlEncoded("version".to_string(), "eq.0".to_string()),
+                Matcher::UrlEncoded("select".to_string(), "id".to_string()),
+            ]))
+            .match_body(Matcher::Json(expected_patch_body.clone()))
+            .with_status(200)
+            .with_body(r#"[{"id":"mint-q-1"}]"#)
+            .create_async()
+            .await;
+
+        db.add_mint_quote(quote_none).await.unwrap();
+        patch_none.assert_async().await;
+
+        // 2. Update with stale used_by_operation: Some(...) must also NOT send used_by_operation
+        let quote_stale_owner = make_quote("mint-q-1", Some("old-op".to_string()), 1);
+        let expected_patch_stale = serde_json::to_value(
+            MintQuoteTable::try_from(quote_stale_owner.clone())
+                .unwrap()
+                .as_update(2),
+        )
+        .unwrap();
+        assert!(expected_patch_stale.get("used_by_operation").is_none());
+
+        let patch_stale = server
+            .mock("PATCH", "/rest/v1/mint_quote")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("id".to_string(), "eq.mint-q-1".to_string()),
+                Matcher::UrlEncoded("version".to_string(), "eq.1".to_string()),
+                Matcher::UrlEncoded("select".to_string(), "id".to_string()),
+            ]))
+            .match_body(Matcher::Json(expected_patch_stale))
+            .with_status(200)
+            .with_body(r#"[{"id":"mint-q-1"}]"#)
+            .create_async()
+            .await;
+
+        db.add_mint_quote(quote_stale_owner).await.unwrap();
+        patch_stale.assert_async().await;
+
+        // 3. New insert (PATCH returns []) must still include used_by_operation in POST
+        let new_quote = make_quote("mint-q-new", Some("initial-op".to_string()), 0);
+        let expected_insert_body =
+            serde_json::to_value(MintQuoteTable::try_from(new_quote.clone()).unwrap()).unwrap();
+        assert_eq!(
+            expected_insert_body["used_by_operation"],
+            json!("initial-op")
+        );
+        assert_eq!(expected_insert_body["version"], json!(0));
+
+        let patch_miss = server
+            .mock("PATCH", "/rest/v1/mint_quote")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("id".to_string(), "eq.mint-q-new".to_string()),
+                Matcher::UrlEncoded("version".to_string(), "eq.0".to_string()),
+                Matcher::UrlEncoded("select".to_string(), "id".to_string()),
+            ]))
+            .with_status(200)
+            .with_body("[]")
+            .create_async()
+            .await;
+        let insert_new = server
+            .mock("POST", "/rest/v1/mint_quote")
+            .match_body(Matcher::Json(expected_insert_body))
+            .with_status(201)
+            .with_body("")
+            .create_async()
+            .await;
+
+        db.add_mint_quote(new_quote).await.unwrap();
+        patch_miss.assert_async().await;
+        insert_new.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn add_melt_quote_patch_omits_used_by_operation_and_insert_keeps_it() {
+        let mut server = mockito::Server::new_async().await;
+        let db =
+            SupabaseWalletDatabase::new(Url::parse(&server.url()).unwrap(), "anon-key".to_owned())
+                .await
+                .unwrap();
+
+        let make_quote =
+            |id: &str, used_by_operation: Option<String>, version: u32| wallet::MeltQuote {
+                id: id.to_string(),
+                mint_url: Some(MintUrl::from_str("https://example.com").unwrap()),
+                unit: CurrencyUnit::Sat,
+                amount: cdk_common::Amount::from(1000),
+                request: "lnbc1000...".to_string(),
+                fee_reserve: cdk_common::Amount::from(10),
+                state: cdk_common::MeltQuoteState::Paid,
+                expiry: 2_000_000_000,
+                payment_proof: None,
+                estimated_blocks: None,
+                fee_index: None,
+                payment_method: cdk_common::PaymentMethod::BOLT11,
+                used_by_operation,
+                version,
+            };
+
+        // 1. Update with used_by_operation: None must NOT send used_by_operation or payment_proof
+        let quote_none = make_quote("melt-q-1", None, 0);
+        let expected_patch_body = serde_json::to_value(
+            MeltQuoteTable::try_from(quote_none.clone())
+                .unwrap()
+                .as_update(1),
+        )
+        .unwrap();
+        assert!(expected_patch_body.get("used_by_operation").is_none());
+        assert!(expected_patch_body.get("payment_proof").is_none());
+
+        let patch_none = server
+            .mock("PATCH", "/rest/v1/melt_quote")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("id".to_string(), "eq.melt-q-1".to_string()),
+                Matcher::UrlEncoded("version".to_string(), "eq.0".to_string()),
+                Matcher::UrlEncoded("select".to_string(), "id".to_string()),
+            ]))
+            .match_body(Matcher::Json(expected_patch_body))
+            .with_status(200)
+            .with_body(r#"[{"id":"melt-q-1"}]"#)
+            .create_async()
+            .await;
+
+        db.add_melt_quote(quote_none).await.unwrap();
+        patch_none.assert_async().await;
+
+        // 2. Update with stale used_by_operation: Some(...) and payment_proof: Some(...)
+        // must omit used_by_operation while sending the new payment_proof
+        let mut quote_stale_owner = make_quote("melt-q-1", Some("old-op".to_string()), 1);
+        quote_stale_owner.payment_proof = Some("preimage".to_string());
+        let expected_patch_stale = serde_json::to_value(
+            MeltQuoteTable::try_from(quote_stale_owner.clone())
+                .unwrap()
+                .as_update(2),
+        )
+        .unwrap();
+        assert!(expected_patch_stale.get("used_by_operation").is_none());
+        assert_eq!(expected_patch_stale["payment_proof"], json!("preimage"));
+
+        let patch_stale = server
+            .mock("PATCH", "/rest/v1/melt_quote")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("id".to_string(), "eq.melt-q-1".to_string()),
+                Matcher::UrlEncoded("version".to_string(), "eq.1".to_string()),
+                Matcher::UrlEncoded("select".to_string(), "id".to_string()),
+            ]))
+            .match_body(Matcher::Json(expected_patch_stale))
+            .with_status(200)
+            .with_body(r#"[{"id":"melt-q-1"}]"#)
+            .create_async()
+            .await;
+
+        db.add_melt_quote(quote_stale_owner).await.unwrap();
+        patch_stale.assert_async().await;
+
+        // 3. New insert (PATCH returns []) must still include used_by_operation in POST
+        let new_quote = make_quote("melt-q-new", Some("initial-op".to_string()), 0);
+        let expected_insert_body =
+            serde_json::to_value(MeltQuoteTable::try_from(new_quote.clone()).unwrap()).unwrap();
+        assert_eq!(
+            expected_insert_body["used_by_operation"],
+            json!("initial-op")
+        );
+        assert_eq!(expected_insert_body["version"], json!(0));
+
+        let patch_miss = server
+            .mock("PATCH", "/rest/v1/melt_quote")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("id".to_string(), "eq.melt-q-new".to_string()),
+                Matcher::UrlEncoded("version".to_string(), "eq.0".to_string()),
+                Matcher::UrlEncoded("select".to_string(), "id".to_string()),
+            ]))
+            .with_status(200)
+            .with_body("[]")
+            .create_async()
+            .await;
+        let insert_new = server
+            .mock("POST", "/rest/v1/melt_quote")
+            .match_body(Matcher::Json(expected_insert_body))
+            .with_status(201)
+            .with_body("")
+            .create_async()
+            .await;
+
+        db.add_melt_quote(new_quote).await.unwrap();
+        patch_miss.assert_async().await;
+        insert_new.assert_async().await;
+
+        // 4. Malformed representation from PATCH must fail without falling through
+        // to POST or echoing raw response body contents into the error message
+        let bad_quote = make_quote("melt-q-bad", None, 0);
+        let sentinel = "secret-preimage-do-not-leak";
+        let patch_bad = server
+            .mock("PATCH", "/rest/v1/melt_quote")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("id".to_string(), "eq.melt-q-bad".to_string()),
+                Matcher::UrlEncoded("version".to_string(), "eq.0".to_string()),
+                Matcher::UrlEncoded("select".to_string(), "id".to_string()),
+            ]))
+            .with_status(200)
+            .with_body(format!(
+                r#"[{{"id":"melt-q-bad","payment_proof":"{sentinel}""#
+            ))
+            .create_async()
+            .await;
+        let post_unexpected = server
+            .mock("POST", "/rest/v1/melt_quote")
+            .expect(0)
+            .create_async()
+            .await;
+
+        let err = db.add_melt_quote(bad_quote).await.unwrap_err();
+        assert!(matches!(err, DatabaseError::Internal(_)));
+        assert!(!err.to_string().contains(sentinel));
+        patch_bad.assert_async().await;
+        post_unexpected.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn reserve_mint_and_melt_quote_use_returning_row_count() {
+        let mut server = mockito::Server::new_async().await;
+        let db =
+            SupabaseWalletDatabase::new(Url::parse(&server.url()).unwrap(), "anon-key".to_owned())
+                .await
+                .unwrap();
+
+        let op_a = uuid::Uuid::new_v4();
+        let op_a_str = op_a.to_string();
+
+        // Mint quote: 1. Successful reservation finishes in one PATCH without a follow-up GET
+        let mint_patch_ok = server
+            .mock("PATCH", "/rest/v1/mint_quote")
+            .match_header("prefer", "return=representation")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("id".to_string(), "eq.mint-r-1".to_string()),
+                Matcher::UrlEncoded("used_by_operation".to_string(), "is.null".to_string()),
+                Matcher::UrlEncoded("select".to_string(), "id".to_string()),
+            ]))
+            .match_body(Matcher::Json(json!({ "used_by_operation": op_a_str })))
+            .with_status(200)
+            .with_body(r#"[{"id":"mint-r-1"}]"#)
+            .create_async()
+            .await;
+        let mint_get_unexpected = server
+            .mock("GET", "/rest/v1/mint_quote")
+            .expect(0)
+            .create_async()
+            .await;
+
+        db.reserve_mint_quote("mint-r-1", &op_a).await.unwrap();
+        mint_patch_ok.assert_async().await;
+        mint_get_unexpected.assert_async().await;
+
+        // Mint quote: 2. Already reserved (even by the same operation) returns QuoteAlreadyInUse
+        let mint_patch_miss = server
+            .mock("PATCH", "/rest/v1/mint_quote")
+            .match_header("prefer", "return=representation")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("id".to_string(), "eq.mint-r-2".to_string()),
+                Matcher::UrlEncoded("used_by_operation".to_string(), "is.null".to_string()),
+                Matcher::UrlEncoded("select".to_string(), "id".to_string()),
+            ]))
+            .with_status(200)
+            .with_body("[]")
+            .create_async()
+            .await;
+        let mint_get_existing = server
+            .mock("GET", "/rest/v1/mint_quote")
+            .match_query(Matcher::UrlEncoded(
+                "id".to_string(),
+                "eq.mint-r-2".to_string(),
+            ))
+            .with_status(200)
+            .with_body(
+                json!([{
+                    "id": "mint-r-2",
+                    "mint_url": "https://example.com",
+                    "amount": 100,
+                    "unit": "sat",
+                    "request": "lnbc100...",
+                    "state": "UNPAID",
+                    "expiry": 2_000_000_000,
+                    "secret_key": null,
+                    "payment_method": "bolt11",
+                    "amount_issued": 0,
+                    "amount_paid": 0,
+                    "updated_at": 0,
+                    "used_by_operation": op_a_str,
+                    "version": 0
+                }])
+                .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let err = db.reserve_mint_quote("mint-r-2", &op_a).await;
+        assert!(matches!(err, Err(DatabaseError::QuoteAlreadyInUse)));
+        mint_patch_miss.assert_async().await;
+        mint_get_existing.assert_async().await;
+
+        // Mint quote: 3. Missing quote returns UnknownQuote
+        let mint_patch_missing = server
+            .mock("PATCH", "/rest/v1/mint_quote")
+            .match_header("prefer", "return=representation")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("id".to_string(), "eq.mint-missing".to_string()),
+                Matcher::UrlEncoded("used_by_operation".to_string(), "is.null".to_string()),
+                Matcher::UrlEncoded("select".to_string(), "id".to_string()),
+            ]))
+            .with_status(200)
+            .with_body("[]")
+            .create_async()
+            .await;
+        let mint_get_missing = server
+            .mock("GET", "/rest/v1/mint_quote")
+            .match_query(Matcher::UrlEncoded(
+                "id".to_string(),
+                "eq.mint-missing".to_string(),
+            ))
+            .with_status(200)
+            .with_body("[]")
+            .create_async()
+            .await;
+
+        let err = db.reserve_mint_quote("mint-missing", &op_a).await;
+        assert!(matches!(err, Err(DatabaseError::UnknownQuote)));
+        mint_patch_missing.assert_async().await;
+        mint_get_missing.assert_async().await;
+
+        // Melt quote: 1. Successful reservation finishes in one PATCH without a follow-up GET
+        let melt_patch_ok = server
+            .mock("PATCH", "/rest/v1/melt_quote")
+            .match_header("prefer", "return=representation")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("id".to_string(), "eq.melt-r-1".to_string()),
+                Matcher::UrlEncoded("used_by_operation".to_string(), "is.null".to_string()),
+                Matcher::UrlEncoded("select".to_string(), "id".to_string()),
+            ]))
+            .match_body(Matcher::Json(json!({ "used_by_operation": op_a_str })))
+            .with_status(200)
+            .with_body(r#"[{"id":"melt-r-1"}]"#)
+            .create_async()
+            .await;
+        let melt_get_unexpected = server
+            .mock("GET", "/rest/v1/melt_quote")
+            .expect(0)
+            .create_async()
+            .await;
+
+        db.reserve_melt_quote("melt-r-1", &op_a).await.unwrap();
+        melt_patch_ok.assert_async().await;
+        melt_get_unexpected.assert_async().await;
+
+        // Melt quote: 2. Already reserved (even by the same operation) returns QuoteAlreadyInUse
+        let melt_patch_miss = server
+            .mock("PATCH", "/rest/v1/melt_quote")
+            .match_header("prefer", "return=representation")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("id".to_string(), "eq.melt-r-2".to_string()),
+                Matcher::UrlEncoded("used_by_operation".to_string(), "is.null".to_string()),
+                Matcher::UrlEncoded("select".to_string(), "id".to_string()),
+            ]))
+            .with_status(200)
+            .with_body("[]")
+            .create_async()
+            .await;
+        let melt_get_existing = server
+            .mock("GET", "/rest/v1/melt_quote")
+            .match_query(Matcher::UrlEncoded(
+                "id".to_string(),
+                "eq.melt-r-2".to_string(),
+            ))
+            .with_status(200)
+            .with_body(
+                json!([{
+                    "id": "melt-r-2",
+                    "unit": "sat",
+                    "amount": 1000,
+                    "request": "lnbc1000...",
+                    "fee_reserve": 10,
+                    "state": "UNPAID",
+                    "expiry": 2_000_000_000,
+                    "payment_method": "bolt11",
+                    "used_by_operation": op_a_str,
+                    "version": 0
+                }])
+                .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let err = db.reserve_melt_quote("melt-r-2", &op_a).await;
+        assert!(matches!(err, Err(DatabaseError::QuoteAlreadyInUse)));
+        melt_patch_miss.assert_async().await;
+        melt_get_existing.assert_async().await;
+
+        // Melt quote: 3. Missing quote returns UnknownQuote
+        let melt_patch_missing = server
+            .mock("PATCH", "/rest/v1/melt_quote")
+            .match_header("prefer", "return=representation")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("id".to_string(), "eq.melt-missing".to_string()),
+                Matcher::UrlEncoded("used_by_operation".to_string(), "is.null".to_string()),
+                Matcher::UrlEncoded("select".to_string(), "id".to_string()),
+            ]))
+            .with_status(200)
+            .with_body("[]")
+            .create_async()
+            .await;
+        let melt_get_missing = server
+            .mock("GET", "/rest/v1/melt_quote")
+            .match_query(Matcher::UrlEncoded(
+                "id".to_string(),
+                "eq.melt-missing".to_string(),
+            ))
+            .with_status(200)
+            .with_body("[]")
+            .create_async()
+            .await;
+
+        let err = db.reserve_melt_quote("melt-missing", &op_a).await;
+        assert!(matches!(err, Err(DatabaseError::UnknownQuote)));
+        melt_patch_missing.assert_async().await;
+        melt_get_missing.assert_async().await;
+    }
 
     fn extract_schema_versions(schema_sql: &str) -> Vec<u32> {
         const PREFIX: &str = "VALUES ('schema_version', '";

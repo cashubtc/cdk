@@ -239,13 +239,26 @@ pub trait WalletDatabase: Send + Sync {
         keysets: Vec<KeySetInfo>,
     ) -> Result<(), FfiError>;
 
-    /// Add mint quote to storage
+    /// Add or update a mint quote in storage.
+    ///
+    /// Inserting a new quote stores the provided `used_by_operation`. Updating
+    /// an existing quote must check optimistic locking against `version`,
+    /// increment `version`, and keep the stored `used_by_operation` untouched;
+    /// once a quote row exists, only `reserve_mint_quote` and
+    /// `release_mint_quote` may change its reservation.
     async fn add_mint_quote(&self, quote: MintQuote) -> Result<(), FfiError>;
 
     /// Remove mint quote from storage
     async fn remove_mint_quote(&self, quote_id: String) -> Result<(), FfiError>;
 
-    /// Add melt quote to storage
+    /// Add or update a melt quote in storage.
+    ///
+    /// Inserting a new quote stores the provided `used_by_operation`. Updating
+    /// an existing quote must check optimistic locking against `version`,
+    /// increment `version`, preserve an existing `payment_proof` when the
+    /// update has `None`, and keep the stored `used_by_operation` untouched;
+    /// once a quote row exists, only `reserve_melt_quote` and
+    /// `release_melt_quote` may change its reservation.
     async fn add_melt_quote(&self, quote: MeltQuote) -> Result<(), FfiError>;
 
     /// Remove melt quote from storage
@@ -299,24 +312,36 @@ pub trait WalletDatabase: Send + Sync {
 
     // ========== Quote reservation methods ==========
 
-    /// Reserve a melt quote for an operation
+    /// Reserve a melt quote for an operation.
+    ///
+    /// Sets `used_by_operation` without changing `version`, and fails if the
+    /// quote does not exist or is already reserved.
     async fn reserve_melt_quote(
         &self,
         quote_id: String,
         operation_id: String,
     ) -> Result<(), FfiError>;
 
-    /// Release a melt quote reserved by an operation
+    /// Release a melt quote reserved by an operation.
+    ///
+    /// Clears `used_by_operation` for quotes owned by `operation_id` without
+    /// changing `version`.
     async fn release_melt_quote(&self, operation_id: String) -> Result<(), FfiError>;
 
-    /// Reserve a mint quote for an operation
+    /// Reserve a mint quote for an operation.
+    ///
+    /// Sets `used_by_operation` without changing `version`, and fails if the
+    /// quote does not exist or is already reserved.
     async fn reserve_mint_quote(
         &self,
         quote_id: String,
         operation_id: String,
     ) -> Result<(), FfiError>;
 
-    /// Release a mint quote reserved by an operation
+    /// Release a mint quote reserved by an operation.
+    ///
+    /// Clears `used_by_operation` for quotes owned by `operation_id` without
+    /// changing `version`.
     async fn release_mint_quote(&self, operation_id: String) -> Result<(), FfiError>;
 }
 
@@ -2612,5 +2637,156 @@ mod tests {
                 vec![expected.clone()]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn quote_updates_preserve_reservations_across_ffi_boundary() {
+        let native = cdk_sqlite::wallet::memory::empty().await.unwrap();
+        let foreign = FfiWalletDatabaseWrapper::new(native);
+        let bridge = WalletDatabaseBridge::new(foreign.clone());
+        let op_a = uuid::Uuid::new_v4();
+        let op_b = uuid::Uuid::new_v4();
+
+        // Mint quote
+        let mint_quote = cdk::wallet::MintQuote::new(
+            "ffi-mint-quote".to_string(),
+            "https://mint.example.com".parse().unwrap(),
+            cdk::nuts::PaymentMethod::BOLT11,
+            Some(100.into()),
+            CdkCurrencyUnit::Sat,
+            "lnbc100...".to_string(),
+            2_000_000_000,
+            None,
+        );
+        bridge.add_mint_quote(mint_quote.clone()).await.unwrap();
+        let mut stale_mint = bridge
+            .get_mint_quote(&mint_quote.id)
+            .await
+            .unwrap()
+            .unwrap();
+        bridge
+            .reserve_mint_quote(&mint_quote.id, &op_a)
+            .await
+            .unwrap();
+        stale_mint.state = cdk::nuts::MintQuoteState::Paid;
+        bridge.add_mint_quote(stale_mint).await.unwrap();
+
+        let stored_mint = bridge
+            .get_mint_quote(&mint_quote.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_mint.state, cdk::nuts::MintQuoteState::Paid);
+        assert_eq!(stored_mint.version, 1);
+        assert_eq!(stored_mint.used_by_operation, Some(op_a.to_string()));
+        assert!(bridge
+            .reserve_mint_quote(&mint_quote.id, &op_b)
+            .await
+            .is_err());
+
+        let mut stale_reserved_mint = stored_mint;
+        bridge.release_mint_quote(&op_a).await.unwrap();
+        stale_reserved_mint.state = cdk::nuts::MintQuoteState::Issued;
+        bridge.add_mint_quote(stale_reserved_mint).await.unwrap();
+        let stored_mint = bridge
+            .get_mint_quote(&mint_quote.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_mint.state, cdk::nuts::MintQuoteState::Issued);
+        assert_eq!(stored_mint.version, 2);
+        assert_eq!(stored_mint.used_by_operation, None);
+
+        // Inserting a new mint quote still stores used_by_operation across FFI
+        let mut pre_reserved_mint = mint_quote;
+        pre_reserved_mint.id = "ffi-mint-quote-pre-reserved".to_string();
+        pre_reserved_mint.used_by_operation = Some(op_a.to_string());
+        bridge
+            .add_mint_quote(pre_reserved_mint.clone())
+            .await
+            .unwrap();
+        let stored_pre_reserved_mint = bridge
+            .get_mint_quote(&pre_reserved_mint.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored_pre_reserved_mint.used_by_operation,
+            Some(op_a.to_string())
+        );
+
+        // Melt quote
+        let melt_quote = cdk::wallet::MeltQuote {
+            id: "ffi-melt-quote".to_string(),
+            mint_url: Some("https://mint.example.com".parse().unwrap()),
+            unit: CdkCurrencyUnit::Sat,
+            amount: 100.into(),
+            request: "lnbc100...".to_string(),
+            fee_reserve: 5.into(),
+            state: cdk::nuts::MeltQuoteState::Unpaid,
+            expiry: 2_000_000_000,
+            payment_proof: None,
+            estimated_blocks: None,
+            fee_index: None,
+            payment_method: cdk::nuts::PaymentMethod::BOLT11,
+            used_by_operation: None,
+            version: 0,
+        };
+        bridge.add_melt_quote(melt_quote.clone()).await.unwrap();
+        let mut stale_melt = bridge
+            .get_melt_quote(&melt_quote.id)
+            .await
+            .unwrap()
+            .unwrap();
+        bridge
+            .reserve_melt_quote(&melt_quote.id, &op_a)
+            .await
+            .unwrap();
+        stale_melt.state = cdk::nuts::MeltQuoteState::Pending;
+        bridge.add_melt_quote(stale_melt).await.unwrap();
+
+        let stored_melt = bridge
+            .get_melt_quote(&melt_quote.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_melt.state, cdk::nuts::MeltQuoteState::Pending);
+        assert_eq!(stored_melt.version, 1);
+        assert_eq!(stored_melt.used_by_operation, Some(op_a.to_string()));
+        assert!(bridge
+            .reserve_melt_quote(&melt_quote.id, &op_b)
+            .await
+            .is_err());
+
+        let mut stale_reserved_melt = stored_melt;
+        bridge.release_melt_quote(&op_a).await.unwrap();
+        stale_reserved_melt.state = cdk::nuts::MeltQuoteState::Paid;
+        bridge.add_melt_quote(stale_reserved_melt).await.unwrap();
+        let stored_melt = bridge
+            .get_melt_quote(&melt_quote.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_melt.state, cdk::nuts::MeltQuoteState::Paid);
+        assert_eq!(stored_melt.version, 2);
+        assert_eq!(stored_melt.used_by_operation, None);
+
+        // Inserting a new melt quote still stores used_by_operation across FFI
+        let mut pre_reserved_melt = melt_quote;
+        pre_reserved_melt.id = "ffi-melt-quote-pre-reserved".to_string();
+        pre_reserved_melt.used_by_operation = Some(op_a.to_string());
+        bridge
+            .add_melt_quote(pre_reserved_melt.clone())
+            .await
+            .unwrap();
+        let stored_pre_reserved_melt = bridge
+            .get_melt_quote(&pre_reserved_melt.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored_pre_reserved_melt.used_by_operation,
+            Some(op_a.to_string())
+        );
     }
 }

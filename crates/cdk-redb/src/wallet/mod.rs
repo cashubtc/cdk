@@ -968,6 +968,9 @@ impl WalletDatabase<database::Error> for WalletRedbDatabase {
                     return Err(database::Error::ConcurrentUpdate);
                 }
 
+                // Preserve the stored reservation; only reserve/release may change it
+                quote_to_save.used_by_operation = existing_quote.used_by_operation;
+
                 // Increment version for update
                 quote_to_save.version = quote.version.wrapping_add(1);
             }
@@ -1026,6 +1029,9 @@ impl WalletDatabase<database::Error> for WalletRedbDatabase {
                 if quote_to_save.payment_proof.is_none() {
                     quote_to_save.payment_proof = existing_quote.payment_proof;
                 }
+
+                // Preserve the stored reservation; only reserve/release may change it
+                quote_to_save.used_by_operation = existing_quote.used_by_operation;
 
                 // Increment version for update
                 quote_to_save.version = quote.version.wrapping_add(1);

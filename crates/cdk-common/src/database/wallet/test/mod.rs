@@ -725,6 +725,163 @@ where
     assert_eq!(retrieved.payment_proof, Some("other".to_string()));
 }
 
+/// Test that updating an existing mint quote keeps its stored reservation,
+/// while inserting a new mint quote still stores the provided owner.
+pub async fn add_mint_quote_preserves_reservation<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    let mint_url = test_mint_url();
+    let quote = test_mint_quote(mint_url.clone());
+    let op_a = uuid::Uuid::new_v4();
+    let op_b = uuid::Uuid::new_v4();
+    let op_c = uuid::Uuid::new_v4();
+
+    // 1. Insert quote and read a stale unreserved copy before reservation
+    db.add_mint_quote(quote.clone()).await.unwrap();
+    let mut stale_unreserved = db.get_mint_quote(&quote.id).await.unwrap().unwrap();
+    assert_eq!(stale_unreserved.used_by_operation, None);
+
+    // 2. Reserve for op_a, then save the stale unreserved copy
+    db.reserve_mint_quote(&quote.id, &op_a).await.unwrap();
+    stale_unreserved.state = MintQuoteState::Paid;
+    db.add_mint_quote(stale_unreserved).await.unwrap();
+
+    let retrieved = db.get_mint_quote(&quote.id).await.unwrap().unwrap();
+    assert_eq!(retrieved.state, MintQuoteState::Paid);
+    assert_eq!(retrieved.version, 1);
+    assert_eq!(retrieved.used_by_operation, Some(op_a.to_string()));
+
+    // A second reserve must fail (for another owner or the same owner)
+    let err = db.reserve_mint_quote(&quote.id, &op_b).await;
+    assert!(matches!(
+        err,
+        Err(crate::database::Error::QuoteAlreadyInUse)
+    ));
+    let err = db.reserve_mint_quote(&quote.id, &op_a).await;
+    assert!(matches!(
+        err,
+        Err(crate::database::Error::QuoteAlreadyInUse)
+    ));
+
+    // Reserving an unknown quote must fail with UnknownQuote
+    let err = db.reserve_mint_quote("nonexistent-mint-quote", &op_a).await;
+    assert!(matches!(err, Err(crate::database::Error::UnknownQuote)));
+
+    // 3. Read a stale reserved copy, release op_a, then save the stale copy
+    let mut stale_reserved = retrieved;
+    db.release_mint_quote(&op_a).await.unwrap();
+    stale_reserved.state = MintQuoteState::Issued;
+    db.add_mint_quote(stale_reserved).await.unwrap();
+
+    let retrieved = db.get_mint_quote(&quote.id).await.unwrap().unwrap();
+    assert_eq!(retrieved.state, MintQuoteState::Issued);
+    assert_eq!(retrieved.version, 2);
+    assert_eq!(retrieved.used_by_operation, None);
+
+    // Releasing made the quote available again
+    db.reserve_mint_quote(&quote.id, &op_b).await.unwrap();
+    let mut stale_op_b = db.get_mint_quote(&quote.id).await.unwrap().unwrap();
+    assert_eq!(stale_op_b.used_by_operation, Some(op_b.to_string()));
+
+    // 4. Release op_b, reserve for op_c, then save stale_op_b: op_c stays owner
+    db.release_mint_quote(&op_b).await.unwrap();
+    db.reserve_mint_quote(&quote.id, &op_c).await.unwrap();
+    stale_op_b.amount_paid = Amount::from(1000);
+    db.add_mint_quote(stale_op_b).await.unwrap();
+
+    let retrieved = db.get_mint_quote(&quote.id).await.unwrap().unwrap();
+    assert_eq!(retrieved.amount_paid, Amount::from(1000));
+    assert_eq!(retrieved.version, 3);
+    assert_eq!(retrieved.used_by_operation, Some(op_c.to_string()));
+
+    // 5. Inserting a new quote still stores the given used_by_operation
+    let mut pre_reserved = test_mint_quote(mint_url);
+    pre_reserved.used_by_operation = Some(op_a.to_string());
+    db.add_mint_quote(pre_reserved.clone()).await.unwrap();
+
+    let retrieved = db.get_mint_quote(&pre_reserved.id).await.unwrap().unwrap();
+    assert_eq!(retrieved.used_by_operation, Some(op_a.to_string()));
+}
+
+/// Test that updating an existing melt quote keeps its stored reservation,
+/// while inserting a new melt quote still stores the provided owner.
+pub async fn add_melt_quote_preserves_reservation<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    let quote = test_melt_quote();
+    let op_a = uuid::Uuid::new_v4();
+    let op_b = uuid::Uuid::new_v4();
+    let op_c = uuid::Uuid::new_v4();
+
+    // 1. Insert quote and read a stale unreserved copy before reservation
+    db.add_melt_quote(quote.clone()).await.unwrap();
+    let mut stale_unreserved = db.get_melt_quote(&quote.id).await.unwrap().unwrap();
+    assert_eq!(stale_unreserved.used_by_operation, None);
+
+    // 2. Reserve for op_a, then save the stale unreserved copy
+    db.reserve_melt_quote(&quote.id, &op_a).await.unwrap();
+    stale_unreserved.state = MeltQuoteState::Pending;
+    db.add_melt_quote(stale_unreserved).await.unwrap();
+
+    let retrieved = db.get_melt_quote(&quote.id).await.unwrap().unwrap();
+    assert_eq!(retrieved.state, MeltQuoteState::Pending);
+    assert_eq!(retrieved.version, 1);
+    assert_eq!(retrieved.used_by_operation, Some(op_a.to_string()));
+
+    // A second reserve must fail (for another owner or the same owner)
+    let err = db.reserve_melt_quote(&quote.id, &op_b).await;
+    assert!(matches!(
+        err,
+        Err(crate::database::Error::QuoteAlreadyInUse)
+    ));
+    let err = db.reserve_melt_quote(&quote.id, &op_a).await;
+    assert!(matches!(
+        err,
+        Err(crate::database::Error::QuoteAlreadyInUse)
+    ));
+
+    // Reserving an unknown quote must fail with UnknownQuote
+    let err = db.reserve_melt_quote("nonexistent-melt-quote", &op_a).await;
+    assert!(matches!(err, Err(crate::database::Error::UnknownQuote)));
+
+    // 3. Read a stale reserved copy, release op_a, then save the stale copy
+    let mut stale_reserved = retrieved;
+    db.release_melt_quote(&op_a).await.unwrap();
+    stale_reserved.state = MeltQuoteState::Paid;
+    db.add_melt_quote(stale_reserved).await.unwrap();
+
+    let retrieved = db.get_melt_quote(&quote.id).await.unwrap().unwrap();
+    assert_eq!(retrieved.state, MeltQuoteState::Paid);
+    assert_eq!(retrieved.version, 2);
+    assert_eq!(retrieved.used_by_operation, None);
+
+    // Releasing made the quote available again
+    db.reserve_melt_quote(&quote.id, &op_b).await.unwrap();
+    let mut stale_op_b = db.get_melt_quote(&quote.id).await.unwrap().unwrap();
+    assert_eq!(stale_op_b.used_by_operation, Some(op_b.to_string()));
+
+    // 4. Release op_b, reserve for op_c, then save stale_op_b: op_c stays owner
+    db.release_melt_quote(&op_b).await.unwrap();
+    db.reserve_melt_quote(&quote.id, &op_c).await.unwrap();
+    stale_op_b.payment_proof = Some("preimage".to_string());
+    db.add_melt_quote(stale_op_b).await.unwrap();
+
+    let retrieved = db.get_melt_quote(&quote.id).await.unwrap().unwrap();
+    assert_eq!(retrieved.payment_proof, Some("preimage".to_string()));
+    assert_eq!(retrieved.version, 3);
+    assert_eq!(retrieved.used_by_operation, Some(op_c.to_string()));
+
+    // 5. Inserting a new quote still stores the given used_by_operation
+    let mut pre_reserved = test_melt_quote();
+    pre_reserved.used_by_operation = Some(op_a.to_string());
+    db.add_melt_quote(pre_reserved.clone()).await.unwrap();
+
+    let retrieved = db.get_melt_quote(&pre_reserved.id).await.unwrap().unwrap();
+    assert_eq!(retrieved.used_by_operation, Some(op_a.to_string()));
+}
+
 // =============================================================================
 // Proof Management Tests
 // =============================================================================
@@ -2635,6 +2792,8 @@ macro_rules! wallet_db_test {
             add_mint_quote_optimistic_locking,
             add_melt_quote_optimistic_locking,
             add_melt_quote_keeps_payment_proof,
+            add_mint_quote_preserves_reservation,
+            add_melt_quote_preserves_reservation,
             add_and_get_proofs,
             get_proofs_in_transaction,
             update_proofs,

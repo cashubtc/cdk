@@ -229,13 +229,26 @@ where
         keysets: Vec<KeySetInfo>,
     ) -> Result<(), Err>;
 
-    /// Add mint quote to storage
+    /// Add or update a mint quote in storage.
+    ///
+    /// Inserting a new quote stores the provided `used_by_operation`. Updating
+    /// an existing quote checks optimistic locking against `version`,
+    /// increments `version`, and preserves the stored `used_by_operation`; once
+    /// a quote row exists, only [`Self::reserve_mint_quote`] and
+    /// [`Self::release_mint_quote`] may change its reservation.
     async fn add_mint_quote(&self, quote: WalletMintQuote) -> Result<(), Err>;
 
     /// Remove mint quote from storage
     async fn remove_mint_quote(&self, quote_id: &str) -> Result<(), Err>;
 
-    /// Add melt quote to storage
+    /// Add or update a melt quote in storage.
+    ///
+    /// Inserting a new quote stores the provided `used_by_operation`. Updating
+    /// an existing quote checks optimistic locking against `version`,
+    /// increments `version`, preserves an existing `payment_proof` when the
+    /// update has `None`, and preserves the stored `used_by_operation`; once a
+    /// quote row exists, only [`Self::reserve_melt_quote`] and
+    /// [`Self::release_melt_quote`] may change its reservation.
     async fn add_melt_quote(&self, quote: wallet::MeltQuote) -> Result<(), Err>;
 
     /// Remove melt quote from storage
@@ -289,6 +302,10 @@ where
     async fn get_reserved_proofs(&self, operation_id: &uuid::Uuid) -> Result<Vec<ProofInfo>, Err>;
 
     /// Reserve a melt quote for an operation.
+    ///
+    /// Sets `used_by_operation` without changing `version`. Fails with
+    /// [`Error::UnknownQuote`] if the quote does not exist or
+    /// [`Error::QuoteAlreadyInUse`] if it is already reserved.
     async fn reserve_melt_quote(
         &self,
         quote_id: &str,
@@ -296,9 +313,16 @@ where
     ) -> Result<(), Err>;
 
     /// Release a melt quote reserved by an operation.
+    ///
+    /// Clears `used_by_operation` for quotes owned by `operation_id` without
+    /// changing `version`.
     async fn release_melt_quote(&self, operation_id: &uuid::Uuid) -> Result<(), Err>;
 
     /// Reserve a mint quote for an operation.
+    ///
+    /// Sets `used_by_operation` without changing `version`. Fails with
+    /// [`Error::UnknownQuote`] if the quote does not exist or
+    /// [`Error::QuoteAlreadyInUse`] if it is already reserved.
     async fn reserve_mint_quote(
         &self,
         quote_id: &str,
@@ -306,6 +330,9 @@ where
     ) -> Result<(), Err>;
 
     /// Release a mint quote reserved by an operation.
+    ///
+    /// Clears `used_by_operation` for quotes owned by `operation_id` without
+    /// changing `version`.
     async fn release_mint_quote(&self, operation_id: &uuid::Uuid) -> Result<(), Err>;
 
     /// Read a value from the key-value store

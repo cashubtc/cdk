@@ -1449,8 +1449,7 @@ where
         amount_paid = excluded.amount_paid,
         updated_at = excluded.updated_at,
         estimated_blocks = excluded.estimated_blocks,
-        version = :new_version,
-        used_by_operation = excluded.used_by_operation
+        version = :new_version
     WHERE mint_quote.version = :expected_version
     ;
             "#,
@@ -1521,8 +1520,7 @@ where
      estimated_blocks = excluded.estimated_blocks,
      fee_index = excluded.fee_index,
      version = :new_version,
-     mint_url = excluded.mint_url,
-     used_by_operation = excluded.used_by_operation
+     mint_url = excluded.mint_url
  WHERE melt_quote.version = :expected_version
  ;
          "#,
