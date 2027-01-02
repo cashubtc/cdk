@@ -116,7 +116,8 @@ pub(crate) async fn get_keysets(
 /// error path and a blind-auth token does not. A client that burns a token and
 /// then reads the capacity refusal pays one more token on every retry, and the
 /// unauthenticated client this order lets through holds the slot only for the
-/// length of its own auth check.
+/// length of its own auth check. A mint that lost its notification bus refuses
+/// at the same point, for the same reason.
 #[instrument(skip_all)]
 pub(crate) async fn ws_handler(
     auth: AuthHeader,
@@ -131,6 +132,16 @@ pub(crate) async fn ws_handler(
         )
             .into_response()
     })?;
+
+    let mut bus_status = state.mint.pubsub_manager().bus_status();
+    if *bus_status.borrow_and_update() == Some(false) {
+        tracing::warn!("Refusing a WebSocket connection, the notification bus is down");
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "websocket notifications unavailable",
+        )
+            .into_response());
+    }
 
     state
         .mint
@@ -147,7 +158,7 @@ pub(crate) async fn ws_handler(
 
     Ok(ws.on_upgrade(move |ws| async move {
         let _slot = slot;
-        main_websocket(ws, state, connection).await
+        main_websocket(ws, state, connection, bus_status).await
     }))
 }
 
