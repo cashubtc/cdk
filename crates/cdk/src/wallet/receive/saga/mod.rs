@@ -447,11 +447,6 @@ impl<'a> ReceiveSaga<'a, Prepared> {
             &keys,
         )?;
 
-        self.wallet
-            .localstore
-            .increment_keyset_counter(&self.state_data.active_keyset_id, recv_proofs.len() as u32)
-            .await?;
-
         let total_amount = recv_proofs.total_amount()?;
         let fee = self.state_data.proofs_amount - total_amount;
 
@@ -569,7 +564,8 @@ mod tests {
     use crate::amount::SplitTarget;
     use crate::dhke::{hash_to_curve, sign_message};
     use crate::nuts::{
-        nut00, BlindSignature, PreMintSecrets, Proof, SecretKey, State, SwapResponse,
+        nut00, BlindSignature, CurrencyUnit, PreMintSecrets, Proof, SecretKey, State, SwapResponse,
+        Token,
     };
     use crate::wallet::test_utils::{
         create_test_db, create_test_wallet_with_mock_seed, test_keyset_id, test_proof,
@@ -1222,5 +1218,85 @@ mod tests {
             2
         );
         assert!(sent_inputs[0].verify_p2pk().is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_receive_advances_keyset_counter_once_with_contiguous_indexes() {
+        let db = create_test_db().await;
+        let mock = Arc::new(MockMintConnector::new());
+        mock.enable_mint_signing();
+        let keyset_id = mock.keysets.lock().unwrap()[0].id;
+        let seed = [42; 64];
+        let wallet = create_test_wallet_with_mock_seed(db.clone(), mock.clone(), seed).await;
+
+        let first_token = Token::new(
+            wallet.mint_url.clone(),
+            vec![test_proof(keyset_id, 8)],
+            None,
+            CurrencyUnit::Sat,
+        )
+        .to_string();
+        let first_split = vec![
+            Amount::from(1),
+            Amount::from(1),
+            Amount::from(2),
+            Amount::from(4),
+        ];
+        let first_amount = wallet
+            .receive(
+                &first_token,
+                ReceiveOptions {
+                    amount_split_target: SplitTarget::Values(first_split.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(first_amount, Amount::from(8));
+
+        let first_outputs = first_split.len() as u32;
+        assert_eq!(
+            db.increment_keyset_counter(&keyset_id, 0).await.unwrap(),
+            first_outputs
+        );
+
+        let second_token = Token::new(
+            wallet.mint_url.clone(),
+            vec![test_proof(keyset_id, 4)],
+            None,
+            CurrencyUnit::Sat,
+        )
+        .to_string();
+        let second_split = vec![Amount::from(1), Amount::from(1), Amount::from(2)];
+        let second_amount = wallet
+            .receive(
+                &second_token,
+                ReceiveOptions {
+                    amount_split_target: SplitTarget::Values(second_split.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(second_amount, Amount::from(4));
+
+        let total_outputs = first_outputs + second_split.len() as u32;
+        assert_eq!(
+            db.increment_keyset_counter(&keyset_id, 0).await.unwrap(),
+            total_outputs
+        );
+
+        let stored = db
+            .get_proofs(None, None, Some(vec![State::Unspent]), None)
+            .await
+            .unwrap();
+        assert_eq!(stored.len() as u32, total_outputs);
+
+        let mut derivation_indices: Vec<u32> = stored
+            .iter()
+            .map(|proof| proof.derivation_index.unwrap())
+            .collect();
+        derivation_indices.sort_unstable();
+        assert_eq!(derivation_indices, (0..total_outputs).collect::<Vec<_>>());
     }
 }
