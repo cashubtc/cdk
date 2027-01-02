@@ -3956,15 +3956,15 @@ mod tests {
 
         let wallet = create_test_wallet_with_mock(db, mock_client).await;
         wallet.metadata_cache.set_ttl(None);
-        wallet
-            .metadata_cache
-            .seed_keysets_without_mint_info(vec![KeySetInfo {
+        wallet.metadata_cache.seed_keysets_without_mint_info(vec![
+            cdk_common::wallet::WalletKeySetInfo::listed(KeySetInfo {
                 id: keyset.id,
                 unit: keyset.unit.clone(),
                 active: true,
                 input_fee_ppk: keyset.input_fee_ppk,
                 final_expiry: keyset.final_expiry,
-            }]);
+            }),
+        ]);
 
         let error = wallet
             .melt_human_readable_quote("alice@example.com", 100_000_u64, bitcoin::Network::Bitcoin)
