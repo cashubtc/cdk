@@ -48,6 +48,13 @@ const PING_INTERVAL: Duration = Duration::from_secs(10);
 /// How long a probe or a round of notifications may take before the session
 /// counts as dead.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Shortest time between two requests for peers to resynchronize.
+///
+/// Each one makes every peer read what its subscribers follow from the
+/// database, so an instance that keeps losing events asks for it once per
+/// interval. An event lost in between reaches the subscribers of peers that
+/// much later.
+const GAP_INTERVAL: Duration = Duration::from_secs(10);
 /// First delay before reconnecting a lost session.
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 /// Longest delay between reconnection attempts.
@@ -157,8 +164,8 @@ where
     ///
     /// Events from peers are missed while it is `false`. Every change
     /// notification, including one that leaves it `true`, means peer events
-    /// may have been missed, so subscribers served by this instance have to
-    /// resubscribe. The receiver closes if the bus stops.
+    /// may have been missed, so subscribers served by this instance need the
+    /// current state. The receiver closes if the bus stops.
     pub fn connected(&self) -> watch::Receiver<bool> {
         self.connected.clone()
     }
@@ -380,6 +387,7 @@ where
         // the order it published them.
         let mut in_flight: Option<(Request, Instant)> = None;
         let mut last_activity = Instant::now();
+        let mut last_gap: Option<Instant> = None;
         loop {
             let idle = in_flight.is_none();
             let request = async {
@@ -387,6 +395,12 @@ where
                     Some((request, deadline)) => timeout_at(*deadline, request).await,
                     None => pending().await,
                 }
+            };
+            let gap = async {
+                if let Some(last_gap) = last_gap {
+                    sleep_until(last_gap + GAP_INTERVAL).await;
+                }
+                peers.gap.wake.notified().await;
             };
             tokio::select! {
                 biased;
@@ -425,7 +439,7 @@ where
                         Err(_) => return Ended::Lost(timed_out()),
                     }
                 }
-                _ = peers.gap.wake.notified(), if idle => {
+                _ = gap, if idle => {
                     if peers.gap.take() {
                         // Peers read the current state once they see the
                         // marker. An event queued before it may be older than
@@ -436,6 +450,7 @@ where
                                 break;
                             }
                         }
+                        last_gap = Some(Instant::now());
                         tracing::warn!("Some events did not reach peers; asking them to resynchronize");
                         let marker = format!("{GAP_PREFIX}{}", peers.origin);
                         in_flight = Some((self.send(vec![marker]), Instant::now() + REQUEST_TIMEOUT));
@@ -598,6 +613,38 @@ mod tests {
         assert!(!publisher_connected
             .has_changed()
             .expect("publisher bus running"));
+    }
+
+    /// Every marker makes all peers read from the database, so an instance that
+    /// keeps losing events does not send one for each of them.
+    #[tokio::test]
+    async fn repeated_gaps_are_reported_once_per_interval() {
+        let test_id = cdk_common::pub_sub::test::unique_id("gap_interval");
+        let mut nodes = provide_limited(&test_id, &[8, MAX_NOTIFY_PAYLOAD]).await;
+        let (_peer, mut peer_connected) = nodes.pop().expect("peer");
+        let (publisher, _) = nodes.pop().expect("publisher");
+
+        publisher.publish(Message { foo: 2, bar: 0 });
+        tokio::time::timeout(Duration::from_secs(5), peer_connected.changed())
+            .await
+            .expect("the first gap is reported at once")
+            .expect("peer bus running");
+        let first = Instant::now();
+
+        for bar in 1..=10 {
+            publisher.publish(Message { foo: 2, bar });
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            !peer_connected.has_changed().expect("peer bus running"),
+            "a gap was reported again within the interval"
+        );
+        tokio::time::timeout(GAP_INTERVAL * 2, peer_connected.changed())
+            .await
+            .expect("the later gaps are reported")
+            .expect("peer bus running");
+        // Allows for the delay with which the first marker was seen.
+        assert!(first.elapsed() > GAP_INTERVAL - Duration::from_secs(1));
     }
 
     /// Peers read the current state once they are told to resynchronize, so an
