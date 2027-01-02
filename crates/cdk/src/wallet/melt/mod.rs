@@ -3679,7 +3679,7 @@ mod tests {
             payment_preimage: Some("preimage123".to_string()),
             ..bolt11_status(&quote_id, MeltQuoteState::Paid, None)
         };
-        mock_client._set_restore_response(Ok(RestoreResponse {
+        mock_client.set_restore_response(Ok(RestoreResponse {
             outputs: vec![],
             signatures: vec![],
         }));

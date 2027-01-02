@@ -10,10 +10,9 @@ use cdk_common::wallet::{
 use tracing::instrument;
 
 use crate::nuts::nut00::ProofsMethods;
-use crate::nuts::State;
-use crate::wallet::recovery::{RecoveryAction, RecoveryHelpers};
+use crate::nuts::{PublicKey, State};
+use crate::wallet::recovery::{InputStatus, RecoveryAction, RecoveryHelpers};
 use crate::wallet::saga::{CompensatingAction, RevertProofReservation};
-use crate::wallet::util::escape_log_value;
 use crate::{Error, Wallet};
 
 impl Wallet {
@@ -111,8 +110,8 @@ impl Wallet {
             return Ok(RecoveryAction::Recovered);
         }
 
-        match self.are_proofs_spent(&token_proofs).await {
-            Ok(true) => {
+        match self.input_status(&token_proofs).await? {
+            InputStatus::AllSpent => {
                 tracing::info!(
                     "Send saga {} (RollingBack) - proofs are spent, marking as complete",
                     saga_id
@@ -126,7 +125,7 @@ impl Wallet {
                 self.localstore.delete_saga(saga_id).await?;
                 Ok(RecoveryAction::Recovered)
             }
-            Ok(false) => {
+            InputStatus::AllUnspent => {
                 tracing::info!(
                     "Send saga {} (RollingBack) - proofs not spent, reverting to TokenCreated",
                     saga_id
@@ -152,13 +151,16 @@ impl Wallet {
 
                 Ok(RecoveryAction::Recovered)
             }
-            Err(e) => {
+            InputStatus::Pending | InputStatus::Unknown => {
                 tracing::warn!(
-                    "Send saga {} (RollingBack) - can't check proof states ({}), skipping",
-                    saga_id,
-                    escape_log_value(&e)
+                    "Send saga {} (RollingBack) - the mint's answer leaves the token open, skipping",
+                    saga_id
                 );
                 Ok(RecoveryAction::Skipped)
+            }
+            InputStatus::Inconsistent { spent, unspent } => {
+                self.settle_inconsistent_send(saga_id, "RollingBack", spent, unspent)
+                    .await
             }
         }
     }
@@ -184,8 +186,8 @@ impl Wallet {
 
         let proof_ys: Vec<_> = token_proofs.iter().map(|p| p.y).collect();
 
-        match self.are_proofs_spent(&token_proofs).await {
-            Ok(true) => {
+        match self.input_status(&token_proofs).await? {
+            InputStatus::AllSpent => {
                 tracing::info!(
                     "Send saga {} - proofs are spent, marking as complete",
                     saga_id
@@ -198,22 +200,59 @@ impl Wallet {
                 self.localstore.delete_saga(saga_id).await?;
                 Ok(RecoveryAction::Recovered)
             }
-            Ok(false) => {
+            InputStatus::AllUnspent => {
                 tracing::info!(
                     "Send saga {} - proofs not spent, token may still be valid",
                     saga_id
                 );
                 Ok(RecoveryAction::Recovered)
             }
-            Err(e) => {
+            InputStatus::Pending | InputStatus::Unknown => {
                 tracing::warn!(
-                    "Send saga {} - can't check proof states ({}), skipping",
-                    saga_id,
-                    escape_log_value(&e)
+                    "Send saga {} - the mint's answer leaves the token open, skipping",
+                    saga_id
                 );
                 Ok(RecoveryAction::Skipped)
             }
+            InputStatus::Inconsistent { spent, unspent } => {
+                self.settle_inconsistent_send(saga_id, "Send", spent, unspent)
+                    .await
+            }
         }
+    }
+
+    /// Settle a send whose token the mint spent only in part.
+    ///
+    /// A swap takes every input or none, so the receiver can never redeem this
+    /// token. The proofs the mint still holds none of go back to the balance,
+    /// and the send counts as failed.
+    async fn settle_inconsistent_send(
+        &self,
+        saga_id: &uuid::Uuid,
+        saga_state: &str,
+        spent: Vec<PublicKey>,
+        unspent: Vec<PublicKey>,
+    ) -> Result<RecoveryAction, Error> {
+        tracing::warn!(
+            "Send saga {} ({}) - the mint spent {} of the token's proofs and holds none of the \
+             other {}, so the token is dead and the rest go back to the balance",
+            saga_id,
+            saga_state,
+            spent.len(),
+            unspent.len()
+        );
+
+        self.localstore
+            .update_proofs_state(spent, State::Spent)
+            .await?;
+        self.localstore
+            .update_proofs_state(unspent, State::Unspent)
+            .await?;
+        self.update_transaction_status_by_saga_id(*saga_id, TransactionStatus::Failed)
+            .await?;
+        self.localstore.delete_saga(saga_id).await?;
+
+        Ok(RecoveryAction::CompensatedInconsistent)
     }
 
     /// Compensate a send saga by releasing reserved proofs.
@@ -536,6 +575,152 @@ mod tests {
         assert_eq!(proofs.len(), 1);
 
         assert!(db.get_saga(&saga_id).await.unwrap().is_some());
+    }
+
+    /// Builds a send saga whose token holds two proofs, with one of them spent
+    /// at the mint and the other not.
+    async fn partly_spent_send(
+        state: SendSagaState,
+    ) -> (
+        Arc<dyn crate::cdk_database::WalletDatabase<cdk_common::database::Error> + Send + Sync>,
+        uuid::Uuid,
+        Arc<MockMintConnector>,
+        crate::nuts::PublicKey,
+        crate::nuts::PublicKey,
+    ) {
+        let db = create_test_db().await;
+        let mint_url = test_mint_url();
+        let keyset_id = test_keyset_id();
+        let saga_id = uuid::Uuid::new_v4();
+
+        let spent = test_proof_info(keyset_id, 100, mint_url.clone(), State::Unspent);
+        let unspent = test_proof_info(keyset_id, 100, mint_url.clone(), State::Unspent);
+        let spent_y = spent.y;
+        let unspent_y = unspent.y;
+        db.update_proofs(vec![spent, unspent], vec![])
+            .await
+            .unwrap();
+        db.reserve_proofs(vec![spent_y, unspent_y], &saga_id)
+            .await
+            .unwrap();
+        db.update_proofs_state(vec![spent_y, unspent_y], State::PendingSpent)
+            .await
+            .unwrap();
+
+        let saga = WalletSaga::new(
+            saga_id,
+            WalletSagaState::Send(state),
+            Amount::from(200),
+            mint_url.clone(),
+            CurrencyUnit::Sat,
+            OperationData::Send(SendOperationData {
+                amount: Amount::from(200),
+                memo: None,
+                counter_start: None,
+                counter_end: None,
+                token: Some("cashuA...".to_string()),
+                proofs: None,
+            }),
+        );
+        db.add_saga(saga).await.unwrap();
+        db.add_transaction(Transaction {
+            mint_url,
+            direction: TransactionDirection::Outgoing,
+            amount: Amount::from(200),
+            fee: Amount::ZERO,
+            unit: CurrencyUnit::Sat,
+            ys: vec![spent_y, unspent_y],
+            timestamp: 42,
+            memo: None,
+            metadata: HashMap::new(),
+            quote_id: None,
+            payment_request: None,
+            payment_proof: None,
+            payment_method: None,
+            saga_id: Some(saga_id),
+            status: TransactionStatus::Pending,
+        })
+        .await
+        .unwrap();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.set_proof_state(spent_y, State::Spent);
+        mock_client.set_proof_state(unspent_y, State::Unspent);
+
+        (db, saga_id, mock_client, spent_y, unspent_y)
+    }
+
+    /// A receiver can only redeem the whole token in one swap, so a token the
+    /// mint spent in part is dead and the rest of it belongs to the sender
+    /// again.
+    #[tokio::test]
+    async fn a_partly_spent_token_comes_back_to_the_sender() {
+        let (db, saga_id, mock_client, spent_y, unspent_y) =
+            partly_spent_send(SendSagaState::TokenCreated).await;
+
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client.clone()).await;
+        let report = wallet.recover_incomplete_sagas().await.unwrap();
+
+        assert_eq!(report.compensated, 1, "{report:?}");
+        assert_eq!(report.inconsistent, 1, "{report:?}");
+        assert_eq!(report.failed, 0, "{report:?}");
+
+        let states = db
+            .get_proofs_by_ys(vec![spent_y, unspent_y])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|proof| (proof.y, proof.state))
+            .collect::<HashMap<_, _>>();
+        assert_eq!(states.get(&spent_y), Some(&State::Spent));
+        assert_eq!(
+            states.get(&unspent_y),
+            Some(&State::Unspent),
+            "the proof the mint never took is spendable again"
+        );
+
+        assert!(db.get_saga(&saga_id).await.unwrap().is_none());
+        let transactions = db.list_transactions(None, None, None).await.unwrap();
+        assert_eq!(transactions[0].status, TransactionStatus::Failed);
+
+        let calls_before = mock_client.check_state_requests.lock().unwrap().len();
+        assert!(
+            wallet.recover_incomplete_sagas().await.unwrap().is_empty(),
+            "a drained saga is not read again"
+        );
+        assert_eq!(
+            mock_client.check_state_requests.lock().unwrap().len(),
+            calls_before,
+            "a drained saga asks the mint nothing"
+        );
+    }
+
+    /// A rollback of a token the mint spent in part reclaims what is left of
+    /// it, rather than keeping the whole token in the air.
+    #[tokio::test]
+    async fn a_rollback_of_a_partly_spent_token_reclaims_the_rest() {
+        let (db, saga_id, mock_client, spent_y, unspent_y) =
+            partly_spent_send(SendSagaState::RollingBack).await;
+
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client).await;
+        let report = wallet.recover_incomplete_sagas().await.unwrap();
+
+        assert_eq!(report.compensated, 1, "{report:?}");
+        assert_eq!(report.inconsistent, 1, "{report:?}");
+
+        let states = db
+            .get_proofs_by_ys(vec![spent_y, unspent_y])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|proof| (proof.y, proof.state))
+            .collect::<HashMap<_, _>>();
+        assert_eq!(states.get(&spent_y), Some(&State::Spent));
+        assert_eq!(states.get(&unspent_y), Some(&State::Unspent));
+
+        assert!(db.get_saga(&saga_id).await.unwrap().is_none());
+        let transactions = db.list_transactions(None, None, None).await.unwrap();
+        assert_eq!(transactions[0].status, TransactionStatus::Failed);
     }
 
     #[tokio::test]

@@ -130,8 +130,7 @@ impl Fixture {
         amounts: &[u64],
     ) -> Result<Option<crate::types::FinalizedMelt>, crate::Error> {
         self.status(None);
-        self.client
-            ._set_restore_response(Ok(self.response(amounts)));
+        self.client.set_restore_response(Ok(self.response(amounts)));
         self.wallet.resume_melt_saga(&self.saga).await
     }
 }

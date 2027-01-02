@@ -2473,7 +2473,7 @@ mod tests {
             drop(wallet);
 
             client.restore_requests.lock().unwrap().clear();
-            client._set_restore_response(Ok(RestoreResponse {
+            client.set_restore_response(Ok(RestoreResponse {
                 outputs: vec![],
                 signatures: vec![],
             }));
@@ -2493,7 +2493,7 @@ mod tests {
             // A lookback may find the same proof again, but must neither
             // duplicate its balance nor add the absolute index to the counter.
             stage_restore_proof(&client, &seed, keyset_id, start + 2);
-            client._set_restore_response(Ok(RestoreResponse {
+            client.set_restore_response(Ok(RestoreResponse {
                 outputs: vec![],
                 signatures: vec![],
             }));
@@ -2509,7 +2509,7 @@ mod tests {
             );
 
             stage_restore_proof(&client, &seed, keyset_id, start + 2);
-            client._set_restore_response(Ok(RestoreResponse {
+            client.set_restore_response(Ok(RestoreResponse {
                 outputs: vec![],
                 signatures: vec![],
             }));
@@ -3041,7 +3041,7 @@ mod tests {
             let mut mint_info = test_mint_info();
             mint_info.time = None;
             client.set_mint_info_response(Ok(mint_info));
-            client._set_restore_response(Ok(RestoreResponse {
+            client.set_restore_response(Ok(RestoreResponse {
                 outputs: premint.blinded_messages(),
                 signatures: if case == "length" {
                     vec![]
@@ -3127,7 +3127,7 @@ mod tests {
         let mut mint_info = test_mint_info();
         mint_info.time = None;
         mock_client.set_mint_info_response(Ok(mint_info));
-        mock_client._set_restore_response(Ok(RestoreResponse {
+        mock_client.set_restore_response(Ok(RestoreResponse {
             outputs,
             signatures,
         }));
