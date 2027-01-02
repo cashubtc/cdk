@@ -9,6 +9,9 @@ service KeysetService {
 
     // Retrieves the cumulative issued and redeemed ecash totals of each keyset.
     rpc GetKeysetTotals(GetKeysetTotalsRequest) returns (GetKeysetTotalsResponse) {}
+
+    // Lists the mint's keysets.
+    rpc ListKeysets(ListKeysetsRequest) returns (ListKeysetsResponse) {}
 }
 
 // Version of the keyset ID to generate.
@@ -79,4 +82,35 @@ message GetKeysetTotalsResponse {
     // are included and auth keysets are not. A keyset with no activity reports
     // zeros.
     repeated KeysetTotal keyset_totals = 1;
+}
+
+message ListKeysetsRequest {
+}
+
+// Metadata of one keyset.
+message Keyset {
+    // Hex-encoded ID of the keyset.
+    string id = 1;
+    // Currency unit the keyset signs, e.g. "sat".
+    string unit = 2;
+    // Whether the mint issues new ecash with the keyset.
+    bool active = 3;
+    // Token denominations the keyset can sign.
+    repeated uint64 amounts = 4;
+    // Input fee per input, in parts per thousand.
+    uint64 input_fee_ppk = 5;
+    // Index of the keyset within its unit. Omitted when none is stored.
+    optional uint32 derivation_path_index = 6;
+    // Creation time as seconds since the UNIX epoch. Omitted when the mint's
+    // signatory does not report it.
+    optional uint64 created_time = 7;
+    // Absolute expiry as seconds since the UNIX epoch. Omitted for a keyset
+    // that never expires.
+    optional uint64 final_expiry = 8;
+}
+
+message ListKeysetsResponse {
+    // One entry per keyset, ordered by unit, then keyset ID. Inactive keysets
+    // are included and auth keysets are not.
+    repeated Keyset keysets = 1;
 }

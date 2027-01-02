@@ -715,7 +715,7 @@ mod test {
         );
         assert_eq!(
             rotated.version,
-            original.version + 1,
+            Some(2),
             "derivation index must increment on rotation"
         );
     }

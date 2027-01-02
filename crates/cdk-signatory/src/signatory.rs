@@ -75,8 +75,8 @@ pub struct SignatoryKeySet {
     pub final_expiry: Option<u64>,
     /// Issuer Version
     pub issuer_version: Option<IssuerVersion>,
-    /// Version is the derivation_path_index
-    pub version: u32,
+    /// Derivation path index, `None` if not stored
+    pub version: Option<u32>,
     /// Creation time of the keyset (unix timestamp), `None` from older remote signatories
     pub valid_from: Option<u64>,
 }
@@ -121,7 +121,7 @@ impl From<SignatoryKeySet> for MintKeySetInfo {
             active: val.active,
             input_fee_ppk: val.input_fee_ppk,
             derivation_path: Default::default(),
-            derivation_path_index: Default::default(),
+            derivation_path_index: val.version,
             amounts: val.amounts,
             final_expiry: val.final_expiry,
             issuer_version: val.issuer_version,
@@ -142,7 +142,7 @@ impl From<&(MintKeySetInfo, MintKeySet)> for SignatoryKeySet {
             input_fee_ppk: info.input_fee_ppk,
             amounts: info.amounts.clone(),
             keys: key.keys.clone().into(),
-            version: info.derivation_path_index.unwrap_or(1),
+            version: info.derivation_path_index,
             final_expiry: info.final_expiry,
             issuer_version: info.issuer_version.clone(),
             valid_from: Some(info.valid_from),
@@ -227,7 +227,7 @@ mod tests {
             input_fee_ppk: 0,
             final_expiry,
             issuer_version: None,
-            version: 0,
+            version: Some(0),
             valid_from: None,
         }
     }
@@ -284,7 +284,7 @@ mod tests {
             active: true,
             valid_from: 333,
             derivation_path: path,
-            derivation_path_index: Some(1),
+            derivation_path_index: None,
             amounts: vec![1, 2, 4, 8],
             input_fee_ppk: 0,
             final_expiry: Some(111),
@@ -308,5 +308,6 @@ mod tests {
             Some(333),
             "valid_from must come from the keyset info"
         );
+        assert_eq!(keyset.version, None, "a missing index must stay missing");
     }
 }

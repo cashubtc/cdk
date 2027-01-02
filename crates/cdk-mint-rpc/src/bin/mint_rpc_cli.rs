@@ -114,6 +114,8 @@ enum Commands {
     RotateNextKeyset(subcommands::RotateNextKeysetCommand),
     /// Get the cumulative issued and redeemed ecash totals of each keyset
     GetKeysetTotals,
+    /// List the mint's keysets
+    ListKeysets,
     /// Get the BDK on-chain wallet balance
     GetWalletBalance,
     /// Create an on-chain address for operator wallet deposits
@@ -253,6 +255,10 @@ async fn main() -> Result<()> {
         Commands::GetKeysetTotals => {
             let mut keyset_client = KeysetServiceClient::new(channel);
             subcommands::get_keyset_totals(&mut keyset_client).await?;
+        }
+        Commands::ListKeysets => {
+            let mut keyset_client = KeysetServiceClient::new(channel);
+            subcommands::list_keysets(&mut keyset_client).await?;
         }
         Commands::GetWalletBalance => {
             subcommands::get_wallet_balance(&mut wallet_client).await?;
