@@ -15,14 +15,17 @@ use super::nut00::Witness;
 use super::nut01::PublicKey;
 use super::nut05::MeltRequest;
 use super::{Kind, Nut10Secret, Proof, Proofs, SecretKey};
-use crate::nut10::{
-    get_pubkeys_and_required_sigs, Conditions, SpendingConditionVerification, MAX_LOCKING_SLOTS,
-};
+use crate::nut10::SpendingConditionVerification;
 use crate::nuts::nut00::BlindedMessage;
 use crate::util::unix_time;
 use crate::{SpendingConditions, SwapRequest};
 
+pub mod conditions;
 pub mod serde_p2pk_witness;
+pub mod tag;
+
+pub use self::conditions::{Conditions, MAX_LOCKING_SLOTS};
+pub use self::tag::{Tag, TagKind};
 
 /// Nut11 Error
 #[derive(Debug, Error)]
@@ -98,6 +101,18 @@ pub enum Error {
     /// Number of required signatures cannot be zero
     #[error("Number of required signatures must be 1 or greater")]
     ZeroSignaturesRequired,
+    /// Tag kind not found
+    #[error("Kind not found")]
+    KindNotFound,
+    /// Tag value not found
+    #[error("Tag value not found")]
+    TagValueNotFound,
+    /// A spending condition tag appears more than once
+    #[error("Duplicate spending condition tag")]
+    DuplicateTag,
+    /// Parse int error
+    #[error(transparent)]
+    ParseInt(#[from] std::num::ParseIntError),
     /// Serde Json error
     #[error(transparent)]
     SerdeJsonError(#[from] serde_json::Error),
@@ -173,15 +188,7 @@ impl Proof {
 
         // Get spending requirements (includes both primary and refund paths)
         let now = unix_time();
-        let requirements =
-            super::nut10::get_pubkeys_and_required_sigs(&secret, now).map_err(|err| match err {
-                super::nut10::Error::NUT11(nut11_err) => nut11_err,
-                _ => Error::SpendConditionsNotMet,
-            })?;
-
-        if requirements.preimage_needed {
-            return Err(Error::PreimageNotSupportedInP2PK);
-        }
+        let requirements = self::conditions::get_p2pk_requirements(&secret, now)?;
 
         // Extract witness signatures
         let witness_signatures = match &self.witness {
@@ -291,13 +298,8 @@ pub(crate) fn verify_sig_all_p2pk(first_input: &Proof, msg_to_sign: String) -> R
     let current_time = crate::util::unix_time();
 
     // Get spending requirements (includes both primary and refund paths)
-    let requirements = get_pubkeys_and_required_sigs(&first_secret, current_time)
+    let requirements = self::conditions::get_p2pk_requirements(&first_secret, current_time)
         .map_err(|_| Error::SpendConditionsNotMet)?;
-
-    debug_assert!(
-        !requirements.preimage_needed,
-        "P2PK should never require preimage"
-    );
 
     // Check for "anyone can spend" case first (locktime passed, no refund keys)
     // This doesn't require any signatures
@@ -2248,10 +2250,10 @@ mod tests {
         assert!(
             matches!(
                 err,
-                crate::nut10::Error::NUT11(Error::ImpossibleMultisigConfiguration {
+                Error::ImpossibleMultisigConfiguration {
                     required: 5,
                     available: 3,
-                })
+                }
             ),
             "Expected ImpossibleMultisigConfiguration, got: {err:?}"
         );
@@ -2273,10 +2275,10 @@ mod tests {
         assert!(
             matches!(
                 err,
-                crate::nut10::Error::NUT11(Error::ImpossibleMultisigConfiguration {
+                Error::ImpossibleMultisigConfiguration {
                     required: 2,
                     available: 1,
-                })
+                }
             ),
             "Expected ImpossibleMultisigConfiguration, got: {err:?}"
         );
@@ -2299,10 +2301,10 @@ mod tests {
         assert!(
             matches!(
                 err,
-                crate::nut10::Error::NUT11(Error::ImpossibleRefundMultisigConfiguration {
+                Error::ImpossibleRefundMultisigConfiguration {
                     required: 3,
                     available: 1,
-                })
+                }
             ),
             "Expected ImpossibleRefundMultisigConfiguration, got: {err:?}"
         );
@@ -2524,7 +2526,7 @@ mod tests {
 
         let err = Conditions::new(None, Some(vec![pk_02, pk_03]), None, None, None, None)
             .expect_err("duplicate pubkeys should be rejected");
-        assert_duplicate_pubkey(err);
+        assert_duplicate_pubkey(err.into());
 
         let err = Conditions::new(
             Some(unix_time() + 3600),
@@ -2535,7 +2537,7 @@ mod tests {
             None,
         )
         .expect_err("duplicate refund keys should be rejected");
-        assert_duplicate_pubkey(err);
+        assert_duplicate_pubkey(err.into());
     }
 
     /// Slot indices exist only for P2BK blinding. A plain lock is bounded by
@@ -2561,7 +2563,7 @@ mod tests {
             .expect("twelve keys are a valid NUT-11 lock");
 
         let nut10: Nut10Secret = secret.try_into().unwrap();
-        let requirements = get_pubkeys_and_required_sigs(&nut10, unix_time()).unwrap();
+        let requirements = self::conditions::get_p2pk_requirements(&nut10, unix_time()).unwrap();
 
         assert_eq!(requirements.pubkeys.len(), 12);
     }
@@ -2632,10 +2634,7 @@ mod tests {
             .expect_err("refund keys without a locktime should be rejected");
 
         assert!(
-            matches!(
-                err,
-                crate::nut10::Error::NUT11(Error::RefundKeysRequireLocktime)
-            ),
+            matches!(err, Error::RefundKeysRequireLocktime),
             "Expected RefundKeysRequireLocktime, got: {err:?}"
         );
     }
@@ -2652,10 +2651,10 @@ mod tests {
         assert!(
             matches!(
                 err,
-                crate::nut10::Error::NUT11(Error::ImpossibleRefundMultisigConfiguration {
+                Error::ImpossibleRefundMultisigConfiguration {
                     required: 1,
                     available: 0,
-                })
+                }
             ),
             "Expected ImpossibleRefundMultisigConfiguration, got: {err:?}"
         );
@@ -2757,9 +2756,8 @@ mod tests {
                 ]),
             ),
         );
-        let conditions_res = crate::nuts::nut10::Conditions::try_from(
-            nut10_secret.secret_data().tags().cloned().unwrap(),
-        );
+        let conditions_res =
+            Conditions::try_from(nut10_secret.secret_data().tags().cloned().unwrap());
         assert!(
             conditions_res.is_err(),
             "Conditions should fail to parse due to n_sigs=0"
@@ -2769,7 +2767,7 @@ mod tests {
     #[test]
     fn test_refund_path_num_sigs_refund_zero_bypasses_signature_check() {
         // When n_sigs_refund=Some(0) and refund_keys are present,
-        // get_pubkeys_and_required_sigs sets required_sigs=0 for the RefundPath.
+        // get_p2pk_requirements sets required_sigs=0 for the RefundPath.
         // In verify_p2pk the guard
         //   if refund_path.required_sigs == 0 { return Ok(()); }
         // fires once locktime has passed, letting anyone spend with an empty
@@ -2799,9 +2797,8 @@ mod tests {
                 ]),
             ),
         );
-        let conditions_res = crate::nuts::nut10::Conditions::try_from(
-            nut10_secret.secret_data().tags().cloned().unwrap(),
-        );
+        let conditions_res =
+            Conditions::try_from(nut10_secret.secret_data().tags().cloned().unwrap());
         assert!(
             conditions_res.is_err(),
             "Conditions should fail to parse due to n_sigs=0"
@@ -2832,9 +2829,8 @@ mod tests {
                 ]),
             ),
         );
-        let conditions_res = crate::nuts::nut10::Conditions::try_from(
-            nut10_secret.secret_data().tags().cloned().unwrap(),
-        );
+        let conditions_res =
+            Conditions::try_from(nut10_secret.secret_data().tags().cloned().unwrap());
         assert!(
             conditions_res.is_err(),
             "Conditions should fail to parse due to n_sigs_refund=0"

@@ -235,7 +235,8 @@ fn htlc_example_ephemeral_pubkey() -> PublicKey {
 
 #[test]
 fn test_htlc_example_proof_slot_layout() {
-    use crate::nuts::nut10::{Conditions, Kind};
+    use crate::nuts::nut10::Kind;
+    use crate::nuts::nut11::Conditions;
     use crate::secret::Secret;
 
     let secret: Secret = Secret::from_str(HTLC_EXAMPLE_SECRET).unwrap();

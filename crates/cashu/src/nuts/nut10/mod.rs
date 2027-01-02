@@ -3,50 +3,20 @@
 //! <https://github.com/cashubtc/nuts/blob/main/10.md>
 
 use std::fmt;
-use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use super::nut01::PublicKey;
+use super::Proofs;
 use crate::{nut11, nut14};
 
-pub mod spending_conditions;
-pub use spending_conditions::{Conditions, SpendingConditions};
-
-pub mod secret;
-pub use secret::Secret;
-
 pub mod error;
-pub use error::Error;
+pub mod secret;
+pub mod spending_conditions;
 
-pub mod tag;
-pub use tag::{Tag, TagKind};
-
-/// Refund path requirements (available after locktime for HTLC)
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RefundPath {
-    /// Public keys that can provide valid signatures for refund
-    pub pubkeys: Vec<PublicKey>,
-    /// Minimum number of signatures required from the refund pubkeys
-    pub required_sigs: u64,
-}
-
-/// Spending requirements for P2PK or HTLC verification
-///
-/// Returned by `get_pubkeys_and_required_sigs` to indicate what conditions
-/// must be met to spend a proof.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SpendingRequirements {
-    /// Whether a preimage is required (HTLC only, for receiver path)
-    pub preimage_needed: bool,
-    /// Public keys that can provide valid signatures (receiver path)
-    pub pubkeys: Vec<PublicKey>,
-    /// Minimum number of signatures required from the pubkeys
-    pub required_sigs: u64,
-    /// Refund path (available after locktime for HTLC)
-    /// Per NUT-14: receiver path is ALWAYS available, refund path is available after locktime
-    pub refund_path: Option<RefundPath>,
-}
+pub use self::error::Error;
+pub use self::secret::Secret;
+pub use self::spending_conditions::SpendingConditions;
+pub use crate::nuts::nut11::{tag, Conditions, Tag, TagKind, MAX_LOCKING_SLOTS};
 
 ///  NUT10 Secret Kind
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -110,164 +80,6 @@ impl SecretData {
         self.tags.as_ref()
     }
 }
-
-/// NUT-28 locking slots available across `data`, `pubkeys` and refund keys.
-///
-/// Slot indices are carried in a single `i_byte` (0x00..=0x0A), so eleven is a
-/// hard ceiling rather than a policy choice.
-pub const MAX_LOCKING_SLOTS: usize = 11;
-
-/// Reject a key repeated within one signing pathway, comparing x-coordinates.
-///
-/// NUT-11 counts two keys sharing an x-coordinate as one, so a repetition can
-/// never add a signer. Construction and verification both run this, so a lock
-/// that is built is a lock that can be spent.
-fn check_duplicate_pubkeys(pubkeys: &[PublicKey]) -> Result<(), Error> {
-    let mut x_coords = std::collections::HashSet::with_capacity(pubkeys.len());
-    for pk in pubkeys {
-        if !x_coords.insert(pk.x_only_public_key().serialize()) {
-            return Err(Error::NUT11(crate::nuts::nut11::Error::DuplicatePubkey));
-        }
-    }
-    Ok(())
-}
-
-/// Get the relevant public keys and required signature count for P2PK or HTLC verification
-/// This is for NUT-11(P2PK) and NUT-14(HTLC)
-///
-/// For P2PK (NUT-11):
-/// - Before locktime: only primary pubkeys path available
-/// - After locktime with refund keys: refund path available
-/// - After locktime without refund keys: anyone can spend
-///
-/// For HTLC (NUT-14):
-/// - Receiver path (preimage + pubkeys): ALWAYS available
-/// - Sender/Refund path (refund keys, no preimage): available AFTER locktime
-///
-/// From NUT-14: "This pathway is ALWAYS available to the receivers, as possession
-/// of the preimage confirms performance of the Sender's wishes."
-///
-/// Returns `SpendingRequirements` containing:
-/// - `preimage_needed`: For P2PK, always false. For HTLC, true (receiver path).
-/// - `pubkeys`: The public keys for the primary/receiver path
-/// - `required_sigs`: The minimum number of signatures required for primary path
-/// - `refund_path`: Optional refund path (available after locktime)
-pub(crate) fn get_pubkeys_and_required_sigs(
-    secret: &Secret,
-    current_time: u64,
-) -> Result<SpendingRequirements, Error> {
-    debug_assert!(
-        secret.kind() == Kind::P2PK || secret.kind() == Kind::HTLC,
-        "get_pubkeys_and_required_sigs called with invalid kind - this is a bug"
-    );
-
-    let conditions: Conditions = secret
-        .secret_data()
-        .tags()
-        .cloned()
-        .unwrap_or_default()
-        .try_into()?;
-
-    // Check if locktime has passed
-    let locktime_passed = conditions
-        .locktime
-        .map(|locktime| locktime < current_time)
-        .unwrap_or(false);
-
-    match secret.kind() {
-        Kind::P2PK => {
-            // P2PK: never needs preimage
-            // Per NUT-11: "Locktime Multisig conditions continue to apply, and the proof
-            // can continue to be spent according to Locktime Multisig rules."
-            // This means the primary path (data + pubkeys) is ALWAYS available.
-
-            // Build primary pubkeys (data + pubkeys tag)
-            let mut primary_keys = vec![];
-
-            // Add the pubkey from secret.data
-            let data_pubkey = PublicKey::from_str(secret.secret_data().data())?;
-            primary_keys.push(data_pubkey);
-
-            // Add any additional pubkeys from conditions
-            if let Some(additional_keys) = &conditions.pubkeys {
-                primary_keys.extend(additional_keys.clone());
-            }
-
-            check_duplicate_pubkeys(&primary_keys)?;
-
-            let primary_num_sigs_required = conditions.num_sigs.unwrap_or(1);
-
-            // Refund path is available after locktime
-            let refund_path = if locktime_passed {
-                if let Some(refund_keys) = &conditions.refund_keys {
-                    check_duplicate_pubkeys(refund_keys)?;
-                    Some(RefundPath {
-                        pubkeys: refund_keys.clone(),
-                        required_sigs: conditions.num_sigs_refund.unwrap_or(1),
-                    })
-                } else {
-                    // Locktime passed, no refund keys: anyone can spend via refund path
-                    Some(RefundPath {
-                        pubkeys: vec![],
-                        required_sigs: 0,
-                    })
-                }
-            } else {
-                None
-            };
-
-            Ok(SpendingRequirements {
-                preimage_needed: false,
-                pubkeys: primary_keys,
-                required_sigs: primary_num_sigs_required,
-                refund_path,
-            })
-        }
-        Kind::HTLC => {
-            // HTLC: receiver path (preimage + pubkeys) is ALWAYS available per NUT-14
-            // "This pathway is ALWAYS available to the receivers"
-            let pubkeys = conditions.pubkeys.clone().unwrap_or_default();
-
-            if !pubkeys.is_empty() {
-                check_duplicate_pubkeys(&pubkeys)?;
-            }
-
-            let required_sigs = if pubkeys.is_empty() {
-                0
-            } else {
-                conditions.num_sigs.unwrap_or(1)
-            };
-
-            // Refund path is available after locktime
-            let refund_path = if locktime_passed {
-                if let Some(refund_keys) = &conditions.refund_keys {
-                    check_duplicate_pubkeys(refund_keys)?;
-                    Some(RefundPath {
-                        pubkeys: refund_keys.clone(),
-                        required_sigs: conditions.num_sigs_refund.unwrap_or(1),
-                    })
-                } else {
-                    // Locktime passed, no refund keys: anyone can spend via refund path
-                    Some(RefundPath {
-                        pubkeys: vec![],
-                        required_sigs: 0,
-                    })
-                }
-            } else {
-                None
-            };
-
-            Ok(SpendingRequirements {
-                preimage_needed: true,
-                pubkeys,
-                required_sigs,
-                refund_path,
-            })
-        }
-    }
-}
-
-use super::Proofs;
 
 /// Trait for requests that spend proofs (SwapRequest, MeltRequest)
 pub trait SpendingConditionVerification {
@@ -631,61 +443,6 @@ mod tests {
         assert_eq!(original_secret, deserialized_secret);
         assert_eq!(deserialized_secret.kind(), Kind::HTLC);
         assert_eq!(deserialized_secret.secret_data().data, payment_hash);
-    }
-
-    #[test]
-    fn test_locktime_refund_path_starts_after_not_at_locktime() {
-        let recipient = SecretKey::generate().public_key();
-        let refund_key = SecretKey::generate().public_key();
-        let secret: Secret = SpendingConditions::new_p2pk(
-            recipient,
-            Some(Conditions {
-                locktime: Some(100),
-                refund_keys: Some(vec![refund_key]),
-                ..Default::default()
-            }),
-        )
-        .try_into()
-        .unwrap();
-
-        assert_eq!(
-            get_pubkeys_and_required_sigs(&secret, 100)
-                .unwrap()
-                .refund_path,
-            None
-        );
-
-        let requirements = get_pubkeys_and_required_sigs(&secret, 101).unwrap();
-        assert_eq!(
-            requirements.refund_path.unwrap(),
-            RefundPath {
-                pubkeys: vec![refund_key],
-                required_sigs: 1,
-            }
-        );
-    }
-
-    /// The secret is built from raw parts rather than through
-    /// [`SpendingConditions`], which rejects the duplicate: a hostile token can
-    /// still carry both keys, and verification has to reject it.
-    #[test]
-    fn test_htlc_rejects_duplicate_receiver_pubkeys() {
-        let pubkey = SecretKey::generate().public_key();
-        let secret = Secret::new(
-            Kind::HTLC,
-            SecretData::new(
-                "5c23fc3aec9d985bd5fc88ca8bceaccc52cf892715dd94b42b84f1b43350751e",
-                Some(Conditions {
-                    pubkeys: Some(vec![pubkey, pubkey]),
-                    ..Default::default()
-                }),
-            ),
-        );
-
-        assert!(matches!(
-            get_pubkeys_and_required_sigs(&secret, 0),
-            Err(Error::NUT11(crate::nuts::nut11::Error::DuplicatePubkey))
-        ));
     }
 
     #[test]

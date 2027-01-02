@@ -36,8 +36,8 @@ use tracing::instrument;
 use crate::error::Error;
 use crate::mint_url::MintUrl;
 use crate::nuts::nut05::MeltMethodSettings;
-use crate::nuts::nut10::{Conditions, SpendingConditions};
-use crate::nuts::nut11::SigFlag;
+use crate::nuts::nut10::SpendingConditions;
+use crate::nuts::nut11::{Conditions, SigFlag};
 use crate::nuts::nut18::Nut10SecretRequest;
 use crate::nuts::{CurrencyUnit, Nut10Secret, PaymentMethod, Transport};
 #[cfg(feature = "nostr")]
