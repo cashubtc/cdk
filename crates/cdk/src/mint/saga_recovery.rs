@@ -397,18 +397,69 @@ async fn finalize_paid_melt_outcome(
         };
     };
 
+    if owned.state == MeltQuoteState::Paid {
+        if owned.request_lookup_id.as_ref() != Some(&payment_response.payment_lookup_id)
+            || owned.payment_proof != payment_response.payment_proof
+        {
+            tracing::warn!(
+                "Conflicting paid outcome for already-paid melt quote {} (saga {}); preserving existing settlement and handoff",
+                quote.id,
+                saga.operation_id
+            );
+            tx.rollback().await?;
+            return Err(Error::PaidQuote);
+        }
+
+        if let Some(existing) = acquired_saga.finalization_data.as_ref() {
+            let existing_total_spent = match super::melt::shared::total_spent_for_quote_unit(
+                &existing.total_spent,
+                &quote.unit,
+            ) {
+                Ok(amount) => amount,
+                Err(e) => {
+                    tracing::error!(
+                        "Failed to convert persisted finalization total_spent for quote {}: {:?}",
+                        quote.id,
+                        e
+                    );
+                    tx.rollback().await?;
+                    return Err(Error::UnitMismatch);
+                }
+            };
+
+            if existing.payment_lookup_id != payment_response.payment_lookup_id
+                || existing.payment_proof != payment_response.payment_proof
+                || existing_total_spent != total_spent
+            {
+                tracing::warn!(
+                    "Conflicting paid outcome for already-paid melt quote {} (saga {}); preserving durable finalization handoff",
+                    quote.id,
+                    saga.operation_id
+                );
+                tx.rollback().await?;
+                return Err(Error::PaidQuote);
+            }
+        }
+    }
+
     let finalization_data = MeltFinalizationData {
         total_spent: total_spent.clone(),
         payment_lookup_id: payment_response.payment_lookup_id.clone(),
         payment_proof: payment_response.payment_proof.clone(),
     };
-    tx.update_acquired_saga_with_finalization_data(
-        &mut acquired_saga,
-        SagaStateEnum::Melt(MeltSagaState::Finalizing),
-        Some(&finalization_data),
-    )
-    .await?;
-    tx.commit().await?;
+    if acquired_saga.state == SagaStateEnum::Melt(MeltSagaState::Finalizing)
+        && acquired_saga.finalization_data.as_ref() == Some(&finalization_data)
+    {
+        tx.rollback().await?;
+    } else {
+        tx.update_acquired_saga_with_finalization_data(
+            &mut acquired_saga,
+            SagaStateEnum::Melt(MeltSagaState::Finalizing),
+            Some(&finalization_data),
+        )
+        .await?;
+        tx.commit().await?;
+    }
 
     // finalize_melt_quote handles the rest of the atomic cleanup:
     // operation recording, saga deletion, and melt request cleanup.

@@ -362,13 +362,15 @@ async fn rollback_melt_quote_inner(
     }
 
     // Delete saga state record
-    if let Err(e) = tx.delete_saga(operation_id).await {
+    if let Err(err) = tx.delete_saga(operation_id).await {
         tracing::warn!(
-            "Failed to delete saga {} during rollback: {}",
+            "Failed to delete saga {} during rollback for quote {}: {}",
             operation_id,
-            e
+            quote_id,
+            err
         );
-        // Continue anyway - saga cleanup is best-effort
+        rollback_with_warning(tx, quote_id, "saga deletion error during rollback").await;
+        return Err(err.into());
     }
 
     commit_melt_completion(tx, quote_id, lock_token).await?;
@@ -830,6 +832,100 @@ pub(crate) async fn finalize_melt_core(
     Ok((proofs.to_vec(), quote.inner()))
 }
 
+async fn rollback_with_warning(tx: DynMintTransaction, quote_id: &QuoteId, context: &str) {
+    if let Err(err) = tx.rollback().await {
+        tracing::warn!(
+            "Failed to roll back transaction ({}) for quote {}: {}",
+            context,
+            quote_id,
+            err
+        );
+    }
+}
+
+async fn ensure_settled_early_return(
+    tx: DynMintTransaction,
+    quote: &MeltQuote,
+    settlement_matches: bool,
+    missing_record: &str,
+) -> Result<DynMintTransaction, Error> {
+    if quote.state != MeltQuoteState::Paid {
+        tracing::warn!(
+            "No {} found for non-paid quote {} (state={}); preserving saga for recovery",
+            missing_record,
+            quote.id,
+            quote.state
+        );
+        tx.rollback().await?;
+        return Err(Error::Internal);
+    }
+
+    if !settlement_matches {
+        tx.rollback().await?;
+        return Err(Error::PaidQuote);
+    }
+
+    Ok(tx)
+}
+
+/// Clean up an orphaned saga record (and optional leftover melt request) after
+/// a melt has already settled as `Paid`.
+///
+/// Explicitly rolls back if any deletion fails (so backends that abort the
+/// transaction on statement failure do not fail a subsequent commit), logs any
+/// cleanup error, and allows the caller to continue returning stored change
+/// while leaving the saga intact for a later retry.
+///
+/// Returns `true` when the cleanup transaction committed.
+async fn cleanup_completed_melt_saga(
+    mut tx: DynMintTransaction,
+    quote_id: &QuoteId,
+    operation_id: Option<uuid::Uuid>,
+    delete_melt_request: bool,
+) -> bool {
+    if !delete_melt_request && operation_id.is_none() {
+        rollback_with_warning(tx, quote_id, "early return no-op").await;
+        return false;
+    }
+
+    if delete_melt_request {
+        if let Err(err) = tx.delete_melt_request(quote_id).await {
+            tracing::warn!(
+                "Failed to delete leftover melt request during early return for quote {}: {}",
+                quote_id,
+                err
+            );
+            rollback_with_warning(tx, quote_id, "early return melt request cleanup").await;
+            return false;
+        }
+    }
+
+    if let Some(op_id) = operation_id {
+        if let Err(err) = tx.delete_saga(&op_id).await {
+            tracing::warn!(
+                "Failed to delete saga {} during early return for quote {}: {}",
+                op_id,
+                quote_id,
+                err
+            );
+            rollback_with_warning(tx, quote_id, "early return saga cleanup").await;
+            return false;
+        }
+    }
+
+    match tx.commit().await {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(
+                "Failed to commit early return cleanup for quote {}: {}",
+                quote_id,
+                err
+            );
+            false
+        }
+    }
+}
+
 /// High-level melt finalization that handles the complete workflow.
 ///
 /// This is the **single finalization path** for all melt operations — both the
@@ -898,31 +994,19 @@ pub async fn finalize_melt_quote(
     let melt_request_info = match tx.get_melt_request_and_blinded_messages(&quote.id).await? {
         Some(info) => info,
         None => {
-            if locked_quote.state == MeltQuoteState::Paid {
-                let locked_quote = locked_quote.inner();
-
-                if locked_quote.request_lookup_id.as_ref() != Some(payment_lookup_id)
-                    || locked_quote.payment_proof != payment_proof
-                {
-                    tx.rollback().await?;
-                    return Err(Error::PaidQuote);
-                }
-            }
+            let tx = ensure_settled_early_return(
+                tx,
+                &locked_quote,
+                settlement_matches(&locked_quote),
+                "melt request",
+            )
+            .await?;
 
             tracing::warn!(
-                "No melt request found for quote {} - may have been completed already",
+                "No melt request found for paid quote {} - already settled; cleaning up saga",
                 quote.id
             );
-            // Melt request already cleaned up (likely completed in a prior run).
-            // Delete the saga if present so recovery doesn't retry.
-            if let Some(op_id) = operation_id {
-                if let Err(e) = tx.delete_saga(&op_id).await {
-                    tracing::warn!("Failed to delete saga {} during early return: {}", op_id, e);
-                }
-                tx.commit().await?;
-            } else {
-                tx.rollback().await?;
-            }
+            cleanup_completed_melt_saga(tx, &quote.id, operation_id, false).await;
 
             return Mint::load_quote_change_with_dleq(db, &mint.signatory, &quote.id).await;
         }
@@ -932,22 +1016,99 @@ pub async fn finalize_melt_quote(
     let input_ys = tx.get_proof_ys_by_quote_id(&quote.id).await?;
 
     if input_ys.is_empty() {
-        tracing::warn!(
-            "No input proofs found for quote {} - may have been completed already",
-            quote.id
-        );
-        // No proofs (likely completed in a prior run).
-        // Delete the saga if present so recovery doesn't retry.
-        if let Some(op_id) = operation_id {
-            if let Err(e) = tx.delete_saga(&op_id).await {
-                tracing::warn!("Failed to delete saga {} during early return: {}", op_id, e);
+        let tx = ensure_settled_early_return(
+            tx,
+            &locked_quote,
+            settlement_matches(&locked_quote),
+            "input proofs",
+        )
+        .await?;
+
+        // Release locks before reading stored change and calling the signatory
+        // so we neither hold a write lock across another connection/RPC nor
+        // commit irreversible cleanup before the notification payload is ready.
+        let locked_quote = locked_quote.inner();
+        tx.rollback().await?;
+
+        let change = Mint::load_quote_change_with_dleq(db, &mint.signatory, &quote.id).await?;
+
+        if !melt_request_info.change_outputs.is_empty() {
+            let change_target = melt_request_info
+                .inputs_amount
+                .checked_sub(&total_spent)
+                .ok()
+                .and_then(|rem| rem.checked_sub(&melt_request_info.inputs_fee).ok())
+                .map(Amount::from)
+                .unwrap_or(Amount::ZERO);
+            let required_change_total = if change_target > Amount::ZERO {
+                let fee_and_amounts =
+                    get_keyset_fee_and_amounts(&mint.keysets, &melt_request_info.change_outputs);
+                let amounts = change_target.split(&fee_and_amounts)?;
+                Amount::try_sum(amounts)?
+            } else {
+                Amount::ZERO
+            };
+            let stored_change_total = change
+                .as_ref()
+                .map(|sigs| Amount::try_sum(sigs.iter().map(|sig| sig.amount)))
+                .transpose()?
+                .unwrap_or(Amount::ZERO);
+
+            if stored_change_total < required_change_total {
+                tracing::warn!(
+                    "No input proofs found for paid quote {} with {} unsigned change output(s) and stored change {} < required {}; preserving melt request and saga",
+                    quote.id,
+                    melt_request_info.change_outputs.len(),
+                    stored_change_total,
+                    required_change_total
+                );
+                return Err(Error::Internal);
             }
-            tx.commit().await?;
-        } else {
-            tx.rollback().await?;
         }
 
-        return Mint::load_quote_change_with_dleq(db, &mint.signatory, &quote.id).await;
+        tracing::warn!(
+            "No input proofs found for paid quote {} - already settled; cleaning up leftover melt request and saga",
+            quote.id
+        );
+        // Reconcile the leftover melt_request atomically with saga deletion so
+        // public status queries report Paid with stored change instead of Pending.
+        let committed_cleanup = match begin_melt_cleanup_transaction(db, &quote.id).await? {
+            MeltCleanupTransaction::Ready(mut cleanup_tx) => {
+                let current = match cleanup_tx.get_melt_quote(&quote.id).await {
+                    Ok(Some(quote)) => quote,
+                    Ok(None) => {
+                        let _ = cleanup_tx.rollback().await;
+                        return Err(Error::UnknownQuote);
+                    }
+                    Err(err) => {
+                        let _ = cleanup_tx.rollback().await;
+                        return Err(err.into());
+                    }
+                };
+                if current.is_locked() {
+                    check_melt_lease(&mut cleanup_tx, &current, &owner).await?;
+                }
+                cleanup_completed_melt_saga(cleanup_tx, &quote.id, operation_id, true).await
+            }
+            MeltCleanupTransaction::AlreadyCompleted => {
+                if let Some(op_id) = operation_id {
+                    let cleanup_tx = db.begin_transaction().await?;
+                    cleanup_completed_melt_saga(cleanup_tx, &quote.id, Some(op_id), false).await;
+                }
+                false
+            }
+        };
+
+        if committed_cleanup {
+            pubsub.melt_quote_status(
+                &locked_quote,
+                payment_proof,
+                change.clone(),
+                MeltQuoteState::Paid,
+            );
+        }
+
+        return Ok(change);
     }
 
     #[cfg(feature = "prometheus")]
