@@ -52,6 +52,10 @@ pub const FINALIZED_INTENT_NAMESPACE: &str = "finalized_intent";
 /// Secondary namespace for tracked receive address index (address -> quote_id)
 pub const RECEIVE_ADDRESS_QUOTE_ID_NAMESPACE: &str = "receive_address_quote_id";
 
+/// Secondary namespace for reserved external addresses (address -> quote_id,
+/// or `operator` for operator deposits)
+pub const RECEIVE_ADDRESS_RESERVATION_NAMESPACE: &str = "receive_address_reservation";
+
 /// Secondary namespace for receive intents (keyed by intent_id)
 pub const RECEIVE_INTENT_NAMESPACE: &str = "receive_intent";
 

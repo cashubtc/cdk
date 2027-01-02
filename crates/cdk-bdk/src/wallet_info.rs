@@ -1,12 +1,12 @@
 //! Read-only wallet information for operator interfaces.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bdk_wallet::bitcoin::Address;
 use bdk_wallet::chain::ChainPosition;
 use bdk_wallet::KeychainKind;
 
-use crate::{CdkBdk, Error};
+use crate::{CdkBdk, Error, ExternalAddressOwner};
 
 /// BDK wallet balance split by confirmation status.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,20 +117,49 @@ pub struct WalletPage<T> {
 
 impl CdkBdk {
     /// Creates and returns a fresh external address for operator deposits.
+    ///
+    /// Addresses already reserved for a quote or an earlier operator deposit
+    /// are skipped.
     pub async fn create_operator_deposit_address(&self) -> Result<String, Error> {
-        let mut wallet_with_db = self.wallet_with_db.lock().await;
-        let address = wallet_with_db
-            .wallet
-            .reveal_next_address(KeychainKind::External)
-            .address
-            .to_string();
+        self.reserve_external_address(ExternalAddressOwner::Operator)
+            .await
+    }
 
-        wallet_with_db.persist().map_err(|err| {
-            tracing::warn!("Could not persist to bdk db: {}", err);
-            Error::BdkPersist
-        })?;
+    /// Reserves revealed external addresses that are not tracked for a quote.
+    ///
+    /// Covers operator deposit addresses created before reservations were
+    /// recorded. Existing reservations are left unchanged.
+    pub(crate) async fn reserve_revealed_addresses(&self) -> Result<(), Error> {
+        let revealed = {
+            let wallet_with_db = self.wallet_with_db.lock().await;
+            wallet_with_db
+                .wallet
+                .spk_index()
+                .revealed_keychain_spks(KeychainKind::External)
+                .map(|(_, script)| {
+                    Address::from_script(&script, self.network)
+                        .map(|address| address.to_string())
+                        .map_err(|err| Error::Wallet(err.to_string()))
+                })
+                .collect::<Result<Vec<_>, Error>>()?
+        };
+        // Skip known addresses up front so that a restart does not open one
+        // write transaction per address.
+        let mut known: HashSet<_> = self
+            .storage
+            .get_tracked_receive_addresses()
+            .await?
+            .into_iter()
+            .collect();
+        known.extend(self.storage.get_reserved_external_addresses().await?);
 
-        Ok(address)
+        for address in revealed {
+            if !known.contains(&address) {
+                self.storage.reserve_operator_address(&address).await?;
+            }
+        }
+
+        Ok(())
     }
 
     /// Returns the wallet balance split by confirmation status.
