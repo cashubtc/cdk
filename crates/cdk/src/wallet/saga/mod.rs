@@ -19,9 +19,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use cdk_common::database::{self, WalletDatabase};
+use cdk_common::wallet::{MeltSagaState, SendSagaState, WalletSagaState};
 use tracing::instrument;
+use uuid::Uuid;
 
 use crate::nuts::PublicKey;
+use crate::wallet::Wallet;
 use crate::Error;
 
 #[cfg(test)]
@@ -141,6 +144,31 @@ impl CompensatingAction for RevertProofReservation {
     }
 }
 
+impl Wallet {
+    /// Whether `operation_id` is one of this wallet's prepared sends or melts
+    /// that nothing has claimed.
+    ///
+    /// A confirm that fails before it claims the operation leaves the saga
+    /// here, where a cancel can still release the inputs. Every other answer
+    /// means a confirm in flight, a finished operation, or one that only
+    /// recovery can settle.
+    pub async fn operation_is_prepared(&self, operation_id: &Uuid) -> Result<bool, Error> {
+        let Some(saga) = self.localstore.get_saga(operation_id).await? else {
+            return Ok(false);
+        };
+
+        if saga.mint_url != self.mint_url || saga.unit != self.unit {
+            return Ok(false);
+        }
+
+        Ok(matches!(
+            saga.state,
+            WalletSagaState::Send(SendSagaState::ProofsReserved)
+                | WalletSagaState::Melt(MeltSagaState::ProofsReserved)
+        ))
+    }
+}
+
 /// Test utilities shared across wallet saga compensation tests.
 #[cfg(test)]
 pub mod test_utils {
@@ -224,6 +252,8 @@ use crate::nuts::State;
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
     use super::*;
 
     // =========================================================================
@@ -513,5 +543,88 @@ mod tests {
         // Test that new_compensations creates an empty queue
         let compensations = new_compensations();
         assert!(compensations.is_empty());
+    }
+
+    // =========================================================================
+    // operation_is_prepared Tests
+    // =========================================================================
+
+    async fn store_saga(
+        db: &Arc<dyn WalletDatabase<database::Error> + Send + Sync>,
+        mint_url: cdk_common::mint_url::MintUrl,
+        state: WalletSagaState,
+    ) -> Uuid {
+        let saga = cdk_common::wallet::WalletSaga::new(
+            Uuid::new_v4(),
+            state,
+            crate::Amount::from(32),
+            mint_url,
+            cdk_common::nuts::CurrencyUnit::Sat,
+            cdk_common::wallet::OperationData::Send(cdk_common::wallet::SendOperationData {
+                amount: crate::Amount::from(32),
+                memo: None,
+                counter_start: None,
+                counter_end: None,
+                token: None,
+                proofs: None,
+            }),
+        );
+        let saga_id = saga.id;
+        db.add_saga(saga).await.unwrap();
+        saga_id
+    }
+
+    #[tokio::test]
+    async fn test_only_the_prepared_state_reads_as_prepared() {
+        let db = test_utils::create_test_db().await;
+        let wallet = crate::wallet::test_utils::create_test_wallet(db.clone()).await;
+
+        let cases = [
+            (WalletSagaState::Send(SendSagaState::ProofsReserved), true),
+            (WalletSagaState::Send(SendSagaState::Confirming), false),
+            (WalletSagaState::Send(SendSagaState::TokenCreated), false),
+            (WalletSagaState::Send(SendSagaState::RollingBack), false),
+            (WalletSagaState::Melt(MeltSagaState::ProofsReserved), true),
+            (WalletSagaState::Melt(MeltSagaState::Confirming), false),
+            (WalletSagaState::Melt(MeltSagaState::MeltRequested), false),
+            (WalletSagaState::Melt(MeltSagaState::PaymentPending), false),
+        ];
+
+        for (state, expected) in cases {
+            let saga_id = store_saga(&db, test_utils::test_mint_url(), state).await;
+
+            assert_eq!(
+                wallet.operation_is_prepared(&saga_id).await.unwrap(),
+                expected,
+                "a saga in {} read as prepared: {}",
+                state.state_str(),
+                !expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_an_operation_this_wallet_cannot_cancel_is_not_prepared() {
+        let db = test_utils::create_test_db().await;
+        let wallet = crate::wallet::test_utils::create_test_wallet(db.clone()).await;
+
+        assert!(
+            !wallet.operation_is_prepared(&Uuid::new_v4()).await.unwrap(),
+            "a saga that is gone leaves nothing to cancel"
+        );
+
+        let other_mint = cdk_common::mint_url::MintUrl::from_str("https://other.example.com")
+            .expect("a valid mint url");
+        let saga_id = store_saga(
+            &db,
+            other_mint,
+            WalletSagaState::Send(SendSagaState::ProofsReserved),
+        )
+        .await;
+
+        assert!(
+            !wallet.operation_is_prepared(&saga_id).await.unwrap(),
+            "another mint's operation is not this wallet's to cancel"
+        );
     }
 }

@@ -23,8 +23,8 @@ use tracing::instrument;
 
 use crate::dhke::construct_proofs;
 use crate::nuts::{
-    BlindSignature, CheckStateRequest, PreMintSecrets, Proofs, RestoreRequest, RestoreResponse,
-    State, SwapRequest,
+    BlindSignature, CheckStateRequest, PreMintSecrets, Proofs, PublicKey, RestoreRequest,
+    RestoreResponse, State, SwapRequest,
 };
 use crate::wallet::blind_signature::{
     validate_mint_response_signatures, SignatureAmountValidation,
@@ -292,6 +292,31 @@ impl RecoveryHelpers for Wallet {
 }
 
 impl Wallet {
+    /// The `y` of each proof the mint reports as spent.
+    ///
+    /// Per proof rather than through [`RecoveryHelpers::are_proofs_spent`],
+    /// because a confirm that died mid swap can leave one reservation holding
+    /// both inputs the mint took and outputs it has not.
+    pub(crate) async fn spent_proof_ys(
+        &self,
+        proofs: &[ProofInfo],
+    ) -> Result<Vec<PublicKey>, Error> {
+        if proofs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let ys = proofs.iter().map(|proof| proof.y).collect();
+        Ok(self
+            .client
+            .post_check_state(CheckStateRequest { ys })
+            .await?
+            .states
+            .into_iter()
+            .filter(|proof_state| proof_state.state == State::Spent)
+            .map(|proof_state| proof_state.y)
+            .collect())
+    }
+
     /// Construct the proofs for the signatures of a replayed request.
     ///
     /// The secrets are re-derived from the stored counter range, which yields

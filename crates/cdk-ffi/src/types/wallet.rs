@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use cdk_common::bitcoin;
@@ -630,11 +631,111 @@ impl From<cdk::wallet::NUT13Options> for NUT13Options {
     }
 }
 
+/// The one confirm or cancel a prepared operation allows.
+///
+/// The FFI objects sit behind an `Arc` and clone their fields per call, so a
+/// second call would otherwise reach the operation's proofs while the first
+/// call still holds them.
+#[derive(Debug)]
+struct SingleUse(AtomicU8);
+
+impl SingleUse {
+    /// Nobody holds the operation.
+    const FREE: u8 = 0;
+    /// A call holds the operation.
+    const CLAIMED: u8 = 1;
+    /// The operation is past the point where a second call can reach it.
+    const SPENT: u8 = 2;
+
+    /// Start with the operation free.
+    fn new() -> Self {
+        Self(AtomicU8::new(Self::FREE))
+    }
+
+    /// Take the operation for this call.
+    fn claim(&self, operation_id: uuid::Uuid) -> Result<(), FfiError> {
+        if self
+            .0
+            .compare_exchange(
+                Self::FREE,
+                Self::CLAIMED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return Err(FfiError::PreparedOperationUsed {
+                operation_id: operation_id.to_string(),
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Hand the operation back to the next caller.
+    fn release(&self) {
+        self.0.store(Self::FREE, Ordering::SeqCst);
+    }
+
+    /// Keep every later call off the operation.
+    fn spend(&self) {
+        self.0.store(Self::SPENT, Ordering::SeqCst);
+    }
+}
+
+/// Decide what a failed confirm or cancel does to the handle it claimed, from
+/// whether the operation is still prepared.
+///
+/// Only a failure that left the saga prepared is one the mint never acted on,
+/// so only that failure can give the handle back. A state the wallet cannot
+/// read is treated as the worse case, because a handle wrongly handed back
+/// releases inputs the mint may have spent.
+fn settle_failure(used: &SingleUse, operation_id: uuid::Uuid, prepared: Result<bool, cdk::Error>) {
+    match prepared {
+        Ok(true) => used.release(),
+        Ok(false) => used.spend(),
+        Err(err) => {
+            tracing::warn!(
+                "Could not read the state of operation {} after a failed call, so recovery owns it: {}",
+                operation_id,
+                err
+            );
+            used.spend();
+        }
+    }
+}
+
+/// Settle the claim [`SingleUse::claim`] took around `result`.
+async fn settle_claim<T>(
+    used: &SingleUse,
+    wallet: &cdk::Wallet,
+    operation_id: uuid::Uuid,
+    result: Result<T, cdk::Error>,
+) -> Result<T, FfiError> {
+    match result {
+        Ok(value) => {
+            used.spend();
+            Ok(value)
+        }
+        Err(err) => {
+            let prepared = wallet.operation_is_prepared(&operation_id).await;
+            settle_failure(used, operation_id, prepared);
+            Err(err.into())
+        }
+    }
+}
+
 /// FFI-compatible PreparedSend
 ///
 /// This wraps the data from a prepared send operation along with a reference
 /// to the wallet. The actual PreparedSend<'a> from cdk has a lifetime parameter
 /// that doesn't work with FFI, so we store the wallet and cached data separately.
+///
+/// Confirm or cancel it one time only: the operation reserves its proofs once,
+/// and a later call on the same handle gets
+/// [`FfiError::PreparedOperationUsed`]. A call that fails while the operation
+/// is still prepared is the exception, because the mint saw nothing, and it
+/// hands the handle back so the caller can cancel.
 #[derive(uniffi::Object)]
 pub struct PreparedSend {
     wallet: std::sync::Arc<cdk::Wallet>,
@@ -645,6 +746,7 @@ pub struct PreparedSend {
     proofs_to_send: cdk::nuts::Proofs,
     swap_fee: Amount,
     send_fee: Amount,
+    used: SingleUse,
 }
 
 impl std::fmt::Debug for PreparedSend {
@@ -671,6 +773,7 @@ impl PreparedSend {
             proofs_to_send: prepared.proofs_to_send().clone(),
             swap_fee: prepared.swap_fee().into(),
             send_fee: prepared.send_fee().into(),
+            used: SingleUse::new(),
         }
     }
 }
@@ -709,8 +812,10 @@ impl PreparedSend {
         self: std::sync::Arc<Self>,
         memo: Option<String>,
     ) -> Result<Token, FfiError> {
+        self.used.claim(self.operation_id)?;
+
         let send_memo = memo.map(|m| cdk::wallet::SendMemo::for_token(&m));
-        let token = self
+        let result = self
             .wallet
             .confirm_send(
                 self.operation_id,
@@ -722,21 +827,18 @@ impl PreparedSend {
                 self.send_fee.into(),
                 send_memo,
             )
-            .await?;
+            .await;
+        let token = settle_claim(&self.used, &self.wallet, self.operation_id, result).await?;
 
         Ok(token.into())
     }
 
     /// Cancel the prepared send operation
     pub async fn cancel(self: std::sync::Arc<Self>) -> Result<(), FfiError> {
-        self.wallet
-            .cancel_send(
-                self.operation_id,
-                self.proofs_to_swap.clone(),
-                self.proofs_to_send.clone(),
-            )
-            .await?;
-        Ok(())
+        self.used.claim(self.operation_id)?;
+
+        let result = self.wallet.cancel_send(self.operation_id).await;
+        settle_claim(&self.used, &self.wallet, self.operation_id, result).await
     }
 }
 
@@ -859,6 +961,12 @@ pub enum MeltConfirmOutcome {
 /// This wraps the data from a prepared melt operation along with a reference
 /// to the wallet. The actual PreparedMelt<'a> from cdk has a lifetime parameter
 /// that doesn't work with FFI, so we store the wallet and cached data separately.
+///
+/// Confirm or cancel it one time only: the operation reserves its proofs once,
+/// and a later call on the same handle gets
+/// [`FfiError::PreparedOperationUsed`]. A call that fails while the operation
+/// is still prepared is the exception, because the mint saw nothing, and it
+/// hands the handle back so the caller can cancel.
 #[derive(uniffi::Object)]
 pub struct PreparedMelt {
     wallet: Arc<cdk::Wallet>,
@@ -870,6 +978,7 @@ pub struct PreparedMelt {
     input_fee: Amount,
     input_fee_without_swap: Amount,
     metadata: HashMap<String, String>,
+    used: SingleUse,
 }
 
 impl std::fmt::Debug for PreparedMelt {
@@ -895,6 +1004,7 @@ impl PreparedMelt {
             input_fee: prepared.input_fee().into(),
             input_fee_without_swap: prepared.input_fee_without_swap().into(),
             metadata: prepared.metadata().clone(),
+            used: SingleUse::new(),
         }
     }
 
@@ -902,7 +1012,9 @@ impl PreparedMelt {
         &self,
         options: MeltConfirmOptions,
     ) -> Result<MeltConfirmOutcome, FfiError> {
-        let outcome = self
+        self.used.claim(self.operation_id)?;
+
+        let result = self
             .wallet
             .confirm_prepared_melt_prefer_async_with_options(
                 self.operation_id,
@@ -914,7 +1026,8 @@ impl PreparedMelt {
                 self.metadata.clone(),
                 options.into(),
             )
-            .await?;
+            .await;
+        let outcome = settle_claim(&self.used, &self.wallet, self.operation_id, result).await?;
 
         match outcome {
             cdk::wallet::MeltOutcome::Paid(finalized) => Ok(MeltConfirmOutcome::Paid {
@@ -1027,7 +1140,9 @@ impl PreparedMelt {
         &self,
         options: MeltConfirmOptions,
     ) -> Result<FinalizedMelt, FfiError> {
-        let finalized = self
+        self.used.claim(self.operation_id)?;
+
+        let result = self
             .wallet
             .confirm_prepared_melt_with_options(
                 self.operation_id,
@@ -1039,7 +1154,8 @@ impl PreparedMelt {
                 self.metadata.clone(),
                 options.into(),
             )
-            .await?;
+            .await;
+        let finalized = settle_claim(&self.used, &self.wallet, self.operation_id, result).await?;
 
         Ok(finalized.into())
     }
@@ -1063,14 +1179,10 @@ impl PreparedMelt {
 
     /// Cancel the prepared melt and release reserved proofs
     pub async fn cancel(&self) -> Result<(), FfiError> {
-        self.wallet
-            .cancel_prepared_melt(
-                self.operation_id,
-                self.proofs.clone(),
-                self.proofs_to_swap.clone(),
-            )
-            .await?;
-        Ok(())
+        self.used.claim(self.operation_id)?;
+
+        let result = self.wallet.cancel_prepared_melt(self.operation_id).await;
+        settle_claim(&self.used, &self.wallet, self.operation_id, result).await
     }
 }
 
@@ -1318,6 +1430,72 @@ mod tests {
 
         assert!(debug.contains("[REDACTED]"));
         assert!(!debug.contains(preimage));
+    }
+
+    fn claimed_operation() -> (SingleUse, uuid::Uuid) {
+        let used = SingleUse::new();
+        let operation_id = uuid::Uuid::new_v4();
+        used.claim(operation_id)
+            .expect("the first call owns the operation");
+        (used, operation_id)
+    }
+
+    fn assert_handle_is_used(used: &SingleUse, operation_id: uuid::Uuid) {
+        let err = used
+            .claim(operation_id)
+            .expect_err("a second call must not reach the operation's proofs");
+        assert!(
+            matches!(err, FfiError::PreparedOperationUsed { .. }),
+            "expected PreparedOperationUsed, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn a_prepared_operation_is_single_use() {
+        let (used, operation_id) = claimed_operation();
+
+        assert_handle_is_used(&used, operation_id);
+    }
+
+    #[test]
+    fn a_failure_that_left_the_operation_prepared_gives_the_handle_back() {
+        let (used, operation_id) = claimed_operation();
+
+        settle_failure(&used, operation_id, Ok(true));
+
+        used.claim(operation_id)
+            .expect("a cancel still has to reach an operation the mint never saw");
+    }
+
+    #[test]
+    fn a_failure_past_the_prepared_state_keeps_the_handle() {
+        let (used, operation_id) = claimed_operation();
+
+        settle_failure(&used, operation_id, Ok(false));
+
+        assert_handle_is_used(&used, operation_id);
+    }
+
+    #[test]
+    fn an_unreadable_state_keeps_the_handle() {
+        let (used, operation_id) = claimed_operation();
+
+        settle_failure(
+            &used,
+            operation_id,
+            Err(cdk::Error::Custom("no connection".to_string())),
+        );
+
+        assert_handle_is_used(&used, operation_id);
+    }
+
+    #[test]
+    fn a_call_that_succeeded_keeps_the_handle() {
+        let (used, operation_id) = claimed_operation();
+
+        used.spend();
+
+        assert_handle_is_used(&used, operation_id);
     }
 
     #[test]

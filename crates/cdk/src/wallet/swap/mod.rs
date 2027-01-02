@@ -5,30 +5,67 @@
 use cdk_common::amount::FeeAndAmounts;
 use cdk_common::Id;
 use tracing::instrument;
+use uuid::Uuid;
 
 use crate::amount::SplitTarget;
 use crate::fees::ProofsFeeBreakdown;
 use crate::nuts::nut00::ProofsMethods;
 use crate::nuts::nut01::SecretKey;
 use crate::nuts::{PreMintSecrets, PreSwap, Proofs, SpendingConditions, SwapRequest};
+use crate::wallet::keysets::RetryableFailure;
 use crate::{Amount, Error, Wallet};
 
 pub(crate) mod saga;
 
 use saga::SwapSaga;
 
-/// Controls whether swap operations should reserve proofs in the database.
+/// Who owns the proofs a swap consumes and produces.
 ///
-/// When a swap is performed as a nested operation within a parent saga
-/// (send, melt, receive), the parent has already reserved the proofs.
-/// Passing [`ProofReservation::Skip`] avoids a double-reservation conflict
-/// that would otherwise fail with `ProofNotUnspent`.
+/// A nested swap inside a parent saga (send, melt, receive) must not reserve
+/// inputs the parent already holds, or the reservation fails with
+/// `ProofNotUnspent`. Its outputs have to name the parent as well: the swap
+/// deletes its own saga row on success, and `release_proofs` only reaches
+/// proofs whose `used_by_operation` matches an operation that still exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProofReservation {
     /// Reserve proofs as part of the swap (default for standalone swaps).
     Reserve,
-    /// Skip reservation because a parent saga already reserved these proofs.
-    Skip,
+    /// The parent saga that already reserved the inputs and owns the outputs.
+    Skip(Uuid),
+}
+
+/// Why a swap failed, and whether the mint may hold its inputs.
+///
+/// A parent saga releases the operation's proofs on `InputsUnspent` only.
+/// Releasing inputs the mint may have taken would mark proofs Unspent that it
+/// has already spent, so the ambiguous case is left to recovery. There is no
+/// `From<Error>` on purpose: every site that turns an [`Error`] into a failure
+/// names the verdict, which keeps a new fallible step from defaulting to the
+/// releasable one.
+#[derive(Debug)]
+pub(crate) enum SwapFailure {
+    /// The swap spent nothing, because it failed before the request or the
+    /// mint rejected it definitively.
+    InputsUnspent(Error),
+    /// The mint may hold the inputs, so only the mint can say what it took.
+    MintStateUnknown(Error),
+}
+
+impl SwapFailure {
+    /// Drop the verdict, for a caller that releases nothing either way.
+    pub(crate) fn into_error(self) -> Error {
+        match self {
+            Self::InputsUnspent(err) | Self::MintStateUnknown(err) => err,
+        }
+    }
+}
+
+impl RetryableFailure for SwapFailure {
+    fn error(&self) -> &Error {
+        match self {
+            Self::InputsUnspent(err) | Self::MintStateUnknown(err) => err,
+        }
+    }
 }
 
 /// Validated swap outputs, computed without any database writes.
@@ -66,13 +103,19 @@ impl Wallet {
             ProofReservation::Reserve,
         )
         .await
+        .map_err(SwapFailure::into_error)
     }
 
-    /// Swap proofs without reserving them first.
+    /// Swap proofs already reserved by `parent_operation_id`.
     ///
-    /// This is intended for internal use by parent sagas (send, melt, receive)
-    /// that have already reserved the proofs. Calling this on unreserved proofs
-    /// bypasses the reservation safety check.
+    /// The send outputs come back reserved under that operation, so the parent
+    /// releases them with the inputs if it goes on to fail.
+    ///
+    /// [`SwapFailure`] tells the parent whether the mint may hold the inputs,
+    /// which is the one case where releasing them could double-spend.
+    /// Everything up to the request is local and a definitive rejection spends
+    /// nothing, so a parent that read every error here as unknown would strand
+    /// the inputs until recovery.
     #[instrument(skip(self, input_proofs))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn swap_no_reserve(
@@ -83,7 +126,8 @@ impl Wallet {
         spending_conditions: Option<SpendingConditions>,
         include_fees: bool,
         use_p2bk: bool,
-    ) -> Result<Option<Proofs>, Error> {
+        parent_operation_id: Uuid,
+    ) -> Result<Option<Proofs>, SwapFailure> {
         self.swap_internal(
             amount,
             amount_split_target,
@@ -91,7 +135,7 @@ impl Wallet {
             spending_conditions,
             include_fees,
             use_p2bk,
-            ProofReservation::Skip,
+            ProofReservation::Skip(parent_operation_id),
         )
         .await
     }
@@ -107,7 +151,7 @@ impl Wallet {
         include_fees: bool,
         use_p2bk: bool,
         proof_reservation: ProofReservation,
-    ) -> Result<Option<Proofs>, Error> {
+    ) -> Result<Option<Proofs>, SwapFailure> {
         tracing::info!("Swapping");
 
         self.retry_on_inactive_keyset(|| async {
@@ -122,7 +166,8 @@ impl Wallet {
                     include_fees,
                     proof_reservation,
                 )
-                .await?;
+                .await
+                .map_err(SwapFailure::InputsUnspent)?;
             let saga = saga.execute().await?;
             Ok(saga.into_send_proofs())
         })

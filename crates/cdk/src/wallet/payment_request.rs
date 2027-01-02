@@ -192,9 +192,7 @@ impl PreparedPaymentRequest {
     /// Cancel the prepared payment and release its reserved proofs.
     #[instrument(skip_all)]
     pub async fn cancel(self) -> Result<(), Error> {
-        self.wallet
-            .cancel_send(self.operation_id, self.proofs_to_swap, self.proofs_to_send)
-            .await
+        self.wallet.cancel_send(self.operation_id).await
     }
 }
 

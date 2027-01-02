@@ -165,8 +165,11 @@ where
         unit: Option<CurrencyUnit>,
     ) -> Result<Vec<Transaction>, Err>;
 
-    /// Update the proofs in storage by adding new proofs or removing proofs by
-    /// their Y value
+    /// Atomically add proofs and remove proofs by their Y value.
+    ///
+    /// A swap stores its outputs in the call that marks its inputs `Spent`. A
+    /// database that lands one half alone releases inputs the mint has taken,
+    /// or strands outputs nothing can recover.
     async fn update_proofs(
         &self,
         added: Vec<ProofInfo>,
