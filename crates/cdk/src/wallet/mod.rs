@@ -66,6 +66,7 @@ mod receive;
 mod reclaim;
 mod recovery;
 pub(crate) mod saga;
+mod scoped_store;
 mod send;
 #[cfg(not(target_arch = "wasm32"))]
 mod streams;
@@ -269,6 +270,11 @@ impl From<WalletSubscription> for WalletParams {
 pub use cdk_common::wallet::Restored;
 
 impl Wallet {
+    /// Returns a database read view scoped to this wallet's `(mint_url, unit)`.
+    pub(crate) fn store(&self) -> scoped_store::ScopedWalletStore<'_> {
+        scoped_store::ScopedWalletStore::new(&self.localstore, &self.mint_url, &self.unit)
+    }
+
     /// Create new [`Wallet`] using the builder pattern
     /// # Synopsis
     /// ```rust

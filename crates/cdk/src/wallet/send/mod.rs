@@ -201,7 +201,7 @@ impl Wallet {
         memo: Option<SendMemo>,
     ) -> Result<Token, Error> {
         let db_saga = self
-            .localstore
+            .store()
             .get_saga(&operation_id)
             .await?
             .ok_or(Error::Custom("Saga not found".to_string()))?;
@@ -233,7 +233,7 @@ impl Wallet {
         proofs_to_send: Proofs,
     ) -> Result<(), Error> {
         let db_saga = self
-            .localstore
+            .store()
             .get_saga(&operation_id)
             .await?
             .ok_or(Error::Custom("Saga not found".to_string()))?;
@@ -255,13 +255,10 @@ impl Wallet {
     /// Returns operation IDs for pending sends (tokens created but not claimed).
     #[instrument(skip(self))]
     pub async fn get_pending_sends(&self) -> Result<Vec<Uuid>, Error> {
-        let incomplete = self.localstore.get_incomplete_sagas().await?;
+        let incomplete = self.store().get_incomplete_sagas().await?;
         Ok(incomplete
             .into_iter()
             .filter_map(|s| {
-                if s.mint_url != self.mint_url {
-                    return None;
-                }
                 if let cdk_common::wallet::WalletSagaState::Send(
                     cdk_common::wallet::SendSagaState::TokenCreated,
                 ) = s.state
@@ -278,7 +275,7 @@ impl Wallet {
     #[instrument(skip(self))]
     pub async fn revoke_send(&self, operation_id: Uuid) -> Result<Amount, Error> {
         let saga_record = self
-            .localstore
+            .store()
             .get_saga(&operation_id)
             .await?
             .ok_or(Error::Custom("Saga not found".to_string()))?;
@@ -313,7 +310,7 @@ impl Wallet {
     #[instrument(skip(self))]
     pub async fn check_send_status(&self, operation_id: Uuid) -> Result<bool, Error> {
         let saga_record = self
-            .localstore
+            .store()
             .get_saga(&operation_id)
             .await?
             .ok_or(Error::Custom("Saga not found".to_string()))?;
