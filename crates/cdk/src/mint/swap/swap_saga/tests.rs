@@ -3642,3 +3642,466 @@ async fn test_stop_survives_a_swap_that_panics_during_the_drain() {
 
     mint.stop().await.expect("mint stops");
 }
+
+/// A store in a file, so a second connection can install a trigger that makes
+/// one of the mint's writes fail. An in-memory database belongs to the
+/// connection that opened it, and no second connection can reach it.
+struct FileStore {
+    path: std::path::PathBuf,
+}
+
+impl FileStore {
+    fn new() -> Self {
+        Self {
+            path: std::env::temp_dir().join(format!(
+                "cdk-swap-compensation-{}.sqlite",
+                uuid::Uuid::new_v4()
+            )),
+        }
+    }
+
+    fn connect(&self) -> sqlite_thin::Connection {
+        sqlite_thin::Connection::open(&self.path).expect("a second connection to the test store")
+    }
+
+    async fn mint(&self) -> Arc<Mint> {
+        let config = cdk_sqlite::SqliteConfig::file(&self.path).expect("a test store path");
+        let db = Arc::new(
+            cdk_sqlite::MintSqliteDatabase::new(config)
+                .await
+                .expect("the test store"),
+        );
+
+        create_test_mint_with(db, |signatory| signatory)
+            .await
+            .expect("a started test mint")
+    }
+}
+
+impl Drop for FileStore {
+    fn drop(&mut self) {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut path = self.path.clone().into_os_string();
+            path.push(suffix);
+            std::fs::remove_file(path).ok();
+        }
+    }
+}
+
+/// Tests that recovery removes the record of a swap whose rollback already ran.
+///
+/// # What This Tests
+/// - A saga record whose proofs and blinded messages are gone is an operation
+///   that was already rolled back, and the record is the only thing left of it
+/// - Recovery deletes that record instead of re-reading it on every start
+///
+/// # Success Criteria
+/// - One recovery pass empties the saga table
+#[tokio::test]
+async fn recovery_deletes_the_saga_of_an_already_compensated_swap() {
+    use cdk_common::mint::OperationKind;
+
+    let mint = create_test_mint().await.unwrap();
+    let db = mint.localstore();
+
+    let amount = Amount::from(100);
+    let (input_proofs, verification) = create_swap_inputs(&mint, amount).await;
+    let (outputs, _) = create_test_blinded_messages(&mint, amount).await.unwrap();
+    let ys = input_proofs.ys().unwrap();
+    let blinded_secrets: Vec<_> = outputs.iter().map(|output| output.blinded_secret).collect();
+
+    let saga = SwapSaga::new(&mint, db.clone(), mint.pubsub_manager())
+        .setup_swap(&input_proofs, &outputs, None, verification)
+        .await
+        .expect("setup should succeed");
+    drop(saga);
+
+    {
+        let mut tx = db.begin_transaction().await.unwrap();
+        tx.delete_blinded_messages(&blinded_secrets).await.unwrap();
+        tx.remove_proofs(&ys, None).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let sagas = db.get_incomplete_sagas(OperationKind::Swap).await.unwrap();
+    assert_eq!(sagas.len(), 1, "the rollback left its record behind");
+
+    mint.recover_from_incomplete_sagas().await.unwrap();
+
+    let sagas = db.get_incomplete_sagas(OperationKind::Swap).await.unwrap();
+    assert!(
+        sagas.is_empty(),
+        "recovery must remove the record of an operation it has nothing left to roll back"
+    );
+}
+
+/// Tests that a refused saga deletion cannot take the input release with it.
+///
+/// # What This Tests
+/// - The rollback and the saga deletion run in separate transactions, so a
+///   backend that aborts a transaction on its first failed statement cannot
+///   discard the input release along with the refused deletion
+/// - The record the refused deletion kept is removed by a later recovery pass
+///
+/// # Success Criteria
+/// - The inputs are released even though the deletion is refused
+/// - The saga record survives, and a restart that can delete removes it
+#[tokio::test]
+async fn a_refused_saga_deletion_still_releases_the_swap_inputs() {
+    use cdk_common::mint::OperationKind;
+
+    let store = FileStore::new();
+    let mint = store.mint().await;
+    let db = mint.localstore();
+
+    let amount = Amount::from(100);
+    let (input_proofs, verification) = create_swap_inputs(&mint, amount).await;
+    let (outputs, _) = create_test_blinded_messages(&mint, amount).await.unwrap();
+    let ys = input_proofs.ys().unwrap();
+
+    let connection = store.connect();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER refuse_saga_delete BEFORE DELETE ON saga_state
+             BEGIN SELECT RAISE(ROLLBACK, 'saga delete refused'); END;",
+        )
+        .unwrap();
+
+    let saga = SwapSaga::new(&mint, db.clone(), mint.pubsub_manager())
+        .setup_swap(&input_proofs, &outputs, None, verification)
+        .await
+        .expect("setup should succeed")
+        .sign_outputs()
+        .await
+        .expect("signing should succeed");
+
+    set_fail_for("ADD_SIGNATURES");
+    let result = saga.finalize().await;
+    clear_fail_for("ADD_SIGNATURES");
+    assert!(
+        result.is_err(),
+        "the finalize failure is what rolls the swap back"
+    );
+
+    let states = db.get_proofs_states(&ys).await.unwrap();
+    assert!(
+        states.iter().all(Option::is_none),
+        "a refused saga deletion must not keep the inputs reserved: {states:?}"
+    );
+
+    let sagas = db.get_incomplete_sagas(OperationKind::Swap).await.unwrap();
+    assert_eq!(sagas.len(), 1, "the refused deletion left its record");
+
+    connection
+        .execute_batch("DROP TRIGGER refuse_saga_delete")
+        .unwrap();
+    mint.stop().await.unwrap();
+    mint.start().await.unwrap();
+
+    let sagas = db.get_incomplete_sagas(OperationKind::Swap).await.unwrap();
+    assert!(
+        sagas.is_empty(),
+        "recovery removes the record it can delete"
+    );
+
+    mint.stop().await.unwrap();
+    drop(connection);
+}
+
+/// Tests that a rollback which could not run reaches its caller.
+///
+/// # What This Tests
+/// - A compensating action that fails is reported, not only logged, because
+///   the inputs stay reserved and the saga record is the work left over
+///
+/// # Success Criteria
+/// - `compensate_all` reports the failure
+/// - The inputs stay pending and the saga record survives for recovery
+#[tokio::test]
+async fn compensate_all_reports_a_rollback_it_could_not_run() {
+    use cdk_common::mint::OperationKind;
+
+    let store = FileStore::new();
+    let mint = store.mint().await;
+    let db = mint.localstore();
+
+    let amount = Amount::from(100);
+    let (input_proofs, verification) = create_swap_inputs(&mint, amount).await;
+    let (outputs, _) = create_test_blinded_messages(&mint, amount).await.unwrap();
+    let ys = input_proofs.ys().unwrap();
+
+    let connection = store.connect();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER refuse_proof_delete BEFORE DELETE ON proof
+             BEGIN SELECT RAISE(ABORT, 'proof delete refused'); END;",
+        )
+        .unwrap();
+
+    let saga = SwapSaga::new(&mint, db.clone(), mint.pubsub_manager())
+        .setup_swap(&input_proofs, &outputs, None, verification)
+        .await
+        .expect("setup should succeed");
+
+    let result = saga.compensate_all().await;
+    assert!(
+        result.is_err(),
+        "a rollback that did not happen must reach its caller"
+    );
+
+    let states = db.get_proofs_states(&ys).await.unwrap();
+    assert!(
+        states.iter().all(|state| state == &Some(State::Pending)),
+        "{states:?}"
+    );
+
+    let sagas = db.get_incomplete_sagas(OperationKind::Swap).await.unwrap();
+    assert_eq!(sagas.len(), 1, "the record is the work left for recovery");
+
+    connection
+        .execute_batch("DROP TRIGGER refuse_proof_delete")
+        .unwrap();
+    mint.stop().await.unwrap();
+    drop(connection);
+}
+
+/// Tests that one saga recovery cannot resolve does not hide the others.
+///
+/// # What This Tests
+/// - Recovery keeps going past a saga whose rollback fails
+/// - The pass reports that it left work behind, so an operator sees it
+///
+/// # Success Criteria
+/// - The healthy saga is rolled back and its record removed
+/// - The refused saga keeps its inputs and its record
+/// - The pass returns an error
+#[tokio::test]
+async fn recovery_reports_a_saga_it_could_not_compensate() {
+    use cdk_common::mint::OperationKind;
+
+    let store = FileStore::new();
+    let mint = store.mint().await;
+    let db = mint.localstore();
+
+    let amount = Amount::from(100);
+    let (refused_proofs, refused_verification) = create_swap_inputs(&mint, amount).await;
+    let (refused_outputs, _) = create_test_blinded_messages(&mint, amount).await.unwrap();
+    let refused_ys = refused_proofs.ys().unwrap();
+
+    let (healthy_proofs, healthy_verification) = create_swap_inputs(&mint, amount).await;
+    let (healthy_outputs, _) = create_test_blinded_messages(&mint, amount).await.unwrap();
+    let healthy_ys = healthy_proofs.ys().unwrap();
+
+    drop(
+        SwapSaga::new(&mint, db.clone(), mint.pubsub_manager())
+            .setup_swap(
+                &refused_proofs,
+                &refused_outputs,
+                None,
+                refused_verification,
+            )
+            .await
+            .expect("setup should succeed"),
+    );
+    drop(
+        SwapSaga::new(&mint, db.clone(), mint.pubsub_manager())
+            .setup_swap(
+                &healthy_proofs,
+                &healthy_outputs,
+                None,
+                healthy_verification,
+            )
+            .await
+            .expect("setup should succeed"),
+    );
+
+    let refused_y: String = refused_ys[0]
+        .to_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let connection = store.connect();
+    connection
+        .execute_batch(&format!(
+            "CREATE TRIGGER refuse_proof_delete BEFORE DELETE ON proof WHEN OLD.y = x'{refused_y}'
+             BEGIN SELECT RAISE(ABORT, 'proof delete refused'); END;"
+        ))
+        .unwrap();
+
+    let result = mint.recover_from_incomplete_sagas().await;
+    assert!(
+        result.is_err(),
+        "a pass that left a saga behind must say so"
+    );
+
+    let states = db.get_proofs_states(&healthy_ys).await.unwrap();
+    assert!(
+        states.iter().all(Option::is_none),
+        "the healthy saga is rolled back: {states:?}"
+    );
+
+    let states = db.get_proofs_states(&refused_ys).await.unwrap();
+    assert!(
+        states.iter().all(|state| state == &Some(State::Pending)),
+        "the refused saga keeps its inputs: {states:?}"
+    );
+
+    let sagas = db.get_incomplete_sagas(OperationKind::Swap).await.unwrap();
+    assert_eq!(sagas.len(), 1, "only the refused saga keeps its record");
+
+    connection
+        .execute_batch("DROP TRIGGER refuse_proof_delete")
+        .unwrap();
+    mint.stop().await.unwrap();
+    drop(connection);
+}
+
+/// Tests that a rollback refuses a swap that already finalized.
+///
+/// # What This Tests
+/// - The rollback proves in its own transaction that the inputs are not spent
+///   and that every output is unsigned before it removes anything
+/// - A finalized swap keeps its spent inputs and its signatures, and only loses
+///   the saga record
+///
+/// # Success Criteria
+/// - `compensate` reports `AlreadyFinalized` and writes nothing
+/// - `execute` removes the record and reports success
+#[tokio::test]
+async fn compensation_leaves_a_finalized_swap_alone() {
+    use cdk_common::mint::{OperationKind, Saga, SwapSagaState};
+
+    use super::compensation::{CompensatingAction, CompensationOutcome, RemoveSwapSetup};
+
+    let mint = create_test_mint().await.unwrap();
+    let db = mint.localstore();
+
+    let amount = Amount::from(100);
+    let (input_proofs, verification) = create_swap_inputs(&mint, amount).await;
+    let (outputs, _) = create_test_blinded_messages(&mint, amount).await.unwrap();
+    let ys = input_proofs.ys().unwrap();
+    let blinded_secrets: Vec<_> = outputs.iter().map(|output| output.blinded_secret).collect();
+
+    let saga = SwapSaga::new(&mint, db.clone(), mint.pubsub_manager())
+        .setup_swap(&input_proofs, &outputs, None, verification)
+        .await
+        .expect("setup should succeed");
+    let operation_id = *saga.state_data.operation.id();
+    saga.sign_outputs()
+        .await
+        .expect("signing should succeed")
+        .finalize()
+        .await
+        .expect("finalize should succeed");
+
+    {
+        let mut tx = db.begin_transaction().await.unwrap();
+        tx.add_saga(&Saga::new_swap(operation_id, SwapSagaState::SetupComplete))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let compensation = RemoveSwapSetup {
+        blinded_secrets: blinded_secrets.clone(),
+        input_ys: ys.clone(),
+        operation_id,
+    };
+
+    let outcome = compensation
+        .compensate(&db, &mint.pubsub_manager())
+        .await
+        .expect("the guard reads the state, it does not fail on it");
+    assert_eq!(outcome, CompensationOutcome::AlreadyFinalized);
+
+    compensation
+        .execute(&db, &mint.pubsub_manager())
+        .await
+        .expect("a finalized swap is resolved, not a failure");
+
+    let states = db.get_proofs_states(&ys).await.unwrap();
+    assert!(
+        states.iter().all(|state| state == &Some(State::Spent)),
+        "{states:?}"
+    );
+    let signatures = db.get_blind_signatures(&blinded_secrets).await.unwrap();
+    assert!(signatures.iter().all(Option::is_some), "{signatures:?}");
+
+    let sagas = db.get_incomplete_sagas(OperationKind::Swap).await.unwrap();
+    assert!(sagas.is_empty(), "the record of a finalized swap can go");
+}
+
+/// Tests that a stale rollback cannot remove a newer operation's reservations.
+///
+/// # What This Tests
+/// - A rollback names proofs and blinded secrets, and neither removal filters
+///   by operation, so a retry that reserves the same artifacts is exposed
+/// - The rollback refuses to write once this operation owns none of its inputs
+///
+/// # Success Criteria
+/// - The stale rollback reports `NothingToRemove`
+/// - The retry keeps its reservations and still finalizes
+#[tokio::test]
+async fn compensation_does_not_touch_another_operations_artifacts() {
+    use super::compensation::{CompensationOutcome, RemoveSwapSetup};
+
+    let mint = create_test_mint().await.unwrap();
+    let db = mint.localstore();
+
+    let amount = Amount::from(100);
+    let (input_proofs, verification) = create_swap_inputs(&mint, amount).await;
+    let (outputs, _) = create_test_blinded_messages(&mint, amount).await.unwrap();
+    let ys = input_proofs.ys().unwrap();
+    let blinded_secrets: Vec<_> = outputs.iter().map(|output| output.blinded_secret).collect();
+
+    let saga = SwapSaga::new(&mint, db.clone(), mint.pubsub_manager())
+        .setup_swap(&input_proofs, &outputs, None, verification)
+        .await
+        .expect("setup should succeed");
+    let operation_id = *saga.state_data.operation.id();
+    drop(saga);
+
+    let stale = RemoveSwapSetup {
+        blinded_secrets: blinded_secrets.clone(),
+        input_ys: ys.clone(),
+        operation_id,
+    };
+    stale
+        .compensate(&db, &mint.pubsub_manager())
+        .await
+        .expect("the first rollback should succeed");
+
+    let retry = SwapSaga::new(&mint, db.clone(), mint.pubsub_manager())
+        .setup_swap(
+            &input_proofs,
+            &outputs,
+            None,
+            create_verification(&input_proofs, amount),
+        )
+        .await
+        .expect("the retry reserves the same artifacts again");
+
+    let outcome = stale
+        .compensate(&db, &mint.pubsub_manager())
+        .await
+        .expect("a stale rollback is not a failure");
+    assert_eq!(outcome, CompensationOutcome::NothingToRemove);
+
+    let states = db.get_proofs_states(&ys).await.unwrap();
+    assert!(
+        states.iter().all(|state| state == &Some(State::Pending)),
+        "the retry keeps its reservations: {states:?}"
+    );
+
+    let response = retry
+        .sign_outputs()
+        .await
+        .expect("signing should succeed")
+        .finalize()
+        .await
+        .expect("the retry must still finalize");
+    assert_eq!(response.signatures.len(), outputs.len());
+
+    let signatures = db.get_blind_signatures(&blinded_secrets).await.unwrap();
+    assert!(signatures.iter().all(Option::is_some), "{signatures:?}");
+}

@@ -50,7 +50,8 @@ mod tests;
 /// # Expected Actions
 ///
 /// 1. **setup_swap**: Verifies the swap is balanced, reserves inputs, prepares outputs
-///    - Compensation: Removes both inputs and outputs if later steps fail
+///    - Compensation: Removes both inputs and outputs if later steps fail, in one
+///      transaction, and deletes the saga record in a second one
 /// 2. **sign_outputs**: Performs blind signing (no DB changes)
 ///    - Triggers compensation if signing fails
 /// 3. **finalize**: Commits signatures and marks inputs spent
@@ -61,7 +62,8 @@ mod tests;
 ///
 /// If any step fails after setup_swap, all compensating actions are executed in reverse
 /// order to restore the database to its pre-swap state. This ensures no partial swaps
-/// leave the system in an inconsistent state.
+/// leave the system in an inconsistent state. A rollback that itself fails leaves the
+/// saga record behind, which is what the next recovery pass acts on.
 ///
 /// # Compensation Order (LIFO)
 ///
@@ -331,8 +333,7 @@ impl<'a> SwapSaga<'a, SetupComplete> {
                     operation_id,
                     state_data: (),
                 };
-                rollback_saga.compensate_all().await?;
-                Err(err)
+                Err(rollback_saga.compensate_and_report(err).await)
             }
         }
     }
@@ -383,10 +384,10 @@ impl SwapSaga<'_, Signed> {
         {
             if crate::test_helpers::mint::should_fail_for("ADD_SIGNATURES") {
                 tx.rollback().await?;
-                self.compensate_all().await?;
-                return Err(Error::Database(database::Error::Database(
+                let err = Error::Database(database::Error::Database(
                     "Test failure: ADD_SIGNATURES".into(),
-                )));
+                ));
+                return Err(self.compensate_and_report(err).await);
             }
         }
 
@@ -399,8 +400,7 @@ impl SwapSaga<'_, Signed> {
             .await
         {
             tx.rollback().await?;
-            self.compensate_all().await?;
-            return Err(err.into());
+            return Err(self.compensate_and_report(err.into()).await);
         }
 
         // Mark input proofs as spent
@@ -410,10 +410,10 @@ impl SwapSaga<'_, Signed> {
         {
             if crate::test_helpers::mint::should_fail_for("UPDATE_PROOFS") {
                 tx.rollback().await?;
-                self.compensate_all().await?;
-                return Err(Error::Database(database::Error::Database(
+                let err = Error::Database(database::Error::Database(
                     "Test failure: UPDATE_PROOFS".into(),
-                )));
+                ));
+                return Err(self.compensate_and_report(err).await);
             }
         }
 
@@ -421,15 +421,13 @@ impl SwapSaga<'_, Signed> {
             Ok(proofs) => proofs,
             Err(err) => {
                 tx.rollback().await?;
-                self.compensate_all().await?;
-                return Err(err.into());
+                return Err(self.compensate_and_report(err.into()).await);
             }
         };
 
         if let Err(err) = Mint::update_proofs_state(&mut tx, &mut proofs, State::Spent).await {
             tx.rollback().await?;
-            self.compensate_all().await?;
-            return Err(err);
+            return Err(self.compensate_and_report(err).await);
         }
 
         if let Err(err) = tx
@@ -440,14 +438,12 @@ impl SwapSaga<'_, Signed> {
             .await
         {
             tx.rollback().await?;
-            self.compensate_all().await?;
-            return Err(err.into());
+            return Err(self.compensate_and_report(err.into()).await);
         }
 
         if let Err(err) = tx.delete_saga(&self.operation_id).await {
             tx.rollback().await?;
-            self.compensate_all().await?;
-            return Err(err.into());
+            return Err(self.compensate_and_report(err.into()).await);
         }
 
         tx.commit().await?;
@@ -464,10 +460,35 @@ impl SwapSaga<'_, Signed> {
 }
 
 impl<S> SwapSaga<'_, S> {
+    /// Rolls the saga back and keeps `err`, the failure that sent the swap here,
+    /// because a rollback failure is a different fact: the caller can act on
+    /// neither, and the saga record the failure leaves behind is what the next
+    /// recovery pass acts on instead.
+    #[instrument(skip_all)]
+    async fn compensate_and_report(self, err: Error) -> Error {
+        let operation_id = self.operation_id;
+
+        if let Err(compensation_err) = self.compensate_all().await {
+            tracing::error!(
+                "Swap {} could not be rolled back, so its inputs stay reserved until recovery: {}",
+                operation_id,
+                compensation_err
+            );
+        }
+
+        err
+    }
+
     /// Execute all compensating actions and consume the saga.
     ///
     /// This method takes ownership of self to ensure the saga cannot be used
     /// after compensation has been triggered.
+    ///
+    /// # Errors
+    ///
+    /// Reports the first action that failed, after running the rest, because a
+    /// rollback that did not happen leaves inputs reserved and a saga record
+    /// that no caller sees unless the failure is returned.
     #[instrument(skip_all)]
     async fn compensate_all(self) -> Result<(), Error> {
         let mut compensations = self.compensations;
@@ -478,6 +499,8 @@ impl<S> SwapSaga<'_, S> {
 
         tracing::warn!("Running {} compensating actions", compensations.len());
 
+        let mut first_error = None;
+
         while let Some(compensation) = compensations.pop_front() {
             tracing::debug!("Running compensation: {}", compensation.name());
             if let Err(e) = compensation.execute(&self.db, &self.pubsub).await {
@@ -486,9 +509,13 @@ impl<S> SwapSaga<'_, S> {
                     compensation.name(),
                     e
                 );
+                first_error.get_or_insert(e);
             }
         }
 
-        Ok(())
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
