@@ -5,7 +5,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use cdk::mint::{ConnectionGuard, QuoteId};
 use cdk::nuts::nut17::ws::{WsErrorResponse, JSON_RPC_VERSION};
 use cdk::nuts::nut17::NotificationPayload;
-use cdk::subscription::SubId;
+use cdk::subscription::{Params, SubId};
 use cdk::ws::{
     notification_to_ws_message, NotificationInner, WsErrorBody, WsMessageOrResponse,
     WsMethodRequest, WsRequest,
@@ -150,9 +150,17 @@ fn error_response(
 
 pub use error::WsError;
 
+/// One subscription of a connection.
+struct Subscription {
+    /// What the client asked for, to subscribe to it again.
+    params: Params,
+    /// The task handing its notifications to the connection.
+    forwarder: tokio::task::JoinHandle<()>,
+}
+
 pub struct WsContext {
     state: MintState,
-    subscriptions: HashMap<Arc<SubId>, tokio::task::JoinHandle<()>>,
+    subscriptions: HashMap<Arc<SubId>, Subscription>,
     publisher: mpsc::Sender<(Arc<SubId>, NotificationPayload<QuoteId>)>,
     /// Set when the mint is stopping. The subscription forwarders then hand
     /// over what they have already received and end.
@@ -171,8 +179,8 @@ impl WsContext {
         self.flush.send_replace(true);
         let sub_ids: Vec<_> = self.subscriptions.keys().cloned().collect();
         for sub_id in sub_ids {
-            if let Some(forwarder) = self.subscriptions.get_mut(&sub_id) {
-                let _ = forwarder.await;
+            if let Some(subscription) = self.subscriptions.get_mut(&sub_id) {
+                let _ = (&mut subscription.forwarder).await;
             }
             // A joined handle must not be awaited again.
             self.subscriptions.remove(&sub_id);
@@ -183,7 +191,7 @@ impl WsContext {
         let handles: Vec<_> = self
             .subscriptions
             .drain()
-            .map(|(_, handle)| handle)
+            .map(|(_, subscription)| subscription.forwarder)
             .collect();
         for handle in &handles {
             handle.abort();
@@ -196,8 +204,8 @@ impl WsContext {
 
 impl Drop for WsContext {
     fn drop(&mut self) {
-        for (_, handle) in self.subscriptions.drain() {
-            handle.abort();
+        for (_, subscription) in self.subscriptions.drain() {
+            subscription.forwarder.abort();
         }
     }
 }
@@ -213,7 +221,15 @@ impl Drop for WsContext {
 /// the client is sent the notifications its subscriptions have received up to
 /// then, followed by a "going away" close frame. Returning drops the guard
 /// and lets the mint finish stopping.
-pub async fn main_websocket(mut socket: WebSocket, state: MintState, connection: ConnectionGuard) {
+///
+/// `bus_status` is the state of the notification bus the connection was
+/// accepted with, so a change since then is noticed here.
+pub async fn main_websocket(
+    mut socket: WebSocket,
+    state: MintState,
+    connection: ConnectionGuard,
+    bus_status: watch::Receiver<Option<bool>>,
+) {
     let (publisher, mut subscriber) = mpsc::channel(QUEUE_SIZE);
     let (flush, _) = watch::channel(false);
     let mut context = WsContext {
@@ -226,7 +242,7 @@ pub async fn main_websocket(mut socket: WebSocket, state: MintState, connection:
     let stopping = tokio::select! {
         biased;
         _ = connection.closed() => true,
-        _ = serve_messages(&mut socket, &mut context, &mut subscriber) => false,
+        _ = serve_messages(&mut socket, &mut context, &mut subscriber, bus_status) => false,
     };
     if !stopping {
         context.close().await;
@@ -290,13 +306,41 @@ fn notification_text(sub_id: Arc<SubId>, payload: NotificationPayload<QuoteId>) 
         .ok()
 }
 
+/// Tell the client to reconnect, because this connection can no longer follow
+/// what it subscribed to.
+async fn close_for_restart(socket: &mut WebSocket) {
+    let _ = socket
+        .send(Message::Close(Some(CloseFrame {
+            code: axum::extract::ws::close_code::RESTART,
+            reason: "mint state subscription restarted".into(),
+        })))
+        .await;
+}
+
 async fn serve_messages(
     socket: &mut WebSocket,
     context: &mut WsContext,
     subscriber: &mut mpsc::Receiver<(Arc<SubId>, NotificationPayload<QuoteId>)>,
+    mut bus_status: watch::Receiver<Option<bool>>,
 ) {
     loop {
         tokio::select! {
+            Ok(()) = bus_status.changed() => {
+                let connected = *bus_status.borrow_and_update() != Some(false);
+                if !connected {
+                    tracing::debug!("Notification bus disconnected, closing ws");
+                    close_for_restart(socket).await;
+                    break;
+                }
+                // Events from peers were lost, and the bus carries new ones.
+                // Closing the connection would cost the client the auth token
+                // it was opened with.
+                if subscribe::refresh(context).await.is_err() {
+                    tracing::warn!("Could not refresh the subscriptions, closing ws");
+                    close_for_restart(socket).await;
+                    break;
+                }
+            }
             Some((sub_id, payload)) = subscriber.recv() => {
                 if !context.subscriptions.contains_key(&sub_id) {
                     // It may be possible an incoming message has come from a dropped Subscriptions that has not yet been
@@ -719,10 +763,8 @@ mod tests {
         create_test_mint_with_limits(1000, 1000).await
     }
 
-    /// A mint whose websocket route needs clear auth, so a request without the
-    /// header fails the auth check with no token and no identity provider.
-    async fn create_test_mint_with_protected_ws() -> Arc<Mint> {
-        let (localstore, signatory) = test_mint_backing().await;
+    /// An auth database that protects the websocket route with clear auth.
+    async fn protected_ws_auth_db() -> Arc<MintSqliteAuthDatabase> {
         let auth_localstore = Arc::new(
             MintSqliteAuthDatabase::new(cdk_sqlite::SqliteConfig::memory())
                 .await
@@ -740,6 +782,15 @@ mod tests {
         .await
         .expect("protect the websocket route");
         tx.commit().await.expect("commit the protected endpoint");
+
+        auth_localstore
+    }
+
+    /// A mint whose websocket route needs clear auth, so a request without the
+    /// header fails the auth check with no token and no identity provider.
+    async fn create_test_mint_with_protected_ws() -> Arc<Mint> {
+        let (localstore, signatory) = test_mint_backing().await;
+        let auth_localstore = protected_ws_auth_db().await;
 
         Arc::new(
             Mint::new_with_auth(
@@ -1161,6 +1212,193 @@ mod tests {
 
         let (refused, _) = handshake(addr).await;
         assert_eq!(refused, 503);
+
+        server.abort();
+    }
+
+    /// A bus that drops every event, with a connection state the test controls.
+    struct SilentBus;
+
+    impl cdk_common::pub_sub::Bus<cdk::mint::MintPubSubSpec> for SilentBus {}
+
+    /// A mint with a [`SilentBus`], whose websocket route needs clear auth if
+    /// `protected`, and the sender of its bus connection state.
+    async fn create_test_mint_with_bus(
+        connected: bool,
+        protected: bool,
+    ) -> (Arc<Mint>, Arc<MintSqliteDatabase>, watch::Sender<bool>) {
+        let localstore = Arc::new(memory::empty().await.expect("in-memory db"));
+        let (bus_state, status) = watch::channel(connected);
+        let mut builder = cdk::mint::MintBuilder::new(localstore.clone()).with_notification_bus(
+            cdk::mint::NotificationBus::new(move |_context| (Arc::new(SilentBus), status)),
+        );
+        if protected {
+            builder = builder.with_auth(
+                protected_ws_auth_db().await,
+                "http://127.0.0.1:1".to_string(),
+                "client".to_string(),
+                vec![ProtectedEndpoint::new(Method::Get, RoutePath::Ws)],
+            );
+        }
+        let mint = builder
+            .build_with_seed(localstore.clone(), &[0u8; 64])
+            .await
+            .expect("mint");
+        (mint, localstore, bus_state)
+    }
+
+    /// Opens a websocket and reads past the handshake, up to the first frame.
+    async fn open_ws(addr: std::net::SocketAddr) -> tokio::net::TcpStream {
+        use tokio::io::AsyncReadExt;
+
+        let (accepted, mut socket) = handshake(addr).await;
+        assert_eq!(accepted, 101);
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            headers.push(socket.read_u8().await.expect("read the handshake"));
+        }
+        socket
+    }
+
+    /// Sends one text frame. Clients have to mask, and a zero mask is one.
+    async fn send_text(socket: &mut tokio::net::TcpStream, text: &str) {
+        use tokio::io::AsyncWriteExt;
+
+        let len = u16::try_from(text.len()).expect("a short message");
+        let mut frame = vec![0x81, 0x80 | 126];
+        frame.extend_from_slice(&len.to_be_bytes());
+        frame.extend_from_slice(&[0; 4]);
+        frame.extend_from_slice(text.as_bytes());
+        socket.write_all(&frame).await.expect("send a frame");
+    }
+
+    /// Reads one frame and returns its first byte and its payload.
+    async fn read_frame(socket: &mut tokio::net::TcpStream) -> (u8, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let kind = socket.read_u8().await.expect("frame type");
+            let len = match socket.read_u8().await.expect("frame length") {
+                126 => usize::from(socket.read_u16().await.expect("extended length")),
+                len => usize::from(len),
+            };
+            let mut payload = vec![0; len];
+            socket.read_exact(&mut payload).await.expect("payload");
+            (kind, payload)
+        })
+        .await
+        .expect("a frame arrives")
+    }
+
+    /// Reads the next text frame as JSON.
+    async fn read_json(socket: &mut tokio::net::TcpStream) -> serde_json::Value {
+        let (kind, payload) = read_frame(socket).await;
+        assert_eq!(kind, 0x81, "expected a text frame, got {payload:?}");
+        serde_json::from_slice(&payload).expect("json")
+    }
+
+    /// Subscribes to the state of one proof and reads the two answers: the
+    /// response and the current state.
+    async fn subscribe_to_proof(socket: &mut tokio::net::TcpStream, y: cdk::nuts::PublicKey) {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "subscribe",
+            "params": { "kind": "proof_state", "filters": [y.to_string()], "subId": "proof" },
+            "id": 1,
+        });
+        send_text(socket, &request.to_string()).await;
+        assert_eq!(read_json(socket).await["result"]["status"], "OK");
+        let current = read_json(socket).await;
+        assert_eq!(current["params"]["payload"]["state"], "UNSPENT");
+    }
+
+    /// A mint whose bus is down cannot serve a subscription, and says so
+    /// before the auth check for the same reason as a mint at capacity does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_mint_without_its_bus_answers_before_the_auth_check() {
+        let (mint, _localstore, bus_state) = create_test_mint_with_bus(false, true).await;
+        let (addr, server) = serve_ws(ws_state(mint, 1)).await;
+
+        let (refused, _) = handshake(addr).await;
+        assert_eq!(refused, 503, "the auth check ran during the outage");
+
+        // The refused request gave its slot back, and a client is served
+        // again as soon as the bus is: this one gets as far as the auth check.
+        bus_state.send_replace(true);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while handshake(addr).await.0 != 400 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the auth check runs once the bus is back");
+
+        server.abort();
+    }
+
+    /// A connection cannot be served without the bus, so the client is told to
+    /// come back instead of waiting for events that do not arrive.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bus_outage_closes_open_connections_for_restart() {
+        let (mint, _localstore, bus_state) = create_test_mint_with_bus(true, false).await;
+        let (addr, server) = serve_ws(ws_state(mint, 1)).await;
+        let mut socket = open_ws(addr).await;
+        subscribe_to_proof(&mut socket, SecretKey::generate().public_key()).await;
+
+        bus_state.send_replace(false);
+
+        let (kind, payload) = read_frame(&mut socket).await;
+        assert_eq!(kind, 0x88, "expected a close frame");
+        assert_eq!(
+            payload.get(..2),
+            Some(&axum::extract::ws::close_code::RESTART.to_be_bytes()[..]),
+        );
+
+        server.abort();
+    }
+
+    /// A peer that lost an event costs the clients of this mint neither their
+    /// connection nor the auth token they opened it with: the mint sends them
+    /// the current state of what they subscribed to.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn events_lost_by_a_peer_are_read_from_the_database() {
+        use cdk_common::database::MintDatabase;
+
+        let (mint, localstore, bus_state) = create_test_mint_with_bus(true, false).await;
+        let proof = cdk::nuts::Proof::new(
+            1.into(),
+            "009a1f293253e41e".parse().expect("keyset id"),
+            cdk::secret::Secret::generate(),
+            SecretKey::generate().public_key(),
+        );
+        let (addr, server) = serve_ws(ws_state(mint, 1)).await;
+        let mut socket = open_ws(addr).await;
+        subscribe_to_proof(&mut socket, proof.y().expect("y")).await;
+
+        // A peer changes the state, and its event does not get here.
+        let mut tx = MintDatabase::begin_transaction(&*localstore)
+            .await
+            .expect("transaction");
+        let mut proofs = tx
+            .add_proofs(
+                vec![proof],
+                None,
+                &cdk_common::mint::Operation::new_swap(0.into(), 0.into(), 0.into()),
+            )
+            .await
+            .expect("add the proof");
+        tx.update_proofs_state(&mut proofs, State::Pending)
+            .await
+            .expect("update the proof");
+        tx.commit().await.expect("commit");
+
+        // The bus stays connected, and reports that events were lost.
+        for _ in 0..2 {
+            bus_state.send_replace(true);
+            let current = read_json(&mut socket).await;
+            assert_eq!(current["params"]["subId"], "proof");
+            assert_eq!(current["params"]["payload"]["state"], "PENDING");
+        }
 
         server.abort();
     }

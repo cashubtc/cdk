@@ -84,6 +84,11 @@ post_cache_wrapper!(cache_post_swap, post_swap, SwapRequest, SwapResponse);
 pub(crate) async fn get_keys(
     State(state): State<MintState>,
 ) -> Result<Json<KeysResponse>, Response> {
+    state
+        .mint
+        .refresh_shared_keysets()
+        .await
+        .map_err(into_response)?;
     Ok(Json(state.mint.pubkeys()))
 }
 
@@ -95,6 +100,11 @@ pub(crate) async fn get_keyset_pubkeys(
     State(state): State<MintState>,
     Path(keyset_id): Path<Id>,
 ) -> Result<Json<KeysResponse>, Response> {
+    state
+        .mint
+        .refresh_shared_keysets()
+        .await
+        .map_err(into_response)?;
     let pubkeys = state.mint.keyset_pubkeys(&keyset_id).map_err(|err| {
         tracing::error!("Could not get keyset pubkeys: {}", err);
         into_response(err)
@@ -110,6 +120,11 @@ pub(crate) async fn get_keyset_pubkeys(
 pub(crate) async fn get_keysets(
     State(state): State<MintState>,
 ) -> Result<Json<KeysetResponse>, Response> {
+    state
+        .mint
+        .refresh_shared_keysets()
+        .await
+        .map_err(into_response)?;
     Ok(Json(state.mint.keysets()))
 }
 
@@ -120,7 +135,8 @@ pub(crate) async fn get_keysets(
 /// error path and a blind-auth token does not. A client that burns a token and
 /// then reads the capacity refusal pays one more token on every retry, and the
 /// unauthenticated client this order lets through holds the slot only for the
-/// length of its own auth check.
+/// length of its own auth check. A mint that lost its notification bus refuses
+/// at the same point, for the same reason.
 #[instrument(skip_all)]
 pub(crate) async fn ws_handler(
     auth: AuthHeader,
@@ -135,6 +151,16 @@ pub(crate) async fn ws_handler(
         )
             .into_response()
     })?;
+
+    let mut bus_status = state.mint.pubsub_manager().bus_status();
+    if *bus_status.borrow_and_update() == Some(false) {
+        tracing::warn!("Refusing a WebSocket connection, the notification bus is down");
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "websocket notifications unavailable",
+        )
+            .into_response());
+    }
 
     state
         .mint
@@ -151,7 +177,7 @@ pub(crate) async fn ws_handler(
 
     Ok(ws.on_upgrade(move |ws| async move {
         let _slot = slot;
-        main_websocket(ws, state, connection).await
+        main_websocket(ws, state, connection, bus_status).await
     }))
 }
 
