@@ -3136,9 +3136,9 @@ async fn test_recovery_with_missing_blinded_messages() {
 /// - The deletion is part of the finalize transaction, so a backend that aborts
 ///   a transaction on its first failed statement leaves no signature and no
 ///   spent input behind
-/// - The compensation commits the release of the proofs and the blinded
-///   messages before it tries the same deletion, so the refusal cannot hold the
-///   inputs pending
+/// - The compensation runs into the same refusal, and then releases the proofs
+///   and the blinded messages without the deletion, so the refusal cannot hold
+///   the inputs pending
 /// - Startup recovery deletes the record the compensation kept, even though the
 ///   release left it no proofs and no blinded messages to remove
 ///
@@ -3641,4 +3641,119 @@ async fn test_stop_survives_a_swap_that_panics_during_the_drain() {
     assert!(states.iter().all(|state| *state == Some(State::Spent)));
 
     mint.stop().await.expect("mint stops");
+}
+
+/// A saga whose setup was already released must not roll back a retry of the
+/// swap, which reserves the same inputs and outputs for another operation.
+#[tokio::test]
+async fn test_recovering_a_released_saga_leaves_a_retry_alone() {
+    let mint = create_test_mint().await.unwrap();
+    let db = mint.localstore();
+    let amount = Amount::from(100);
+    let (input_proofs, input_verification) = create_swap_inputs(&mint, amount).await;
+    let (outputs, _) = create_test_blinded_messages(&mint, amount).await.unwrap();
+    let ys = input_proofs.ys().unwrap();
+    let blinded_secrets: Vec<_> = outputs.iter().map(|output| output.blinded_secret).collect();
+
+    // The first attempt is released, but its saga could not be deleted.
+    let first = SwapSaga::new(&mint, mint.localstore(), mint.pubsub_manager())
+        .setup_swap(&input_proofs, &outputs, None, input_verification)
+        .await
+        .expect("first setup");
+    let released = super::compensation::RemoveSwapSetup {
+        blinded_secrets: blinded_secrets.clone(),
+        input_ys: ys.clone(),
+        operation_id: first.operation_id,
+    };
+    drop(first);
+    let mut tx = db.begin_transaction().await.unwrap();
+    tx.delete_blinded_messages(&blinded_secrets).await.unwrap();
+    tx.remove_proofs(&ys, None).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let input_verification = mint.verify_inputs(&input_proofs).await.unwrap();
+    let retry = SwapSaga::new(&mint, mint.localstore(), mint.pubsub_manager())
+        .setup_swap(&input_proofs, &outputs, None, input_verification)
+        .await
+        .expect("the retry reserves the released inputs");
+
+    assert!(released
+        .recover(&db, &mint.pubsub_manager())
+        .await
+        .expect("recovery"));
+
+    let states = db.get_proofs_states(&ys).await.unwrap();
+    assert!(
+        states.iter().all(|state| *state == Some(State::Pending)),
+        "the retry lost its inputs: {states:?}"
+    );
+    retry
+        .sign_outputs()
+        .await
+        .expect("sign")
+        .finalize()
+        .await
+        .expect("the retry finalizes");
+    let sagas = db
+        .get_incomplete_sagas(cdk_common::mint::OperationKind::Swap)
+        .await
+        .unwrap();
+    assert!(sagas.is_empty(), "recovery deleted the leftover saga");
+}
+
+/// A transient renewal failure must not fail a healthy swap.
+#[tokio::test(start_paused = true)]
+async fn test_lease_renewal_error_does_not_fail_signing() {
+    let interval = Duration::from_secs(15);
+    let renewals = std::cell::Cell::new(0);
+    let signing = async {
+        tokio::time::sleep(interval * 4).await;
+        Ok(Vec::new())
+    };
+
+    let result = super::sign_while_renewing(signing, interval, || {
+        let attempt = renewals.get() + 1;
+        renewals.set(attempt);
+        async move {
+            match attempt {
+                1 | 2 => Err(cdk_common::Error::Internal),
+                _ => Ok(true),
+            }
+        }
+    })
+    .await;
+
+    assert!(result.expect("signing succeeds").is_empty());
+    assert_eq!(renewals.get(), 3);
+}
+
+/// Signing stops once another replica has recovered the saga.
+#[tokio::test(start_paused = true)]
+async fn test_lease_renewal_stops_when_saga_is_gone() {
+    let interval = Duration::from_secs(15);
+    let signing = std::future::pending();
+
+    let result = super::sign_while_renewing(signing, interval, || async { Ok(false) }).await;
+
+    assert!(matches!(
+        result,
+        Err(cdk_common::Error::InvalidOperationState)
+    ));
+}
+
+/// The renewal path reports a missing saga instead of an error.
+#[tokio::test]
+async fn test_renew_swap_recovery_lease_reports_missing_saga() {
+    let mint = create_test_mint().await.unwrap();
+    let db = mint.localstore();
+
+    let renewed = super::renew_swap_recovery_lease(&db, &uuid::Uuid::new_v4())
+        .await
+        .expect("renewal query succeeds");
+    assert!(!renewed);
+
+    set_fail_for("SWAP_LEASE_RENEW");
+    assert!(super::renew_swap_recovery_lease(&db, &uuid::Uuid::new_v4())
+        .await
+        .is_err());
 }

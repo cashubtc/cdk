@@ -79,6 +79,12 @@ pub async fn migrate<C>(
 where
     C: DatabaseExecutor,
 {
+    if let Some(lock) = C::migration_lock_statement() {
+        // Serialize the migration ledger and its DDL for this schema. The
+        // caller holds the transaction through the final migration record.
+        query(lock)?.execute(conn).await?;
+    }
+
     query(
         r#"
            CREATE TABLE IF NOT EXISTS migrations (
