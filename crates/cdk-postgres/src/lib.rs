@@ -120,6 +120,40 @@ mod test {
         }
     }
 
+    /// Mints that start together on a new schema both come up, and each of
+    /// them works with what the other one writes.
+    #[tokio::test]
+    async fn concurrent_mint_database_initialization_shares_one_schema() {
+        use cdk_common::database::{KVStoreDatabase, MintDatabase};
+
+        let schema = format!("test_mint_bootstrap_{}", uuid::Uuid::new_v4().simple());
+        let config = test_db_config(&schema);
+        let (first, second) = tokio::join!(
+            MintPgDatabase::new(config.as_str()),
+            MintPgDatabase::new(config.as_str()),
+        );
+        let first = first.expect("first mint database");
+        let second = second.expect("second mint database");
+
+        for (writer, reader, key) in [(&first, &second, "first"), (&second, &first, "second")] {
+            let mut tx = MintDatabase::begin_transaction(writer)
+                .await
+                .expect("transaction");
+            tx.kv_write("bootstrap", "test", key, key.as_bytes())
+                .await
+                .expect("write");
+            tx.commit().await.expect("commit");
+            assert_eq!(
+                reader
+                    .kv_read("bootstrap", "test", key)
+                    .await
+                    .expect("read")
+                    .as_deref(),
+                Some(key.as_bytes())
+            );
+        }
+    }
+
     #[tokio::test]
     async fn mint_pool_accepts_single_connection_configuration() {
         use cdk_common::database::MintDatabase;
