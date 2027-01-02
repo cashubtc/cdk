@@ -820,6 +820,46 @@ Save the password and mnemonic securely and reuse them on subsequent starts.
 If supplying your own password, percent-encode reserved characters in the URL.
 PostgreSQL is reachable at `postgres:5432` inside the Compose network only.
 
+## Keyset accounting
+
+SQL mint operations commit durable accounting events alongside signatures, spent
+proofs, and operation fees. `Mint::start()` starts aggregation immediately, then
+runs every second in batches of 1000 events, draining full batches immediately.
+`Mint::stop()` joins the supervisor and accounting worker and, once operations
+are idle, drains committed events across batches up to a five-second deadline
+checked between batches (each individual flush is bounded by the same grace
+period). It logs a warning if the drain reaches the deadline or encounters a
+flush error, and fails the stop if an individual flush times out. Remaining
+events stay durable for retry, including after a restart. Embedders should use
+this lifecycle or call `MintDatabase::flush_keyset_accounting` themselves.
+
+Configure `[info].keyset_accounting_interval_ms` and
+`[info].keyset_accounting_batch_size` through the configuration document and
+`config apply`, then restart the daemon. Both values must be positive. Embedders
+can use `KeysetAccountingConfig` with `MintBuilder::with_keyset_accounting`.
+
+`keyset_amounts` contains eventually consistent materialized totals. Use the
+`keyset_accounting_totals` view for SQL reporting (columns exceeding `BIGINT`
+report `NULL` rather than failing healthy keysets); CDK's issued/redeemed APIs
+include all committed unapplied events in the same database snapshot.
+PostgreSQL workers claim separate batches with `FOR UPDATE SKIP LOCKED`; SQLite
+serializes writers. Auth proofs use a separate schema without shared accounting
+counters and require no accounting migration or worker.
+
+Stop all mint workers before upgrading. Existing totals are preserved.
+
+Before downgrading, stop request processing and all accounting workers on every
+instance. Wait for in-flight requests, accounting transactions, and connection
+cleanup to finish. Drain accounting with `cdk-mintd accounting flush` (pass
+`--work-dir`, `--password`, or database environment variables as for other
+database commands, and optionally `--batch-size`), or call
+`MintDatabase::flush_keyset_accounting` directly, then verify
+`SELECT COUNT(*) FROM keyset_accounting` returns zero in the mint database.
+A flush returning zero can have skipped locked events and does not establish
+that the journal is empty. Older versions cannot read remaining journal events.
+Restore a configuration document compatible with the target version as part of
+the downgrade.
+
 ## Documentation
 
 - **[Configuration Examples](./example.config.toml)** - Complete configuration reference

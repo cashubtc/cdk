@@ -1,6 +1,6 @@
 //! Proofs database implementation
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 
 use async_trait::async_trait;
@@ -13,6 +13,7 @@ use cdk_common::secret::Secret;
 use cdk_common::util::unix_time;
 use cdk_common::{Amount, Id, Proof, Proofs, PublicKey, State};
 
+use super::accounting::AccountingColumn;
 use super::{SQLMintDatabase, SQLTransaction};
 use crate::database::{DatabaseExecutor, SqlBackend};
 use crate::stmt::{query, Column};
@@ -92,20 +93,6 @@ pub(super) fn sql_row_to_proof_with_state(row: Vec<Column>) -> Result<(Proof, St
             p2pk_e: None,
         },
         state,
-    ))
-}
-
-pub(super) fn sql_row_to_hashmap_amount(row: Vec<Column>) -> Result<(Id, Amount), Error> {
-    unpack_into!(
-        let (
-            keyset_id, amount
-        ) = row
-    );
-
-    let amount: u64 = column_as_number!(amount);
-    Ok((
-        column_as_string!(keyset_id, Id::from_str, Id::from_bytes),
-        Amount::from(amount),
     ))
 }
 
@@ -191,8 +178,8 @@ where
     /// Also updates the `state` field on the [`ProofsWithState`] wrapper to reflect
     /// the new state after the database update succeeds.
     ///
-    /// When the new state is `Spent`, this method also updates the `keyset_amounts`
-    /// table to track the total redeemed amount per keyset for analytics purposes.
+    /// When the new state is `Spent`, this method also journals the redeemed
+    /// amount per keyset in the same transaction.
     ///
     /// # Prerequisites
     ///
@@ -219,21 +206,16 @@ where
         }
 
         if new_state == State::Spent {
-            query(
-                    r#"
-                    INSERT INTO keyset_amounts (keyset_id, total_issued, total_redeemed)
-                    SELECT keyset_id, 0, COALESCE(SUM(amount), 0)
-                    FROM proof
-                    WHERE y IN (:ys)
-                    GROUP BY keyset_id
-                    ORDER BY keyset_id
-                    ON CONFLICT (keyset_id)
-                    DO UPDATE SET total_redeemed = keyset_amounts.total_redeemed + EXCLUDED.total_redeemed
-                    "#,
-                )?
-                .bind_vec("ys", ys.iter().map(|y| y.to_bytes().to_vec()).collect())?
-                .execute(&self.inner)
-                .await?;
+            let mut redeemed = BTreeMap::<String, i64>::new();
+            for proof in proofs.iter() {
+                let total = redeemed.entry(proof.keyset_id.to_string()).or_default();
+                *total = total
+                    .checked_add(i64::try_from(proof.amount.to_u64())?)
+                    .ok_or_else(|| Error::Internal("Keyset accounting overflow".to_owned()))?;
+            }
+            for (keyset_id, amount) in redeemed {
+                self.journal_accounting(keyset_id, 0, amount, 0).await?;
+            }
         }
 
         proofs.state = new_state;
@@ -539,21 +521,8 @@ where
 
     /// Get total proofs redeemed by keyset id
     async fn get_total_redeemed(&self) -> Result<HashMap<Id, Amount>, Self::Err> {
-        let conn = self.pool.acquire().await?;
-        query(
-            r#"
-            SELECT
-                keyset_id,
-                total_redeemed as amount
-            FROM
-                keyset_amounts
-        "#,
-        )?
-        .fetch_all(&conn)
-        .await?
-        .into_iter()
-        .map(sql_row_to_hashmap_amount)
-        .collect()
+        self.read_keyset_totals(AccountingColumn::TotalRedeemed)
+            .await
     }
 
     async fn get_proof_ys_by_operation_id(
