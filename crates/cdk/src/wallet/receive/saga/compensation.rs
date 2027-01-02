@@ -9,9 +9,80 @@ use async_trait::async_trait;
 use cdk_common::database::{self, WalletDatabase};
 use tracing::instrument;
 
-use crate::nuts::PublicKey;
+use crate::nuts::{PublicKey, State};
 use crate::wallet::saga::CompensatingAction;
 use crate::Error;
+
+/// Compensation action to undo everything a receive has stored.
+///
+/// Only proofs that the receive still owns are changed. Those it stored itself
+/// are pending and get removed. Those of a token of this wallet that were
+/// spendable are reserved and get released. All others never belonged to it.
+///
+/// Recovery has to claim the saga first, since the receive may have moved on.
+pub struct UndoReceive {
+    /// Database reference
+    pub localstore: Arc<dyn WalletDatabase<database::Error> + Send + Sync>,
+    /// Saga ID of the receive
+    pub saga_id: uuid::Uuid,
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+impl CompensatingAction for UndoReceive {
+    #[instrument(skip_all)]
+    async fn execute(&self) -> Result<(), Error> {
+        let owned = self.localstore.get_reserved_proofs(&self.saga_id).await?;
+        let owned_in = |state| -> Vec<_> {
+            owned
+                .iter()
+                .filter(|proof| proof.state == state)
+                .map(|proof| proof.y)
+                .collect()
+        };
+        let mut proof_ys = owned_in(State::Pending);
+
+        // Storage cannot remove proofs of one owner only. So take them out of the
+        // pending state first, which just one undo can do. Any other one leaves
+        // them alone, as the token may have been received again since.
+        let taken = self
+            .localstore
+            .transition_proofs_state(
+                proof_ys.clone(),
+                Some(&self.saga_id),
+                State::Pending,
+                State::PendingSpent,
+            )
+            .await?;
+        if taken != proof_ys.len() {
+            proof_ys.clear();
+        }
+
+        // Not `release_proofs`: it makes pending proofs spendable too, and the
+        // receive can still be storing some while recovery undoes it. The proofs
+        // keep their owner until somebody else reserves them.
+        self.localstore
+            .transition_proofs_state(
+                owned_in(State::Reserved),
+                Some(&self.saga_id),
+                State::Reserved,
+                State::Unspent,
+            )
+            .await?;
+
+        RemovePendingProofs {
+            localstore: self.localstore.clone(),
+            proof_ys,
+            saga_id: self.saga_id,
+        }
+        .execute()
+        .await
+    }
+
+    fn name(&self) -> &'static str {
+        "UndoReceive"
+    }
+}
 
 /// Compensation action to remove pending proofs that were stored during receive.
 ///
@@ -61,7 +132,7 @@ impl CompensatingAction for RemovePendingProofs {
 
 #[cfg(test)]
 mod tests {
-    use cdk_common::nuts::{CurrencyUnit, State};
+    use cdk_common::nuts::CurrencyUnit;
     use cdk_common::wallet::{
         OperationData, ReceiveOperationData, ReceiveSagaState, WalletSaga, WalletSagaState,
     };

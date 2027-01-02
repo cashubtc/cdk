@@ -44,7 +44,7 @@ use cdk_common::wallet::{
 };
 use tracing::instrument;
 
-use self::compensation::RemovePendingProofs;
+use self::compensation::UndoReceive;
 use self::state::{Finalized, Initial, Prepared};
 use super::ReceiveOptions;
 use crate::dhke::construct_proofs;
@@ -293,11 +293,31 @@ impl<'a> ReceiveSaga<'a, Prepared> {
             .collect::<Result<Vec<ProofInfo>, _>>()?;
         let proofs_ys: Vec<PublicKey> = proofs_info.iter().map(|p| p.y).collect();
 
-        self.wallet
+        // A token of this wallet has its proofs stored already. One that is known
+        // to be spent cannot be received. No stored proof is replaced: its row can
+        // be the only record that it was handed out.
+        let stored_proofs = self
+            .wallet
             .localstore
-            .update_proofs(proofs_info, vec![])
+            .get_proofs_by_ys(proofs_ys.clone())
             .await?;
+        if stored_proofs
+            .iter()
+            .any(|proof| proof.state == State::Spent)
+        {
+            return Err(Error::TokenAlreadySpent);
+        }
+        let new_proofs = proofs_info
+            .into_iter()
+            .filter(|proof| stored_proofs.iter().all(|stored| stored.y != proof.y))
+            .collect();
+        let spendable_ys: Vec<_> = stored_proofs
+            .iter()
+            .filter(|proof| proof.state == State::Unspent)
+            .map(|proof| proof.y)
+            .collect();
 
+        // The saga comes first, so that recovery finds whatever is stored next.
         let mut saga = WalletSaga::new(
             operation_id,
             WalletSagaState::Receive(ReceiveSagaState::ProofsPending),
@@ -317,13 +337,37 @@ impl<'a> ReceiveSaga<'a, Prepared> {
 
         add_compensation(
             &mut self.compensations,
-            Box::new(RemovePendingProofs {
+            Box::new(UndoReceive {
                 localstore: self.wallet.localstore.clone(),
-                proof_ys: proofs_ys.clone(),
                 saga_id: operation_id,
             }),
         )
         .await;
+
+        // Keep other operations from selecting the proofs that they still could.
+        // Before the others are added: a failed reservation may release all proofs
+        // of the operation.
+        if !spendable_ys.is_empty() {
+            if let Err(err) = self
+                .wallet
+                .localstore
+                .reserve_proofs(spendable_ys, &operation_id)
+                .await
+            {
+                execute_compensations(&mut self.compensations).await?;
+                return Err(err.into());
+            }
+        }
+
+        if !self
+            .wallet
+            .localstore
+            .add_proofs_if_absent(new_proofs)
+            .await?
+        {
+            execute_compensations(&mut self.compensations).await?;
+            return Err(Error::ConcurrentUpdate);
+        }
 
         let plan = self
             .wallet
@@ -373,12 +417,8 @@ impl<'a> ReceiveSaga<'a, Prepared> {
             data.blinded_messages = Some(pre_swap.swap_request.outputs().clone());
         }
 
-        // Update saga state - if this fails due to version conflict, another instance
-        // is processing this saga, which should not happen during normal operation.
-        if !self.wallet.localstore.update_saga(saga).await? {
-            return Err(Error::ConcurrentUpdate);
-        }
-
+        // Recorded before the request can be sent, since recovery needs the inputs
+        // that it lists.
         let total_amount = self
             .state_data
             .proofs_amount
@@ -404,13 +444,24 @@ impl<'a> ReceiveSaga<'a, Prepared> {
             })
             .await?;
 
+        // Update saga state - if this fails due to version conflict, another instance
+        // is processing this saga, which should not happen during normal operation.
+        if !self.wallet.localstore.update_saga(saga.clone()).await? {
+            self.wallet.mark_transaction_failed(operation_id).await?;
+            execute_compensations(&mut self.compensations).await?;
+            return Err(Error::ConcurrentUpdate);
+        }
+
         let swap_response = match self.wallet.client.post_swap(pre_swap.swap_request).await {
             Ok(response) => response,
             Err(err) => {
                 if err.is_definitive_failure() {
                     tracing::error!("Failed to post swap request (definitive): {}", err);
-                    self.wallet.mark_transaction_failed(operation_id).await?;
-                    execute_compensations(&mut self.compensations).await?;
+                    let before_request = WalletSagaState::Receive(ReceiveSagaState::ProofsPending);
+                    if self.wallet.withdraw_request(saga, before_request).await? {
+                        self.wallet.mark_transaction_failed(operation_id).await?;
+                        execute_compensations(&mut self.compensations).await?;
+                    }
                 } else {
                     tracing::warn!("Failed to post swap request (ambiguous): {}.", err,);
                 }
@@ -472,9 +523,9 @@ impl<'a> ReceiveSaga<'a, Prepared> {
             })
             .collect::<Result<Vec<ProofInfo>, _>>()?;
 
+        self.wallet.claim_completed_saga(&operation_id).await?;
         self.wallet
-            .localstore
-            .update_proofs(recv_proof_infos, proofs_ys.clone())
+            .retire_spent_proofs(proofs_ys.clone(), recv_proof_infos)
             .await?;
 
         self.wallet
@@ -720,6 +771,7 @@ mod tests {
         mock.set_post_swap_response(Ok(SwapResponse {
             signatures: vec![valid_signature],
         }));
+        mock.set_proof_state(input.y().unwrap(), State::Spent);
         let report = wallet.recover_incomplete_sagas().await.unwrap();
         assert_eq!(report.recovered, 1);
         assert_eq!(wallet.total_balance().await.unwrap(), Amount::from(2));

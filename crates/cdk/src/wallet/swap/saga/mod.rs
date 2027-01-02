@@ -52,6 +52,7 @@ use crate::wallet::saga::{
     RevertProofReservation as RevertSwapProofReservation,
 };
 use crate::wallet::swap::ProofReservation;
+use crate::wallet::util::escape_log_value;
 use crate::{Amount, Error, Wallet};
 
 pub(crate) mod resume;
@@ -277,7 +278,7 @@ impl<'a> SwapSaga<'a, Prepared> {
             data.blinded_messages = Some(self.state_data.pre_swap.swap_request.outputs().clone());
         }
 
-        if !self.wallet.localstore.update_saga(saga).await? {
+        if !self.wallet.localstore.update_saga(saga.clone()).await? {
             return Err(Error::ConcurrentUpdate);
         }
 
@@ -291,7 +292,12 @@ impl<'a> SwapSaga<'a, Prepared> {
             Err(err) => {
                 if err.is_definitive_failure() {
                     tracing::error!("Failed to post swap request (definitive): {}", err);
-                    execute_compensations(&mut self.compensations).await?;
+                    let before_request = WalletSagaState::Swap(SwapSagaState::ProofsReserved);
+                    if !self.compensations.is_empty()
+                        && self.wallet.withdraw_request(saga, before_request).await?
+                    {
+                        execute_compensations(&mut self.compensations).await?;
+                    }
                 } else {
                     tracing::warn!("Failed to post swap request (ambiguous): {}.", err,);
                 }
@@ -394,6 +400,7 @@ impl<'a> SwapSaga<'a, Prepared> {
             }
         }
 
+        let send_count = added_proofs.len();
         let keep_proofs = change_proofs
             .into_iter()
             .map(|proof| ProofInfo::new(proof, mint_url.clone(), State::Unspent, unit.clone()))
@@ -416,15 +423,71 @@ impl<'a> SwapSaga<'a, Prepared> {
                 derivation_by_secret.get(&proof_info.proof.secret).copied();
         }
 
-        // Add new proofs and mark input proofs as Spent (don't delete them)
-        self.wallet
+        // Keep a recovery that has not finished yet from releasing the inputs. A
+        // saga that is gone does not say whether the proofs were stored: recovery
+        // may have undone the swap before the mint processed it, and then nobody
+        // else stores them.
+        self.wallet.claim_completed_saga(&operation_id).await?;
+
+        // Add the new proofs unless recovery has, in which case they may already
+        // be in use, and mark the inputs as Spent (don't delete them).
+        let added = self
+            .wallet
             .localstore
-            .update_proofs(added_proofs, vec![])
+            .add_proofs_if_absent(added_proofs.clone())
             .await?;
         self.wallet
             .localstore
             .update_proofs_state(self.state_data.input_ys.clone(), State::Spent)
             .await?;
+        if !added {
+            // The saga of this swap may be gone, and recovery cannot finish it if it
+            // has locked outputs. So record what recovery can restore first. If that
+            // fails, still store the proofs: nobody else has the locked ones.
+            let record = self.record_restorable_outputs().await;
+            if let Err(e) = &record {
+                tracing::warn!(
+                    "Failed to record the outputs of swap {}: {}",
+                    operation_id,
+                    escape_log_value(e)
+                );
+            }
+
+            // Restoring the wallet can store change on its own. The proofs to send
+            // are still handed out if this swap is the one that stores them. With
+            // spending conditions, nobody else can.
+            let (to_send, change) = added_proofs.split_at(send_count);
+            let handed_out = self
+                .wallet
+                .localstore
+                .add_proofs_if_absent(to_send.to_vec())
+                .await?;
+            // Otherwise none of them is, so store what is missing like recovery.
+            let missing = if handed_out { change } else { &added_proofs };
+            let stored = self.wallet.add_missing_proofs(missing.to_vec()).await;
+            match (stored, record) {
+                (Ok(()), Ok(record)) => {
+                    if let Err(e) = self.wallet.localstore.delete_saga(&record).await {
+                        tracing::warn!(
+                            "Failed to delete swap saga {}: {}. Will be cleaned up on recovery.",
+                            record,
+                            escape_log_value(&e)
+                        );
+                    }
+                }
+                (Ok(()), Err(_)) => {}
+                (Err(e), Ok(record)) if handed_out => tracing::warn!(
+                    "Failed to store the change of swap {}: {}. Left to recovery of saga {}.",
+                    operation_id,
+                    escape_log_value(&e),
+                    record
+                ),
+                (Err(e), _) => return Err(e),
+            }
+            if !handed_out {
+                return Err(Error::ConcurrentUpdate);
+            }
+        }
 
         clear_compensations(&mut self.compensations).await;
 
@@ -441,6 +504,36 @@ impl<'a> SwapSaga<'a, Prepared> {
             compensations: self.compensations,
             state_data: Finalized { send_proofs },
         })
+    }
+
+    /// Store a saga for the outputs that recovery can restore on its own.
+    ///
+    /// Those are the ones derived from the seed, so not the ones with spending
+    /// conditions. The saga has no inputs, which makes recovery ask the mint for
+    /// the outputs right away. Returns its ID.
+    async fn record_restorable_outputs(&self) -> Result<uuid::Uuid, Error> {
+        let swap = &self.state_data.saga;
+        let mut data = swap.data.clone();
+        if let OperationData::Swap(ref mut data) = data {
+            let secrets = &self.state_data.pre_swap.pre_mint_secrets.secrets;
+            let derived = secrets
+                .iter()
+                .filter(|premint| premint.derivation_index.is_some())
+                .map(|premint| premint.blinded_message.clone());
+            data.blinded_messages = Some(derived.collect());
+        }
+
+        let record = WalletSaga::new(
+            uuid::Uuid::new_v4(),
+            WalletSagaState::Swap(SwapSagaState::SwapRequested),
+            swap.amount,
+            swap.mint_url.clone(),
+            swap.unit.clone(),
+            data,
+        );
+        let id = record.id;
+        self.wallet.localstore.add_saga(record).await?;
+        Ok(id)
     }
 }
 

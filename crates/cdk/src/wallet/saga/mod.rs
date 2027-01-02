@@ -26,6 +26,8 @@ use crate::Error;
 
 #[cfg(test)]
 mod reservation_tests;
+#[cfg(test)]
+mod shared_store_tests;
 
 /// Trait for compensating actions in the saga pattern.
 /// Actions are executed in reverse order (LIFO) during rollback.

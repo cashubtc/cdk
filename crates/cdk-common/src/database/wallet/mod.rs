@@ -173,11 +173,61 @@ where
         removed_ys: Vec<PublicKey>,
     ) -> Result<(), Err>;
 
+    /// Add proofs if none of them is stored yet.
+    ///
+    /// Returns `true` if all of them were added. If at least one is stored
+    /// already, none is added, all rows stay exactly as they are, including their
+    /// state and owner, and the result is `false`. A proof that is listed more
+    /// than once is added once.
+    ///
+    /// The whole call must be one atomic write. Looking for the proofs first and
+    /// adding them later is not enough, since another wallet instance can write
+    /// in between. After a transport error the outcome is unknown, since the
+    /// write may have been committed; the call can be repeated, but then returns
+    /// `false` if it was.
+    async fn add_proofs_if_absent(&self, proofs: Vec<ProofInfo>) -> Result<bool, Err>;
+
     /// Update proofs state in storage
     async fn update_proofs_state(&self, ys: Vec<PublicKey>, state: State) -> Result<(), Err>;
 
+    /// Move proofs from one state to another if nothing else has changed them.
+    ///
+    /// Only proofs whose `used_by_operation` equals `operation_id` (`None`
+    /// matches proofs without an operation) and whose state is `from` may be
+    /// changed to `to`. All others, and unknown Y values, are left as they are
+    /// without an error. The owner is kept. Returns how many proofs were changed
+    /// by this call, so that a caller can tell whether it got all of them.
+    ///
+    /// A proof that is listed more than once counts once. If `from` and `to` are
+    /// the same, matching proofs count as changed.
+    ///
+    /// The whole call must be one atomic write that both checks and changes the
+    /// proofs: another wallet instance must not see or write a state in between,
+    /// and an error reported by the database means that none of them changed.
+    /// Reading first and writing later is not enough. After a transport error the
+    /// outcome is unknown, since the write may have been committed.
+    async fn transition_proofs_state(
+        &self,
+        ys: Vec<PublicKey>,
+        operation_id: Option<&uuid::Uuid>,
+        from: State,
+        to: State,
+    ) -> Result<usize, Err>;
+
     /// Add transaction to storage
     async fn add_transaction(&self, transaction: Transaction) -> Result<(), Err>;
+
+    /// Add a transaction if none with its ID is stored yet.
+    ///
+    /// Returns `true` if it was added. If one is stored already, it stays exactly
+    /// as it is, including its status, and the result is `false`.
+    ///
+    /// The whole call must be one atomic write. Looking for the transaction first
+    /// and adding it later is not enough, since another wallet instance can write
+    /// in between. After a transport error the outcome is unknown, since the
+    /// write may have been committed; the call can be repeated, but then returns
+    /// `false` if it was.
+    async fn add_transaction_if_absent(&self, transaction: Transaction) -> Result<bool, Err>;
 
     /// Update mint url
     async fn update_mint_url(
@@ -272,6 +322,10 @@ where
     async fn get_incomplete_sagas(&self) -> Result<Vec<wallet::WalletSaga>, Err>;
 
     /// Reserve proofs for an operation
+    ///
+    /// Store a saga for `operation_id` first and keep it for as long as the
+    /// proofs are needed. Wallet recovery treats a reservation without a saga as
+    /// abandoned and releases it.
     async fn reserve_proofs(
         &self,
         ys: Vec<PublicKey>,

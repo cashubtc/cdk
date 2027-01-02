@@ -17,7 +17,9 @@
 use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
-use cdk_common::wallet::{ProofInfo, WalletSagaState};
+use cdk_common::wallet::{
+    ProofInfo, TransactionDirection, TransactionStatus, WalletSaga, WalletSagaState,
+};
 use cdk_common::BlindedMessage;
 use tracing::instrument;
 
@@ -448,6 +450,8 @@ impl Wallet {
     #[instrument(skip(self))]
     pub async fn recover_incomplete_sagas(&self) -> Result<RecoveryReport, Error> {
         self.cleanup_orphaned_quote_reservations().await?;
+        self.cleanup_orphaned_receives().await?;
+        self.cleanup_orphaned_proof_reservations().await?;
 
         let sagas = self.localstore.get_incomplete_sagas().await?;
 
@@ -766,6 +770,174 @@ impl Wallet {
         })
     }
 
+    /// Claim a saga at the version of `saga`, keeping its state.
+    ///
+    /// Returns `false` if the operation itself or another recovery has moved it
+    /// on since, in which case it may not be undone. Otherwise `saga` gets the
+    /// new version, so that it can be claimed again later.
+    pub(crate) async fn claim_saga(&self, saga: &mut WalletSaga) -> Result<bool, Error> {
+        let mut claimed = saga.clone();
+        claimed.update_state(saga.state);
+        if !self.localstore.update_saga(claimed.clone()).await? {
+            return Ok(false);
+        }
+        *saga = claimed;
+        Ok(true)
+    }
+
+    /// Claim the saga of an operation that the mint has completed, whatever
+    /// version it has now, so that no recovery undoes it any more.
+    pub(crate) async fn claim_completed_saga(&self, saga_id: &uuid::Uuid) -> Result<(), Error> {
+        while let Some(mut saga) = self.localstore.get_saga(saga_id).await? {
+            if self.claim_saga(&mut saga).await? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Take back the request of a saga after the mint has refused it.
+    ///
+    /// `state` is the one from before the request. Returns `false` if recovery
+    /// has claimed the saga. It may have sent the request itself then, with
+    /// another answer, so the operation may not be undone and is left to it.
+    pub(crate) async fn withdraw_request(
+        &self,
+        mut saga: WalletSaga,
+        state: WalletSagaState,
+    ) -> Result<bool, Error> {
+        saga.update_state(state);
+        Ok(self.localstore.update_saga(saga).await?)
+    }
+
+    /// Undo receives that stopped after recovery had already undone them.
+    ///
+    /// A receive records its transaction before its request, and recovery can
+    /// delete the saga just before that. The request is only sent with a saga, and
+    /// a saga is only deleted once its transaction has a final status. So a pending
+    /// transaction without a saga means that nothing was requested. Mints also
+    /// record incoming transactions, but with a quote.
+    ///
+    /// The transactions have to be read first: a receive that completes in between
+    /// is then not pending any more when its status is looked at again.
+    #[instrument(skip(self))]
+    async fn cleanup_orphaned_receives(&self) -> Result<(), Error> {
+        let saga_ids: HashSet<_> = self
+            .localstore
+            .list_transactions(
+                Some(self.mint_url.clone()),
+                Some(TransactionDirection::Incoming),
+                Some(self.unit.clone()),
+            )
+            .await?
+            .into_iter()
+            .filter(|transaction| {
+                transaction.status == TransactionStatus::Pending && transaction.quote_id.is_none()
+            })
+            .filter_map(|transaction| transaction.saga_id)
+            .collect();
+
+        for saga_id in saga_ids {
+            if self.localstore.get_saga(&saga_id).await?.is_some() {
+                continue;
+            }
+
+            // The proofs first, so that a failure is retried by the next recovery.
+            let undone = match self.compensate_receive(&saga_id).await {
+                Ok(()) => self.mark_transaction_failed(saga_id).await,
+                Err(e) => Err(e),
+            };
+            match undone {
+                Ok(()) => tracing::warn!("Undid abandoned receive {}", saga_id),
+                Err(e) => tracing::warn!(
+                    "Failed to undo abandoned receive {}: {}",
+                    saga_id,
+                    escape_log_value(&e)
+                ),
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Release proofs reserved by an operation that was abandoned.
+    ///
+    /// Operations store their saga before they reserve proofs, so the proofs
+    /// have to be read first: an operation that starts in between is then
+    /// always found.
+    #[instrument(skip(self))]
+    async fn cleanup_orphaned_proof_reservations(&self) -> Result<(), Error> {
+        let operation_ids: HashSet<_> = self
+            .localstore
+            .get_proofs(
+                Some(self.mint_url.clone()),
+                Some(self.unit.clone()),
+                Some(vec![State::Reserved]),
+                None,
+            )
+            .await?
+            .into_iter()
+            .filter_map(|proof| proof.used_by_operation)
+            .collect();
+
+        for operation_id in operation_ids {
+            match self.release_abandoned_proofs(&operation_id).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    tracing::warn!(
+                        "Released proofs reserved by abandoned operation {}",
+                        operation_id
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to clean up reservation of operation {}: {}",
+                        operation_id,
+                        escape_log_value(&e)
+                    );
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Release the reserved proofs of an operation if it was abandoned.
+    ///
+    /// A missing saga alone does not show that: it is also deleted when an
+    /// operation completes, and the proofs of a token that was handed over can
+    /// still be reserved then. Such an operation has a transaction that did not
+    /// fail, or proofs that went past being reserved.
+    async fn release_abandoned_proofs(&self, operation_id: &uuid::Uuid) -> Result<bool, Error> {
+        if self.localstore.get_saga(operation_id).await?.is_some() {
+            return Ok(false);
+        }
+
+        // A saga can have several transactions, and their metadata can give them
+        // IDs of their own, so look at all of them.
+        let transactions = self
+            .localstore
+            .list_transactions(Some(self.mint_url.clone()), None, Some(self.unit.clone()))
+            .await?;
+        if transactions.iter().any(|transaction| {
+            transaction.saga_id == Some(*operation_id)
+                && transaction.status != TransactionStatus::Failed
+        }) {
+            return Ok(false);
+        }
+
+        let proofs = self.localstore.get_reserved_proofs(operation_id).await?;
+        if proofs
+            .iter()
+            .any(|proof| matches!(proof.state, State::Pending | State::PendingSpent))
+        {
+            return Ok(false);
+        }
+
+        self.localstore.release_proofs(operation_id).await?;
+        Ok(true)
+    }
+
     /// Clean up orphaned quote reservations.
     ///
     /// This handles the case where the wallet crashed after reserving a quote
@@ -999,9 +1171,7 @@ mod tests {
         use cdk_common::amount::{FeeAndAmounts, SplitTarget};
         use cdk_common::wallet::{SwapOperationData, SwapSagaState, TransactionStatus};
 
-        use crate::nuts::{
-            BlindSignature, CheckStateResponse, CurrencyUnit, PreMintSecrets, RestoreResponse,
-        };
+        use crate::nuts::{BlindSignature, CurrencyUnit, PreMintSecrets, RestoreResponse};
         use crate::Error;
 
         for (kind, repeated_amounts) in [
@@ -1112,9 +1282,7 @@ mod tests {
             }
             let stage_spent_inputs = || {
                 client.set_post_swap_response(Err(Error::TokenAlreadySpent));
-                client.set_check_state_response(Ok(CheckStateResponse {
-                    states: vec![(input.y, State::Spent).into()],
-                }));
+                client.set_proof_state(input.y, State::Spent);
             };
             db.add_saga(WalletSaga::new(
                 saga_id,
@@ -1469,6 +1637,105 @@ mod tests {
         // Verify orphaned quote reservation is released
         let retrieved_quote = db.get_mint_quote(&quote.id).await.unwrap().unwrap();
         assert!(retrieved_quote.used_by_operation.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_orphaned_proof_reservation() {
+        let db = create_test_db().await;
+        let proof = test_proof_info(test_keyset_id(), 100, test_mint_url());
+        let y = proof.y;
+        db.update_proofs(vec![proof], vec![]).await.unwrap();
+        db.reserve_proofs(vec![y], &uuid::Uuid::new_v4())
+            .await
+            .unwrap();
+
+        let wallet = create_test_wallet(db.clone()).await;
+        wallet.recover_incomplete_sagas().await.unwrap();
+
+        let stored = db.get_proofs_by_ys(vec![y]).await.unwrap();
+        assert_eq!(stored[0].state, State::Unspent);
+        assert!(stored[0].used_by_operation.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_keeps_proof_reservation_of_a_prepared_send() {
+        let db = create_test_db().await;
+        let proof = test_proof_info(test_keyset_id(), 100, test_mint_url());
+        let y = proof.y;
+        db.update_proofs(vec![proof], vec![]).await.unwrap();
+
+        let client = Arc::new(MockMintConnector::new());
+        client.reset_default_mint_state();
+        let wallet = create_test_wallet_with_mock(db.clone(), client).await;
+        let prepared = wallet
+            .prepare_send(Amount::from(100), Default::default())
+            .await
+            .unwrap();
+
+        wallet.cleanup_orphaned_proof_reservations().await.unwrap();
+
+        let stored = db.get_proofs_by_ys(vec![y]).await.unwrap();
+        assert_eq!(stored[0].state, State::Reserved);
+        assert_eq!(stored[0].used_by_operation, Some(prepared.operation_id()));
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_keeps_operation_with_pending_proofs() {
+        let db = create_test_db().await;
+        let proofs =
+            [100, 200].map(|amount| test_proof_info(test_keyset_id(), amount, test_mint_url()));
+        let ys = proofs.each_ref().map(|proof| proof.y);
+        db.update_proofs(proofs.to_vec(), vec![]).await.unwrap();
+        let operation_id = uuid::Uuid::new_v4();
+        db.reserve_proofs(ys.to_vec(), &operation_id).await.unwrap();
+        db.update_proofs_state(vec![ys[1]], State::Pending)
+            .await
+            .unwrap();
+
+        let wallet = create_test_wallet(db.clone()).await;
+        wallet.recover_incomplete_sagas().await.unwrap();
+
+        for (y, state) in ys.into_iter().zip([State::Reserved, State::Pending]) {
+            let stored = db.get_proofs_by_ys(vec![y]).await.unwrap();
+            assert_eq!(stored[0].state, state);
+            assert_eq!(stored[0].used_by_operation, Some(operation_id));
+        }
+    }
+
+    /// The owner of a reserved proof is cancelled while the cleanup is looking
+    /// for its saga, and another send reserves the proof.
+    #[tokio::test]
+    async fn test_cleanup_keeps_a_newer_reservation() {
+        let db = create_test_db().await;
+        let proof = test_proof_info(test_keyset_id(), 100, test_mint_url());
+        let y = proof.y;
+        db.update_proofs(vec![proof], vec![]).await.unwrap();
+        let client = Arc::new(MockMintConnector::new());
+        client.reset_default_mint_state();
+        let sender = create_test_wallet_with_mock(db.clone(), client).await;
+        let amount = Amount::from(100);
+        let cancelled = sender
+            .prepare_send(amount, Default::default())
+            .await
+            .unwrap();
+
+        let (gated, reached, release) =
+            GatedWalletDatabase::releasable(db.clone(), GatedCall::SagaRead);
+        let cleaning = create_test_wallet(gated).await;
+        let cleanup =
+            tokio::spawn(async move { cleaning.cleanup_orphaned_proof_reservations().await });
+        reached.notified().await;
+        cancelled.cancel().await.unwrap();
+        let newer = sender
+            .prepare_send(amount, Default::default())
+            .await
+            .unwrap();
+        release.notify_one();
+        cleanup.await.unwrap().unwrap();
+
+        let stored = db.get_proofs_by_ys(vec![y]).await.unwrap();
+        assert_eq!(stored[0].state, State::Reserved);
+        assert_eq!(stored[0].used_by_operation, Some(newer.operation_id()));
     }
 
     #[tokio::test]

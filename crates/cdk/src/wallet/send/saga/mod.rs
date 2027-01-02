@@ -91,6 +91,10 @@ use crate::{Amount, Error, Wallet};
 pub(crate) mod resume;
 pub(crate) mod state;
 
+/// Version at which preparing a send stores its saga. Confirm and cancel take
+/// the operation over from this version, so they fail once anything else has.
+const PREPARED_SAGA_VERSION: u32 = 0;
+
 fn verify_p2pk_proofs(proofs: &crate::nuts::Proofs) -> Result<(), Error> {
     for proof in proofs {
         if crate::wallet::util::is_p2pk_locked(proof) {
@@ -858,7 +862,7 @@ impl<'a> SendSaga<'a, Initial> {
         proof_ys.extend(split_result.proofs_to_send.ys()?);
 
         let memo_text = opts.memo.as_ref().map(|m| m.memo.clone());
-        let saga = WalletSaga::new(
+        let mut saga = WalletSaga::new(
             self.state_data.operation_id,
             WalletSagaState::Send(SendSagaState::ProofsReserved),
             amount,
@@ -873,6 +877,7 @@ impl<'a> SendSaga<'a, Initial> {
                 proofs: None,
             }),
         );
+        saga.version = PREPARED_SAGA_VERSION;
 
         // Persist recovery information before a reservation can commit, even if
         // preparation is cancelled before the database acknowledges the write.
@@ -882,6 +887,21 @@ impl<'a> SendSaga<'a, Initial> {
             .localstore
             .reserve_proofs(proof_ys.clone(), &self.state_data.operation_id)
             .await?;
+
+        // Recovery in another instance may have ended the saga before its proofs
+        // were reserved. Nothing would release them later, so do it here.
+        let stored = self
+            .wallet
+            .localstore
+            .get_saga(&self.state_data.operation_id)
+            .await?;
+        if stored.is_none_or(|stored| stored.version != PREPARED_SAGA_VERSION) {
+            self.wallet
+                .localstore
+                .release_proofs(&self.state_data.operation_id)
+                .await?;
+            return Err(Error::ConcurrentUpdate);
+        }
 
         add_compensation(
             &mut self.compensations,
@@ -992,7 +1012,7 @@ impl<'a> SendSaga<'a, Prepared> {
 
     /// Confirm the prepared send and create a token.
     ///
-    /// Performs necessary swaps, marks proofs as pending spent, creates the
+    /// Performs necessary swaps, marks the proofs as pending spent, creates the
     /// token, and persists the saga in TokenCreated state.
     #[instrument(skip(self), err)]
     pub async fn confirm(
@@ -1019,6 +1039,11 @@ impl<'a> SendSaga<'a, Prepared> {
                 return Err(Error::ExpiredKeyset);
             }
         }
+
+        // Take the operation over from the version prepare stored, staying in
+        // the prepared state, before anything else is written. Recovery or a
+        // cancel that got there first has moved the version on.
+        self.state_data.saga = self.claim_prepared_saga().await?;
 
         let logic_res = async {
             let total_send_fee = swap_fee + send_fee;
@@ -1114,10 +1139,14 @@ impl<'a> SendSaga<'a, Prepared> {
             }
 
             let sent_ys = final_proofs_to_send.ys()?;
-            self.wallet
-                .localstore
-                .update_proofs_state(sent_ys.clone(), State::PendingSpent)
-                .await?;
+            let held = match self
+                .wallet
+                .hold_sent_proofs(&operation_id, sent_ys.clone())
+                .await
+            {
+                Ok(held) => held,
+                Err(e) => return Err(self.wallet.undo_lost_send(operation_id, e).await?),
+            };
 
             let send_memo = options.memo.clone().or(memo);
             let token_memo =
@@ -1131,7 +1160,7 @@ impl<'a> SendSaga<'a, Prepared> {
                     amount,
                     fee: total_send_fee,
                     unit: self.wallet.unit.clone(),
-                    ys: sent_ys,
+                    ys: sent_ys.clone(),
                     timestamp: unix_time(),
                     memo: token_memo.clone(),
                     metadata: options.metadata.clone(),
@@ -1162,8 +1191,20 @@ impl<'a> SendSaga<'a, Prepared> {
             });
             saga.update_state(WalletSagaState::Send(SendSagaState::TokenCreated));
 
+            // Commit only once this send has marked every proof itself. Until
+            // then no other instance sees a pending send, and an interrupted one
+            // is undone by recovery.
+            if let Err(e) = self.wallet.mark_sent_proofs(&operation_id, held).await {
+                return Err(self.wallet.undo_lost_send(operation_id, e).await?);
+            }
+
+            // Commit from the claimed version. If recovery has claimed the saga
+            // since, it is undoing this send and the token must not be returned.
             if !self.wallet.localstore.update_saga(saga.clone()).await? {
-                return Err(Error::ConcurrentUpdate);
+                return Err(self
+                    .wallet
+                    .undo_lost_send(operation_id, Error::ConcurrentUpdate)
+                    .await?);
             }
 
             Ok((token, final_proofs_to_send, saga))
@@ -1198,11 +1239,25 @@ impl<'a> SendSaga<'a, Prepared> {
         }
     }
 
+    /// Claim the saga from the version prepare stored, keeping its state.
+    async fn claim_prepared_saga(&self) -> Result<WalletSaga, Error> {
+        let mut claimed = self.state_data.saga.clone();
+        claimed.version = PREPARED_SAGA_VERSION;
+        claimed.update_state(claimed.state);
+        if !self.wallet.localstore.update_saga(claimed.clone()).await? {
+            return Err(Error::ConcurrentUpdate);
+        }
+        Ok(claimed)
+    }
+
     /// Cancel the prepared send and release reserved proofs
     #[instrument(skip(self))]
     pub async fn cancel(self) -> Result<(), Error> {
         let operation_id = self.state_data.operation_id;
         tracing::info!("Cancelling prepared send for operation {}", operation_id);
+
+        // A confirm of the same operation that has started owns the proofs.
+        self.claim_prepared_saga().await?;
 
         self.wallet.localstore.release_proofs(&operation_id).await?;
 
@@ -1302,8 +1357,7 @@ impl<'a> SendSaga<'a, TokenCreated> {
                 self.wallet.localstore.update_saga(revert_saga).await?;
 
                 self.wallet
-                    .localstore
-                    .update_proofs_state(self.state_data.proofs.ys()?, State::PendingSpent)
+                    .protect_sent_proofs(&operation_id, self.state_data.proofs.ys()?)
                     .await?;
 
                 Err(e)
@@ -1482,6 +1536,33 @@ mod tests {
         assert_eq!(
             stored_proofs[0].used_by_operation,
             Some(prepared.operation_id())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prepare_send_stores_saga_at_prepared_version() {
+        let db = create_test_db().await;
+        let proof_info = test_proof_info(test_keyset_id(), 100, test_mint_url());
+        db.update_proofs(vec![proof_info], vec![]).await.unwrap();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.reset_default_mint_state();
+
+        let wallet = create_test_wallet_with_mock(db.clone(), mock_client).await;
+        let prepared = SendSaga::new(&wallet)
+            .prepare(Amount::from(100), SendOptions::default())
+            .await
+            .unwrap();
+
+        let stored = db
+            .get_saga(&prepared.operation_id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.version, super::PREPARED_SAGA_VERSION);
+        assert_eq!(
+            prepared.state_data.saga.version,
+            super::PREPARED_SAGA_VERSION
         );
     }
 

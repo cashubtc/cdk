@@ -153,21 +153,9 @@ impl Wallet {
     /// NUT-07 Check the state of a [`Proof`] with the mint
     #[instrument(skip(self, proofs))]
     pub async fn check_proofs_spent(&self, proofs: Proofs) -> Result<Vec<ProofState>, Error> {
-        let ys = proofs.ys()?;
-        let spendable = self
-            .client
-            .post_check_state(CheckStateRequest { ys: ys.clone() })
-            .await?;
+        let states = self.mint_proof_states(proofs.ys()?).await?;
 
-        // NUT-07 requires one state per requested Y, in request order.
-        if spendable.states.iter().map(|state| state.y).ne(ys) {
-            return Err(Error::InvalidMintResponse(
-                "Proof states do not match the requested Ys in order".to_string(),
-            ));
-        }
-
-        let spent_ys: Vec<_> = spendable
-            .states
+        let spent_ys: Vec<_> = states
             .iter()
             .filter_map(|p| match p.state {
                 State::Spent => Some(p.y),
@@ -175,9 +163,58 @@ impl Wallet {
             })
             .collect();
 
-        self.localstore.update_proofs(vec![], spent_ys).await?;
+        self.retire_spent_proofs(spent_ys, vec![]).await?;
 
-        Ok(spendable.states)
+        Ok(states)
+    }
+
+    /// Ask the mint for the states of proofs, in the order of `ys`.
+    pub(crate) async fn mint_proof_states(
+        &self,
+        ys: Vec<PublicKey>,
+    ) -> Result<Vec<ProofState>, Error> {
+        let response = self
+            .client
+            .post_check_state(CheckStateRequest { ys: ys.clone() })
+            .await?;
+
+        // NUT-07 requires one state per requested Y, in request order.
+        if response.states.iter().map(|state| state.y).ne(ys) {
+            return Err(Error::InvalidMintResponse(
+                "Proof states do not match the requested Ys in order".to_string(),
+            ));
+        }
+
+        Ok(response.states)
+    }
+
+    /// Take spent proofs out of the wallet, and add `new_proofs` in the same
+    /// write.
+    ///
+    /// Proofs that this wallet derived keep their row, marked as Spent. A swap in
+    /// another wallet instance that finishes late would add them again otherwise.
+    /// All others are removed.
+    pub(crate) async fn retire_spent_proofs(
+        &self,
+        spent_ys: Vec<PublicKey>,
+        new_proofs: Vec<ProofInfo>,
+    ) -> Result<(), Error> {
+        let mut updated = new_proofs;
+        let mut removed_ys = Vec::new();
+        if !spent_ys.is_empty() {
+            for mut proof in self.localstore.get_proofs_by_ys(spent_ys).await? {
+                if proof.derivation_index.is_some() {
+                    proof.state = State::Spent;
+                    updated.push(proof);
+                } else {
+                    removed_ys.push(proof.y);
+                }
+            }
+        }
+
+        self.localstore.update_proofs(updated, removed_ys).await?;
+
+        Ok(())
     }
 
     /// Checks pending proofs for spent status and marks spent proofs accordingly.
@@ -257,12 +294,11 @@ impl Wallet {
                 .map(|p| p.proof.amount),
         )?;
 
-        self.localstore
-            .update_proofs(
-                vec![],
-                non_pending_proofs.into_iter().map(|p| p.y).collect(),
-            )
-            .await?;
+        self.retire_spent_proofs(
+            non_pending_proofs.into_iter().map(|p| p.y).collect(),
+            vec![],
+        )
+        .await?;
 
         balance += amount;
 

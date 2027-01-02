@@ -1721,6 +1721,32 @@ where
     );
 }
 
+/// Test that a stored transaction is not replaced by one that is only added if
+/// it is absent.
+pub async fn add_transaction_if_absent<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    let mut transaction = test_transaction(test_mint_url(), TransactionDirection::Incoming);
+    transaction.saga_id = Some(uuid::Uuid::new_v4());
+    transaction.ys = (0..2).map(|_| SecretKey::generate().public_key()).collect();
+    transaction.status = TransactionStatus::Completed;
+    assert!(db
+        .add_transaction_if_absent(transaction.clone())
+        .await
+        .unwrap());
+
+    let mut late = transaction.clone();
+    late.status = TransactionStatus::Pending;
+    late.amount = Amount::ZERO;
+    late.ys.clear();
+    assert_eq!(late.id(), transaction.id());
+    assert!(!db.add_transaction_if_absent(late).await.unwrap());
+
+    let stored = db.list_transactions(None, None, None).await.unwrap();
+    assert_eq!(stored, vec![transaction]);
+}
+
 /// Test updating a transaction's status through the idempotent add operation.
 pub async fn update_transaction_status<DB>(db: DB)
 where
@@ -2417,6 +2443,137 @@ where
     assert_eq!(proofs.len(), 2);
 }
 
+/// Test that proofs are added all together, and only if none is stored yet.
+pub async fn add_proofs_if_absent<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    // More than one batch, for backends that insert in batches.
+    let mut proofs: Vec<_> = (0..70)
+        .map(|_| test_proof_info(test_keyset_id(), 100, test_mint_url()))
+        .collect();
+    let stored = proofs[69].clone();
+    db.update_proofs(vec![stored.clone()], vec![])
+        .await
+        .unwrap();
+    let operation_id = uuid::Uuid::new_v4();
+    db.reserve_proofs(vec![stored.y], &operation_id)
+        .await
+        .unwrap();
+    db.update_proofs_state(vec![stored.y], State::Spent)
+        .await
+        .unwrap();
+
+    assert!(!db.add_proofs_if_absent(proofs.clone()).await.unwrap());
+    let all = db.get_proofs(None, None, None, None).await.unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].state, State::Spent);
+    assert_eq!(all[0].used_by_operation, Some(operation_id));
+
+    proofs.pop();
+    let repeated = proofs[0].clone();
+    proofs.push(repeated);
+    assert!(db.add_proofs_if_absent(proofs.clone()).await.unwrap());
+    proofs.pop();
+    for proof in &proofs {
+        let added = db.get_proofs_by_ys(vec![proof.y]).await.unwrap();
+        assert_eq!(added, vec![proof.clone()]);
+    }
+
+    assert!(!db.add_proofs_if_absent(proofs).await.unwrap());
+    assert!(db.add_proofs_if_absent(vec![]).await.unwrap());
+}
+
+/// Test that a state transition only touches proofs with the expected owner and
+/// state.
+pub async fn transition_proofs_state<DB>(db: DB)
+where
+    DB: Database<crate::database::Error>,
+{
+    let proofs: Vec<_> = (0..5)
+        .map(|_| test_proof_info(test_keyset_id(), 100, test_mint_url()))
+        .collect();
+    let ys: Vec<_> = proofs.iter().map(|proof| proof.y).collect();
+    let [ours, spent, theirs, unowned, not_listed] = ys[..] else {
+        panic!("five proofs");
+    };
+    db.update_proofs(proofs, vec![]).await.unwrap();
+
+    let operation_id = uuid::Uuid::new_v4();
+    let other_operation = uuid::Uuid::new_v4();
+    db.reserve_proofs(vec![ours, spent, not_listed], &operation_id)
+        .await
+        .unwrap();
+    db.reserve_proofs(vec![theirs], &other_operation)
+        .await
+        .unwrap();
+    db.update_proofs_state(vec![spent], State::Spent)
+        .await
+        .unwrap();
+    db.update_proofs_state(vec![unowned], State::Reserved)
+        .await
+        .unwrap();
+
+    let unknown = test_proof_info(test_keyset_id(), 100, test_mint_url()).y;
+    let listed = vec![ours, spent, theirs, unowned, unknown];
+    let changed = db
+        .transition_proofs_state(
+            listed.clone(),
+            Some(&operation_id),
+            State::Reserved,
+            State::PendingSpent,
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed, 1);
+
+    let expected = [
+        (ours, State::PendingSpent, Some(operation_id)),
+        (spent, State::Spent, Some(operation_id)),
+        (theirs, State::Reserved, Some(other_operation)),
+        (unowned, State::Reserved, None),
+        (not_listed, State::Reserved, Some(operation_id)),
+    ];
+    for (y, state, owner) in expected {
+        let stored = db.get_proofs_by_ys(vec![y]).await.unwrap();
+        assert_eq!(
+            (stored[0].state, stored[0].used_by_operation),
+            (state, owner)
+        );
+    }
+
+    // Without an operation, only proofs that have no owner match.
+    let changed = db
+        .transition_proofs_state(listed, None, State::Reserved, State::PendingSpent)
+        .await
+        .unwrap();
+    assert_eq!(changed, 1);
+    let stored = db.get_proofs_by_ys(vec![unowned]).await.unwrap();
+    assert_eq!(stored[0].state, State::PendingSpent);
+    let stored = db.get_proofs_by_ys(vec![theirs]).await.unwrap();
+    assert_eq!(stored[0].state, State::Reserved);
+
+    let changed = db
+        .transition_proofs_state(vec![], None, State::Reserved, State::Unspent)
+        .await
+        .unwrap();
+    assert_eq!(changed, 0);
+
+    // A repeated proof counts once, also if its state stays the same.
+    for to in [State::Reserved, State::PendingSpent] {
+        let changed = db
+            .transition_proofs_state(
+                vec![theirs, theirs],
+                Some(&other_operation),
+                State::Reserved,
+                to,
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+}
+
 /// Test releasing reserved proofs
 pub async fn release_proofs<DB>(db: DB)
 where
@@ -2675,6 +2832,9 @@ macro_rules! wallet_db_test {
             delete_saga,
             get_incomplete_sagas,
             reserve_proofs,
+            add_proofs_if_absent,
+            add_transaction_if_absent,
+            transition_proofs_state,
             release_proofs,
             release_proofs_preserves_spent,
             get_reserved_proofs,
