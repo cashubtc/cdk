@@ -172,7 +172,7 @@ pub(crate) async fn sync_esplora(
                 }
                 backoff = initial_backoff;
 
-                cdk_bdk.run_reconciliation().await;
+                cdk_bdk.run_reconciliation(&cancel_token).await;
             }
         }
     }
@@ -229,7 +229,7 @@ pub(crate) async fn broadcast_esplora(
     let client = new_esplora_client(&config.url)
         .map_err(|e| BroadcastFailure::new(BroadcastErrorKind::Transient, e.to_string()))?;
 
-    tracing::info!(
+    tracing::debug!(
         "Broadcasting transaction: {} via esplora",
         tx.compute_txid()
     );

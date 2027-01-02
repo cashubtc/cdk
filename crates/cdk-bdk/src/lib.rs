@@ -210,6 +210,13 @@ pub struct CdkBdk {
     pub(crate) sync_config: SyncConfig,
     /// Cache for fee rate estimation: Tier -> (sat_per_vb, timestamp)
     pub(crate) fee_rate_cache: Arc<Mutex<std::collections::HashMap<PaymentTier, (f64, u64)>>>,
+    /// Round-robin cursor for rotating rebroadcast candidates across ticks
+    pub(crate) rebroadcast_cursor: Arc<std::sync::atomic::AtomicUsize>,
+    /// Single-permit guard ensuring blocking rebroadcast workers never overlap across ticks
+    pub(crate) rebroadcast_in_flight: Arc<tokio::sync::Semaphore>,
+    /// Persistent zero-retry Electrum client reused across routine rebroadcasts
+    #[cfg(feature = "electrum")]
+    pub(crate) electrum_broadcast_client: crate::chain::electrum::ElectrumBroadcastCache,
 }
 
 impl fmt::Debug for CdkBdk {
@@ -497,6 +504,10 @@ impl CdkBdk {
             sync_interval_secs,
             sync_config: sync_config.unwrap_or_default(),
             fee_rate_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            rebroadcast_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            rebroadcast_in_flight: Arc::new(tokio::sync::Semaphore::new(1)),
+            #[cfg(feature = "electrum")]
+            electrum_broadcast_client: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 }

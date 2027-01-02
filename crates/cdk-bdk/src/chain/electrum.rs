@@ -17,6 +17,7 @@ const MIN_ELECTRUM_BACKOFF: Duration = Duration::from_secs(5);
 const MAX_ELECTRUM_BACKOFF: Duration = Duration::from_secs(300);
 
 type ElectrumClient = BdkElectrumClient<Client>;
+pub(crate) type ElectrumBroadcastCache = Arc<std::sync::Mutex<Option<(Arc<Client>, Duration)>>>;
 
 fn new_electrum_client(url: &str) -> Result<ElectrumClient, bdk_electrum::electrum_client::Error> {
     let client_config = ConfigBuilder::new()
@@ -24,6 +25,14 @@ fn new_electrum_client(url: &str) -> Result<ElectrumClient, bdk_electrum::electr
         .build();
     let client = Client::from_config(url, client_config)?;
     Ok(BdkElectrumClient::new(client))
+}
+
+fn new_electrum_broadcast_client(
+    url: &str,
+    timeout: Duration,
+) -> Result<Client, bdk_electrum::electrum_client::Error> {
+    let client_config = ConfigBuilder::new().timeout(Some(timeout)).retry(0).build();
+    Client::from_config(url, client_config)
 }
 
 fn next_electrum_backoff(backoff: &mut Duration) -> Duration {
@@ -206,7 +215,7 @@ pub(crate) async fn sync_electrum(
                 }
                 backoff = initial_backoff;
 
-                cdk_bdk.run_reconciliation().await;
+                cdk_bdk.run_reconciliation(&cancel_token).await;
             }
         }
     }
@@ -259,36 +268,131 @@ fn is_electrum_already_known(message: &str) -> bool {
         || message.contains("transaction already in mempool")
 }
 
-pub(crate) async fn broadcast_electrum(
+pub(crate) async fn broadcast_electrum_with_options(
     config: &ElectrumConfig,
     tx: Transaction,
+    deadline: Option<Instant>,
+    cancel_token: Option<CancellationToken>,
+    client_cache: Option<ElectrumBroadcastCache>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<BroadcastOutcome, BroadcastFailure> {
     let url = config.url.clone();
+    let max_timeout = Duration::from_secs(u64::from(ELECTRUM_TIMEOUT_SECS));
 
     tokio::task::spawn_blocking(move || {
-        let client = new_electrum_client(&url).map_err(|error| {
-            BroadcastFailure::new(BroadcastErrorKind::Transient, error.to_string())
-        })?;
+        let _permit = permit;
+        let check_budget = || -> Result<Duration, BroadcastFailure> {
+            if cancel_token
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(BroadcastFailure::new(
+                    BroadcastErrorKind::Transient,
+                    "Electrum broadcast cancelled".to_string(),
+                ));
+            }
+            match deadline {
+                Some(deadline) => {
+                    let remaining = deadline
+                        .checked_duration_since(Instant::now())
+                        .filter(|d| !d.is_zero())
+                        .ok_or_else(|| {
+                            BroadcastFailure::new(
+                                BroadcastErrorKind::Transient,
+                                "Electrum broadcast deadline exceeded".to_string(),
+                            )
+                        })?;
+                    Ok(remaining.min(max_timeout).max(Duration::from_millis(1)))
+                }
+                None => Ok(max_timeout),
+            }
+        };
 
-        tracing::info!(
+        let effective_timeout = check_budget()?;
+
+        // Unbudgeted initial sends and startup recovery retain the default
+        // one-retry Electrum client so a stale/dropped connection does not fail
+        // the first send; budgeted periodic rebroadcasts reuse a persistent
+        // zero-retry client to avoid reconnect INFO logs and post-deadline retries.
+        let use_rebroadcast_cache = deadline.is_some();
+        let cached = if use_rebroadcast_cache {
+            client_cache.as_ref().and_then(|cache| {
+                cache
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.as_ref().cloned())
+                    .filter(|(_, cached_timeout)| *cached_timeout <= effective_timeout)
+            })
+        } else {
+            None
+        };
+
+        let (client, from_cache) = match cached {
+            Some((client, _)) => (client, true),
+            None if use_rebroadcast_cache => {
+                let fresh =
+                    new_electrum_broadcast_client(&url, effective_timeout).map_err(|error| {
+                        BroadcastFailure::new(BroadcastErrorKind::Transient, error.to_string())
+                    })?;
+                (Arc::new(fresh), false)
+            }
+            None => {
+                let fresh = new_electrum_client(&url)
+                    .map_err(|error| {
+                        BroadcastFailure::new(BroadcastErrorKind::Transient, error.to_string())
+                    })?
+                    .inner;
+                (Arc::new(fresh), false)
+            }
+        };
+
+        // Re-verify absolute deadline and cancellation after connecting before
+        // sending the broadcast RPC.
+        let _ = check_budget()?;
+
+        tracing::debug!(
             "Broadcasting transaction: {} via Electrum",
             tx.compute_txid()
         );
 
-        match client.transaction_broadcast(&tx) {
-            Ok(_) => Ok(BroadcastOutcome::Accepted),
+        let (result, transport_healthy) = match client.transaction_broadcast(&tx) {
+            Ok(_) => (Ok(BroadcastOutcome::Accepted), true),
             Err(error) => {
+                let is_protocol_response =
+                    matches!(error, bdk_electrum::electrum_client::Error::Protocol(_));
                 let message = error.to_string();
                 if is_electrum_already_known(&message) {
-                    return Ok(BroadcastOutcome::AlreadyKnown);
+                    (Ok(BroadcastOutcome::AlreadyKnown), true)
+                } else {
+                    (
+                        Err(BroadcastFailure::new(
+                            classify_electrum_broadcast_error(&message),
+                            message,
+                        )),
+                        is_protocol_response,
+                    )
                 }
+            }
+        };
 
-                Err(BroadcastFailure::new(
-                    classify_electrum_broadcast_error(&message),
-                    message,
-                ))
+        if use_rebroadcast_cache {
+            if let Some(cache) = &client_cache {
+                if let Ok(mut guard) = cache.lock() {
+                    if transport_healthy {
+                        // Only cache clients created with the full `max_timeout`
+                        // so a short remaining tick budget never poisons later
+                        // full-budget ticks with a tight socket timeout.
+                        if !from_cache && effective_timeout == max_timeout {
+                            *guard = Some((Arc::clone(&client), effective_timeout));
+                        }
+                    } else if from_cache {
+                        *guard = None;
+                    }
+                }
             }
         }
+
+        result
     })
     .await
     .map_err(|error| {
